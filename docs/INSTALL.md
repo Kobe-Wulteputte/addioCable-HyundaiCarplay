@@ -51,8 +51,15 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
 
 ## Uninstall
 
-`./install.sh --uninstall /Volumes/<STICK>`, then insert it with the engine on. It removes the
-boot unit, `autostart` and the bundle, then reboots to stock. The vendor rootfs is untouched.
+Pick whichever is easiest — the vendor rootfs is untouched:
+
+- **No terminal (Windows, macOS, Linux, phone):** create an empty file named `uninstall` or
+  `uninstall.txt` at the root of your CarPlay USB stick and insert it in the car (engine/accessory
+  on). It removes the boot unit, `autostart`, the bundle, and logs, writes `UNINSTALLED.txt`,
+  restores `payload.sh.before-carplay` if present, and reboots to stock.
+- **macOS / Linux script:** `./uninstall.sh` (auto-detects the stick) or
+  `./install.sh --uninstall /Volumes/<STICK>`, then insert it in the car.
+- **Over SSH (no USB stick needed):** `sh /rw_data/om/iap2/iap2_bridge.sh uninstall`.
 
 ## Notes
 

@@ -17,7 +17,7 @@ and reboots the head unit.
 ├── SHA256SUMS          verified by deploy before overwriting binaries
 ├── busybox             optional static busybox (on the SINON stick it is `sinon-busybox`)
 ├── deploy              preflight-gated install + boot unit + autostart -> reboot
-├── uninstall           remove boot unit, autostart and bundle -> reboot to stock
+├── uninstall           (or uninstall.txt) remove boot unit, autostart, bundle & logs -> reboot to stock
 ├── disable-ap          empty marker: next boot = stock (home Wi-Fi, SSH)
 ├── enable-ap           empty marker: next boot = AP + CarPlay
 ├── collect             copy logs + diagnostics to collected/ and diag/ (no reboot)

@@ -5,7 +5,7 @@
 #
 # Key markers (empty files at the stick root; renamed to <marker>.done after running):
 #   deploy         preflight gate -> install bundle + boot unit + autostart -> reboot
-#   uninstall      remove boot unit, autostart and bundle -> reboot to stock
+#   uninstall      (or uninstall.txt) remove boot unit, autostart, bundle & logs -> reboot to stock
 #   disable-ap     remove autostart -> reboot to stock (home Wi-Fi + SSH)
 #   enable-ap      enable autostart + reset trial -> reboot to wireless CarPlay AP
 #   collect        copy logs + system diagnostics to collected/ and diag/ (no reboot)
@@ -50,6 +50,31 @@ open_smack() {
 }
 
 log "=== control start usb_root=[$usb_root] bb=[$BB]"
+
+# ---- Uninstall (top priority: works even if deploy/collect is still on the stick) ----------
+# Accepts `uninstall` or `uninstall.txt` in any case (e.g. Windows "New -> Text Document").
+UNINST_MARK=""
+for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do
+	[ -f "$_um" ] && { UNINST_MARK="$_um"; break; }
+done
+if [ -n "$UNINST_MARK" ]; then
+	mount -o remount,rw / 2>/dev/null || true
+	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
+	rm -f /etc/systemd/system/om-iap2-boot.service
+	systemctl daemon-reload 2>/dev/null || true
+	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
+	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
+	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio
+	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/iap2-*.log
+	rmdir /rw_data/om 2>/dev/null || true
+	rm -f "$usb_root/deploy" "$usb_root/collect" "$usb_root/collect-keep" 2>/dev/null
+	for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do
+		[ -f "$_um" ] && mv -f "$_um" "$usb_root/uninstall.done" 2>/dev/null
+	done
+	echo "addioCable uninstalled cleanly at $(date 2>/dev/null) - rebooting to stock." > "$usb_root/UNINSTALLED.txt" 2>/dev/null
+	log "uninstall: boot unit + autostart + bundle + logs removed (UNINSTALLED.txt written) - rebooting to stock"
+	{ [ -f "$usb_root/payload.sh.before-carplay" ] && mv -f "$usb_root/payload.sh.before-carplay" "$usb_root/payload.sh" 2>/dev/null || true; reboot_hu; exit 0; }
+fi
 
 # Optional read-only reverse-engineering probes (only if placed on the stick).
 [ -f "$usb_root/probes.sh" ] && . "$usb_root/probes.sh"
@@ -318,20 +343,6 @@ if [ -n "$LANE_N" ]; then
 		rm -f /tmp/AppHomeScreen
 		mv "$LANE_MARK" "$LANE_MARK.done" 2>/dev/null
 	fi
-	exit 0
-fi
-
-# ---- Uninstall (full rollback to stock) ----------------------------------------------------
-if [ -f "$usb_root/uninstall" ]; then
-	mount -o remount,rw / 2>/dev/null || true
-	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
-	rm -f /etc/systemd/system/om-iap2-boot.service
-	systemctl daemon-reload 2>/dev/null || true
-	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
-	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm
-	mv "$usb_root/uninstall" "$usb_root/uninstall.done" 2>/dev/null
-	log "uninstall: boot unit + autostart + bundle removed - rebooting to stock"
-	reboot_hu
 	exit 0
 fi
 

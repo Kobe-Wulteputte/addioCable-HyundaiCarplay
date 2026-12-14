@@ -6,9 +6,10 @@
 #     with the daemon next to it (/rw_data/om/iap2/iap2bt) - both put there by the menu deploy.
 #   Owner menu -> Run from USB: no arguments, so the FILE NAME picks the mode, and `iap2bt` must sit
 #     next to the scripts on the stick:
-#   iap2_bridge.sh          on      patch vbtd (bind-mount), FIFO, Wi-Fi AP (5 GHz ch149, else 2.4) + DHCP + firewall, start iap2bt
-#   iap2_bridge_status.sh   status  read-only capture of where the session got to
-#   iap2_bridge_off.sh      off     stop everything, back to stock
+#   iap2_bridge.sh          on         patch vbtd, FIFO, Wi-Fi AP (5 GHz ch149, else 2.4) + DHCP + firewall, start iap2bt
+#   iap2_bridge_status.sh   status     read-only capture of where the session got to
+#   iap2_bridge_off.sh      off        stop everything, back to stock for this boot
+#   iap2_bridge.sh uninstall [--no-reboot]  remove boot unit, autostart, bundle & logs -> reboot to stock
 # Start at boot: the unit om-iap2-boot.service runs the installed copy's `boot` mode before the
 # launcher and vbtd start (see "start at boot" below for boot / bootrun).
 #
@@ -1010,10 +1011,10 @@ dlt_keeper(){
 }
 
 MODE=on
-case "$(basename "$0")" in *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
+case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
 [ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1278,6 +1279,36 @@ off)
   hudshim_down
   ap_down; L "dhcpd + AP keeper stopped, supplicantmanager unmasked, firewall rules removed (the AP stays up)"
   rm -rf "$R"; L "back to stock (a reboot does the same)"
+  ;;
+uninstall)
+  NOREBOOT=0; [ "${2:-}" = "--no-reboot" ] && NOREBOOT=1
+  LOG=/tmp/iap2-bridge-uninstall.log; : > "$LOG"
+  L "==== addioCable: UNINSTALL ===="
+  stop_bridge
+  unbind_vbtd
+  ap_down
+  if [ "$NOREBOOT" -eq 1 ]; then
+    restart_vbtd
+    audio_down
+    hudshim_down
+  else
+    unbind_fw
+    unbind_dlt
+  fi
+  mount -o remount,rw / 2>/dev/null || true
+  rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
+  rm -f /etc/systemd/system/om-iap2-boot.service
+  systemctl daemon-reload 2>/dev/null || true
+  rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$R"
+  rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM"/iap2-*.log
+  rmdir "$OM" 2>/dev/null || true
+  sync 2>/dev/null || true
+  echo "RESULT: DONE addioCable uninstalled (log: $LOG)"
+  if [ "$NOREBOOT" -eq 0 ]; then
+    echo "Rebooting head unit to stock..."
+    /sbin/reboot 2>/dev/null || systemctl reboot 2>/dev/null || reboot
+  fi
+  exit 0
   ;;
 esac
 R_ ""; R_ "================ DONE - Export logs -> USB, send iap2-bridge-*.log + iap2bt.log + vbt-capture.log + iap2-dlt.log ================"

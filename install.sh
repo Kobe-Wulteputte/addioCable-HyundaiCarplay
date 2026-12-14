@@ -27,6 +27,7 @@ ALL_MARKERS=(
 clear_markers() {
 	local m
 	for m in "${ALL_MARKERS[@]}"; do rm -f "$V/$m"; done
+	rm -f "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt] "$V/UNINSTALLED.txt"
 	rm -f "$V"/*.done
 }
 

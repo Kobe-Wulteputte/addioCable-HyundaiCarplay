@@ -30,6 +30,7 @@ install -m 755 "$D/scripts/capture-cluster.sh" "$OUT/usb/scripts/capture-cluster
 install -m 755 "$D/scripts/preflight.sh" "$OUT/usb/scripts/preflight.sh"
 install -m 755 "$D/scripts/probe-wifi.sh" "$OUT/usb/scripts/probe-wifi.sh"
 install -m 755 "$D/install.sh" "$OUT/install.sh"
+install -m 755 "$D/uninstall.sh" "$OUT/uninstall.sh"
 for f in docs/INSTALL.md docs/SUPPORTED.md AGENTS.md README.md LICENSE NOTICE.md; do
 	if [ -s "$D/$f" ]; then install -m 644 "$D/$f" "$OUT/$f"; else echo "warn: missing $D/$f"; fi
 done

@@ -36,7 +36,7 @@
 - **Glitch-free media audio** — AAC-LC 102 decoding via the unit's GStreamer plus an exact-frame playout timeline & per-handle EMA delay smoothing (**0 AirPlay glitches, 0 sample-time jumps**; see [docs/fixAudio.md](docs/fixAudio.md)).
 - **Cluster & HUD navigation** — turn-by-turn directions work on both the instrument cluster and HUD with **Apple Maps** and **Google Maps**.
 - **Native display scaling** — matches wired CarPlay DPI (`1920×720`, `292×110 mm`).
-- **Safe & 100% reversible** — no firmware partitions are modified; rollback with a single USB stick (`./install.sh --uninstall`).
+- **Safe & 100% reversible** — no firmware partitions are modified; rollback by dropping an empty `uninstall` (or `uninstall.txt`) file on the USB stick, running `./uninstall.sh`, or over SSH.
 
 ---
 
@@ -127,11 +127,13 @@ scripts/make-release.sh
 3. Unplug the stick while the unit reboots.
 4. Pair your iPhone once over Bluetooth and accept the CarPlay prompt.
 
-### 3. Rollback & SSH Access
+### 3. Uninstall, Rollback & SSH Access
 
 | Goal | Action |
 |---|---|
-| **Full uninstall** | Run `./install.sh --uninstall /Volumes/<STICK>` and insert in the car |
+| **Full uninstall (any OS, no terminal)** | Create an empty `uninstall` or `uninstall.txt` file at the root of the CarPlay USB stick and insert it in the car (writes `UNINSTALLED.txt`, restores `payload.sh.before-carplay` if present, and reboots to stock) |
+| **Full uninstall (macOS / Linux script)** | Run `./uninstall.sh` (auto-detects the stick) or `./install.sh --uninstall /Volumes/<STICK>`, then insert in the car |
+| **Full uninstall (over SSH, no USB stick)** | Run `sh /rw_data/om/iap2/iap2_bridge.sh uninstall` on the head unit |
 | **Temporary stock boot** *(home Wi-Fi + SSH)* | Place an empty `disable-ap` file on the stick root and insert |
 | **Re-enable CarPlay AP** | Place an empty `enable-ap` file on the stick root and insert |
 
@@ -171,7 +173,7 @@ See [usb-control/README.md](usb-control/README.md) for full details.
 | [usb-control/probes.sh](usb-control/probes.sh) | Optional read-only UI/rootfs/D-Bus probes *(not required for CarPlay)* |
 | [build/iap2-bridge/](build/iap2-bridge/) | Host build toolchain (`collect_from_unit.sh`, `mkpatch_mac.py`, `cave.s`, `build_cpaac_zig.sh`, `make_bundle.sh`) |
 | [scripts/](scripts/) | `preflight.sh`, `make-release.sh`, `prepare-stick.sh`, `build-socketonly-shim.sh`, `capture-cluster.sh` |
-| [install.sh](install.sh) | One-command USB stick installer / uninstaller |
+| [install.sh](install.sh) / [uninstall.sh](uninstall.sh) | One-command USB stick installer and auto-detecting uninstaller |
 | [third_party/ioniq5-mods/](third_party/ioniq5-mods/) | Vendored GPL-3.0 upstream base (`iap2bt` Rust daemon + `opus-1.6.1`) |
 
 ---
