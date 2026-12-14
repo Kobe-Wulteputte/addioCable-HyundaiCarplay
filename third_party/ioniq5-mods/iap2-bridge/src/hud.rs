@@ -7,8 +7,9 @@
 //! in JacobPantuso/numen-docs, docs/cluster-and-hud.md), and writes them to the micom UART the way
 //! micommanager does:
 //!   0x4CC maneuver   `<mode> 00 00 <arrow> <metres LE> 00 00` within 400 m (mode 0D turn, 1F
-//!                    U-turn, 71 destination; arrow = clockwise angle in 7.5 degree steps), else
-//!                    `<HUD code> 00 00 ff <metres LE> f0 00`; 09/0A calculating, 03 guidance ended
+//!                    U-turn, 60+k/C0+k roundabout, 71 destination; arrow = clockwise angle in
+//!                    7.5 degree steps), else `<HUD code> 00 00 ff <metres LE> f0 00`; 09/0A
+//!                    calculating, 03 guidance ended
 //!   0x63E distances  `00 00 <to this turn> <this -> next> <next -> the one after>` (metres LE)
 //!   0x640 approach   `<metres to the turn LE> 00 00 ff ff ff <bar %>` (bar 90..10 over 400 m)
 //!   0x4E8 destination `<tenths<<4 | unit> <ETA h> <ETA m> <arrow> <distance LE> 60 00`
@@ -199,20 +200,31 @@ pub struct Look {
     pub mode: u8,
 }
 
-/// `exit_angle`/lane angles, read as degrees with 0 = straight on, positive = to the right
-/// (clockwise). An assumption until a drive confirms it: every maneuver is logged with its angles.
-fn clockwise(a: i16) -> u32 {
-    (i32::from(a)).rem_euclid(360) as u32
+/// Map signed iAP2 `exit_angle` (0 = straight ahead, + = right, - = left) to the 8 roundabout
+/// sprites factory AppNavi (`FrameCluster::ConvertRGIcoidToClusterID`, 0x36deaf0) defines on a
+/// 12-hour clock face (`k` in `{0, 1, 3, 4, 6, 8, 9, 11}`) plus the 7.5-degree `arrow`.
+fn roundabout_octant(angle_deg: i16) -> (u8, u8) {
+    let mut a = i32::from(angle_deg).rem_euclid(360);
+    if a > 180 {
+        a -= 360;
+    }
+    match a {
+        -22..=22 => (0, 0x00),     // straight ahead (12 o'clock)
+        23..=67 => (1, 0x06),      // slight right (~45 deg)
+        68..=112 => (3, 0x0C),     // right (3 o'clock, 90 deg)
+        113..=157 => (4, 0x12),    // sharp right (~135 deg)
+        -67..=-23 => (11, 0x2A),   // slight left (~-45 deg)
+        -112..=-68 => (9, 0x24),   // left (9 o'clock, -90 deg)
+        -157..=-113 => (8, 0x1E),  // sharp left (~-135 deg)
+        _ => (6, 0x18),            // U-turn (6 o'clock, +-180 deg)
+    }
 }
 
-fn roundabout(exit_angle: Option<i16>) -> Look {
-    match exit_angle {
-        Some(a) => {
-            let cw = clockwise(a);
-            Look { code: 0x60 + (((cw + 15) / 30) % 12) as u8, arrow: (((cw * 2 + 7) / 15) % 48) as u8, mode: 0x0D }
-        }
-        None => Look { code: 0x60, arrow: 0x00, mode: 0x0D },
-    }
+fn roundabout(exit_angle: Option<i16>, left_hand: bool) -> Look {
+    let base = if left_hand { 0xC0 } else { 0x60 };
+    let (k, arrow) = exit_angle.map_or((0, 0x00), roundabout_octant);
+    let code = base + k;
+    Look { code, arrow, mode: code }
 }
 
 /// CarPlay maneuver types (the numbering of LIVI's livi-aa-stack ManeuverType) to this car's look.
@@ -225,8 +237,8 @@ pub fn look(m: &RouteGuidanceManeuverUpdate) -> Look {
         1 | 20 => l(0x46, 0x24),               // left, end of road left
         2 | 21 => l(0x43, 0x0C),               // right, end of road right
         4 | 18 | 26 => uturn,                  // U-turn, U-turn to route, U-turn when possible
-        6 | 7 | 28..=46 => roundabout(m.exit_angle),
-        19 => Look { code: 0x66, arrow: 0x18, mode: 0x0D }, // roundabout U-turn
+        6 | 7 | 28..=46 => roundabout(m.exit_angle, left_hand),
+        19 => roundabout(Some(180), left_hand), // roundabout U-turn
         8 | 23 => l(0xA4, 0x06),               // off ramp, off ramp right
         22 => l(0xA4, 0x2A),                   // off ramp left
         10 | 12 | 24 | 25 | 27 => arrive,      // end of navigation, arrived (left/right), end of directions
@@ -1104,9 +1116,67 @@ mod tests {
 
     #[test]
     fn roundabout_and_lane_angles() {
-        assert_eq!(roundabout(Some(90)), Look { code: 0x63, arrow: 0x0C, mode: 0x0D });
-        assert_eq!(roundabout(Some(-90)), Look { code: 0x69, arrow: 0x24, mode: 0x0D });
-        assert_eq!(roundabout(Some(0)).code, 0x60);
+        // RHT (counter-clockwise 0x60 + k, quantized to factory AppNavi octants)
+        assert_eq!(roundabout(None, false), Look { code: 0x60, arrow: 0x00, mode: 0x60 });
+        assert_eq!(roundabout(Some(0), false), Look { code: 0x60, arrow: 0x00, mode: 0x60 });
+        assert_eq!(roundabout(Some(45), false), Look { code: 0x61, arrow: 0x06, mode: 0x61 });
+        assert_eq!(roundabout(Some(55), false), Look { code: 0x61, arrow: 0x06, mode: 0x61 });
+        assert_eq!(roundabout(Some(90), false), Look { code: 0x63, arrow: 0x0C, mode: 0x63 });
+        assert_eq!(roundabout(Some(135), false), Look { code: 0x64, arrow: 0x12, mode: 0x64 });
+        assert_eq!(roundabout(Some(180), false), Look { code: 0x66, arrow: 0x18, mode: 0x66 });
+        assert_eq!(roundabout(Some(-135), false), Look { code: 0x68, arrow: 0x1E, mode: 0x68 });
+        assert_eq!(roundabout(Some(-90), false), Look { code: 0x69, arrow: 0x24, mode: 0x69 });
+        assert_eq!(roundabout(Some(-45), false), Look { code: 0x6B, arrow: 0x2A, mode: 0x6B });
+
+        // LHT (clockwise 0xC0 + k, e.g. Australia / UK)
+        assert_eq!(roundabout(Some(0), true), Look { code: 0xC0, arrow: 0x00, mode: 0xC0 });
+        assert_eq!(roundabout(Some(90), true), Look { code: 0xC3, arrow: 0x0C, mode: 0xC3 });
+        assert_eq!(roundabout(Some(-90), true), Look { code: 0xC9, arrow: 0x24, mode: 0xC9 });
+
+        let rb_man = |i: u16, kind: u8, side: Option<u8>, angle: Option<i16>, road: &str| RouteGuidanceManeuverUpdate {
+            display_component_id: Some(0),
+            index: Some(i),
+            description: None,
+            maneuver_type: Some(kind),
+            after_maneuver_road_name: Some(road.into()),
+            distance_between: (i > 0).then_some(200),
+            distance_between_display: None,
+            distance_between_units: None,
+            driving_side: side,
+            junction_type: None,
+            junction_element_angles: Vec::new(),
+            exit_angle: angle,
+            linked_lane_guidance: None,
+            exit_info: None,
+        };
+        assert_eq!(look(&rb_man(0, 19, Some(1), None, "U")), Look { code: 0xC6, arrow: 0x18, mode: 0xC6 });
+        assert_eq!(look(&rb_man(0, 19, Some(0), None, "U")), Look { code: 0x66, arrow: 0x18, mode: 0x66 });
+
+        let upd_near = |cur: u16, to: u32| {
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.current_maneuver_list = Some(cur.to_be_bytes().to_vec());
+            u.distance_to_maneuver = Some(to);
+            u.encode()
+        };
+
+        // Gen3 near roundabout (103 m): 0x4CC keeps 0xC0 (not 0x0D), list sends [0xC0, 0xC3]
+        let mut h3 = hud();
+        h3.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
+        h3.on_frame(&rb_man(1, 28, Some(1), Some(90), "Next Rd").encode());
+        h3.on_frame(&upd_near(0, 103));
+        let f3 = h3.frames().unwrap();
+        assert_eq!(f3.can[0], (0x4CC, [0xC0, 0, 0, 0x00, 0x67, 0x00, 0x00, 0x00]));
+        assert_eq!(f3.can[2].1[7], 30);
+        assert_eq!(f3.list, Some(text_list(&[0xC0, 0xC3], "The Broadway")));
+
+        // Classic 2D near roundabout (103 m): 0x115 keeps 0xC0 (not 0x0D)
+        let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h2.now_utc = || 12 * 3600;
+        h2.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
+        h2.on_frame(&upd_near(0, 103));
+        let f2 = h2.frames().unwrap();
+        assert_eq!(f2.can[0], (0x115, [0xC0, 0, 0, 0x00, 0x00, 0x67, 0x00, 0x00]));
+
         assert_eq!([lane_arrow(0), lane_arrow(45), lane_arrow(90), lane_arrow(-90), lane_arrow(180)], [1, 2, 3, 7, 5]);
     }
 

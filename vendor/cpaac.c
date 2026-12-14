@@ -308,7 +308,7 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 	CFCStrFn cstr = (CFCStrFn)dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
 	const char *s = (id && cstr) ? cstr(id, 0x08000100 /* kCFStringEncodingUTF8 */) : NULL;
 	long v;
-	int ov = 0;
+	int ov = 0, has_n3 = 0;
 	if (!disabled()) {
 		/* flags = the word built from CarPlayAppFrameworkPrivate (0x2/0x4/0x8/0x10). A wired iAP2
 		 * session seeds the display struct with the real panel values and it persists in the process,
@@ -321,9 +321,17 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 		 * instead of setting the panel: that is the "smaller screen" the override was blamed for. */
 		if (conf_get(DISPLAY_CONF, "n1", &v)) { b = (uint32_t)v; ov = 1; }
 		if (conf_get(DISPLAY_CONF, "n2", &v)) { c = (uint32_t)v; ov = 1; }
-		if (conf_get(DISPLAY_CONF, "n3", &v)) { d = (uint32_t)v; ov = 1; }
+		if (conf_get(DISPLAY_CONF, "n3", &v)) { d = (uint32_t)v; has_n3 = 1; ov = 1; }
 		if (conf_get(DISPLAY_CONF, "n4", &v)) { e = (uint32_t)v; ov = 1; }
-		if (conf_get(DISPLAY_CONF, "n5", &v)) { f = (uint32_t)v; ov = 1; }
+		if (conf_get(DISPLAY_CONF, "n5", &v)) {
+			uint32_t pw = (uint32_t)v;
+			/* In Hyundai split-screen mode AppProjection shrinks width from 1920 to 1280 while
+			 * keeping height 720 and scales 12.3" physW 292 -> 195 mm so pixels stay 1:1 square. */
+			if (!has_n3 && d > 0 && d < 1920 && e == 720)
+				pw = (uint32_t)(((uint64_t)pw * d + 960) / 1920);
+			f = pw;
+			ov = 1;
+		}
 		if (conf_get(DISPLAY_CONF, "n6", &v)) { g = (uint32_t)v; ov = 1; }
 	}
 	L("screenDisplay: id='%s' flags=0x%x n1=%u n2=%u n3=%u n4=%u n5=%u n6=%u%s",
