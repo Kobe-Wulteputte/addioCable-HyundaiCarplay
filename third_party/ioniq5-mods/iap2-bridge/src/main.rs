@@ -241,6 +241,72 @@ async fn wait_for_adapter(conn: &Connection) -> Vec<vbtd::Obj> {
     }
 }
 
+/// Parse `GET /switch?addr=AA%3ABB%3A... HTTP/1.1` from the BluetoothHMI QML switcher button.
+fn parse_switch_addr(req: &str) -> Option<String> {
+    let line = req.lines().next()?;
+    let path = line.split_whitespace().nth(1)?;
+    let query = path.strip_prefix("/switch?")?;
+    for pair in query.split('&') {
+        if let Some(raw) = pair.strip_prefix("addr=") {
+            let decoded = raw.replace("%3A", ":").replace("%3a", ":").trim().to_string();
+            if decoded.len() >= 12 && decoded.len() <= 24 && decoded.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'-') {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn mac_eq(a: &str, b: &str) -> bool {
+    let mut ia = a.bytes().filter(|x| x.is_ascii_hexdigit()).map(|x| x.to_ascii_uppercase());
+    let mut ib = b.bytes().filter(|x| x.is_ascii_hexdigit()).map(|x| x.to_ascii_uppercase());
+    let mut n = 0usize;
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) if x == y => n += 1,
+            (None, None) => return n == 12,
+            _ => return false,
+        }
+    }
+}
+
+/// Loopback HTTP trigger (`127.0.0.1:7099/switch?addr=<MAC>`) called by BluetoothHMI's QML
+/// CarPlay button so the driver can switch wireless CarPlay between paired iPhones from the HU.
+fn spawn_switch_server(tx: mpsc::Sender<String>) {
+    tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:7099").await {
+            Ok(l) => {
+                log!("switch: listening on 127.0.0.1:7099 for BluetoothHMI CarPlay switcher");
+                l
+            }
+            Err(e) => {
+                log!("switch: bind 127.0.0.1:7099 failed ({e}) - UI switcher off");
+                return;
+            }
+        };
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { continue };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = match tokio::time::timeout(Duration::from_secs(1), sock.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if let Some(addr) = parse_switch_addr(&req) {
+                    let _ = tx.try_send(addr);
+                    "OK"
+                } else {
+                    "NO"
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+}
+
 /// Car-side iAP2 connection: ConnectSPP(phone UUID) on every vbtd Device object.
 async fn connect_phone(conn: &Connection, uuid: &str) {
     let Some(pid) = vbtd::vbtd_pid() else { return };
@@ -629,6 +695,8 @@ async fn run(c: conf::Conf) {
     let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, &c.name);
     hud.own = c.hud_own.clone();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(200));
+    let (switch_tx, mut switch_rx) = mpsc::channel::<String>(8);
+    spawn_switch_server(switch_tx);
 
     loop {
         let bt_idle = tun.is_none() && session.as_ref().is_none_or(|s| s.gated && s.ch.is_none());
@@ -883,6 +951,34 @@ async fn run(c: conf::Conf) {
                 }
                 if let Some(s) = event_stage(&ev) {
                     state(&format!("tunnel_{s}"));
+                }
+            }
+            Some(target_addr) = switch_rx.recv() => {
+                log!("switch: UI requested wireless CarPlay on {target_addr}");
+                if let Some(pid) = vbtd::vbtd_pid() {
+                    let mut matched = None;
+                    for d in vbtd::discover(&conn, pid).await.into_iter().filter(|o| o.has("ConnectSPP")) {
+                        if let Some(addr) = vbtd::attr(&conn, &d, "getAddressAttribute").await {
+                            if mac_eq(&addr, &target_addr) {
+                                matched = Some(d);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(d) = matched {
+                        bt_watch.cancel_pending();
+                        if let Some(mut old) = session.take() {
+                            log!("switch: closing BT session #{} before switching to {}", old.sid, d.path);
+                            let _ = old.wr.shutdown().await;
+                        }
+                        state("ui_switch");
+                        let r = vbtd::call_i32(&conn, &d, "ConnectSPP", &(c.phone_uuid.as_str(), "iAP2")).await;
+                        log!("switch: ConnectSPP({}) on {}: {r:?}", c.phone_uuid, d.path);
+                    } else {
+                        log!("switch: no paired vbtd device matched {target_addr}");
+                    }
+                } else {
+                    log!("switch: vbtd not running");
                 }
             }
             _ = hud_tick.tick() => hud.tick(),
@@ -1394,5 +1490,22 @@ mod tests {
         // After BT_RETRY_MAX (3) attempts -> stops until BT disconnects or tunnel starts/ends
         let t4 = t3 + Duration::from_secs(BT_RETRY_INTERVAL_SECS + 10);
         assert!(watch.observe(t4, true, 0, 0, &[(&phone, Some(true))]).is_none());
+    }
+
+    #[test]
+    fn switch_http_parser_and_mac_matching() {
+        assert_eq!(
+            super::parse_switch_addr("GET /switch?addr=AA%3ABB%3ACC%3ADD%3AEE%3AFF HTTP/1.1\r\nHost: 127.0.0.1\r\n"),
+            Some("AA:BB:CC:DD:EE:FF".to_string())
+        );
+        assert_eq!(
+            super::parse_switch_addr("GET /switch?addr=aa%3abb%3acc%3add%3aee%3aff HTTP/1.1\r\n"),
+            Some("aa:bb:cc:dd:ee:ff".to_string())
+        );
+        assert_eq!(super::parse_switch_addr("GET /other?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n"), None);
+        assert_eq!(super::parse_switch_addr("GET /switch?addr=bad! HTTP/1.1\r\n"), None);
+        assert!(super::mac_eq("AA:BB:CC:DD:EE:FF", "aabbccddeeff"));
+        assert!(super::mac_eq("aa-bb-cc-dd-ee-ff", "AA:BB:CC:DD:EE:FF"));
+        assert!(!super::mac_eq("AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:00"));
     }
 }

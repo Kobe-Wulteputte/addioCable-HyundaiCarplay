@@ -1076,6 +1076,53 @@ popup_unbind(){
   grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && umount "$POPUP_XML" 2>/dev/null || true
 }
 
+# Wireless CarPlay device-switcher button in BluetoothHMI's Phone connection list (RAM bind-mount).
+# Inserts a native-styled CarPlay icon button on each paired phone row that calls iap2bt's
+# loopback trigger (127.0.0.1:7099/switch?addr=<MAC>) to launch ConnectSPP on that phone.
+bt_ui_bind(){
+  for th in eco3.0 new2.0 genesis; do
+    f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
+    [ -f "$f" ] || continue
+    grep -q " $f " /proc/mounts 2>/dev/null && continue
+    out="$R/bt_ui_$th.qml"
+    awk '
+      /\/\/Icon Drag/ && !done {
+        print "    //Wireless CarPlay Switcher (addioCable)"
+        print "    General_IconButton{"
+        print "        id: idIconWirelessCP"
+        print "        x: (idIconHandsfree.visible ? idIconHandsfree.x : (idIconmusic.visible ? idIconmusic.x : (imageEdit.visible ? 1016 : 1109))) - 141"
+        print "        anchors.verticalCenter: parent.verticalCenter"
+        print "        width: 129"
+        print "        height: 78"
+        print "        preImagePath: imagePath.preIMG_mess_bt_bottom"
+        print "        visible: !idIconphone.visible && deviceAdr !== \"\""
+        print "        iconN: imagePath.img_projection_ios_n"
+        print "        iconP: imagePath.img_projection_ios_s"
+        print "        iconS: imagePath.img_projection_ios_s"
+        print "        onBtnClicked: {"
+        print "            var xhr = new XMLHttpRequest();"
+        print "            xhr.open(\"GET\", \"http://127.0.0.1:7099/switch?addr=\" + encodeURIComponent(deviceAdr), true);"
+        print "            xhr.send();"
+        print "        }"
+        print "    }"
+        done=1
+      }
+      { print }
+    ' "$f" > "$out" 2>/dev/null
+    if [ -s "$out" ] && grep -q 'idIconWirelessCP' "$out"; then
+      chmod 644 "$out"
+      chsmack -a '_' "$out" 2>/dev/null || true
+      mount --bind "$out" "$f" 2>/dev/null && L "bt UI ($th): wireless CarPlay switcher button bound" || true
+    fi
+  done
+}
+bt_ui_unbind(){
+  for th in eco3.0 new2.0 genesis; do
+    f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
+    grep -q " $f " /proc/mounts 2>/dev/null && umount "$f" 2>/dev/null || true
+  done
+}
+
 case "$MODE" in
 apkeeper)
   ap_keeper; exit 0
@@ -1137,6 +1184,7 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   elif [ "$(sha "$src")" != "$CPAAC_SHA" ]; then L "media audio fix: $src missing or not this build's - skipped"
   else audio_bind "$src"; fi
   popup_bind
+  bt_ui_bind
   patch_vbtd || L "vbtd patch step failed - bootrun tries again"
   setsid sh "$0" bootrun < /dev/null > /dev/null 2>&1 &
   echo $! > "$R/bootrun.pid"   # on/off stop it first: a Start pressed while it runs must not race it
@@ -1310,6 +1358,7 @@ off)
   unbind_vbtd; restart_vbtd
   audio_down
   popup_unbind
+  bt_ui_unbind
   hudshim_down
   ap_down; L "dhcpd + AP keeper stopped, supplicantmanager unmasked, firewall rules removed (the AP stays up)"
   rm -rf "$R"; L "back to stock (a reboot does the same)"
@@ -1325,10 +1374,12 @@ uninstall)
     restart_vbtd
     audio_down
     popup_unbind
+  bt_ui_unbind
     hudshim_down
   else
     unbind_fw
     popup_unbind
+  bt_ui_unbind
     unbind_dlt
   fi
   mount -o remount,rw / 2>/dev/null || true
