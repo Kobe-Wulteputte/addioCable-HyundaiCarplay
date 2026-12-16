@@ -1058,6 +1058,24 @@ append_extra_boot(){
   chmod 600 "$CONF" 2>/dev/null || true
 }
 
+# Cosmetic UI bind-mount (RAM-only, reversible): switch the stock Phone Projection popup strings
+# from wired-only to the OEM "via an approved USB cable or wirelessly" translations (all 26 languages).
+POPUP_XML=/app/share/SystemPopup/popup/noti_popup.xml
+popup_bind(){
+  [ -f "$POPUP_XML" ] || return 0
+  grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && return 0
+  if sed -e 's/STR_CST_BTN_USB_AA_CP/STR_CST_PP_WIRE_WIRELESS_ON/g' \
+         -e 's/STR_CST_BTN_CONNECTION_AA_CP/STR_CST_PP_WIRE_WIRELESS_OFF/g' \
+         "$POPUP_XML" > "$R/noti_popup.xml" 2>/dev/null && [ -s "$R/noti_popup.xml" ]; then
+    chmod 644 "$R/noti_popup.xml"
+    chsmack -a '_' "$R/noti_popup.xml" 2>/dev/null || true
+    mount --bind "$R/noti_popup.xml" "$POPUP_XML" 2>/dev/null && L "popup UI: wireless Phone Projection text bound" || true
+  fi
+}
+popup_unbind(){
+  grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && umount "$POPUP_XML" 2>/dev/null || true
+}
+
 case "$MODE" in
 apkeeper)
   ap_keeper; exit 0
@@ -1118,6 +1136,7 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   if [ -n "$why" ]; then L "media audio fix: off ($why)"
   elif [ "$(sha "$src")" != "$CPAAC_SHA" ]; then L "media audio fix: $src missing or not this build's - skipped"
   else audio_bind "$src"; fi
+  popup_bind
   patch_vbtd || L "vbtd patch step failed - bootrun tries again"
   setsid sh "$0" bootrun < /dev/null > /dev/null 2>&1 &
   echo $! > "$R/bootrun.pid"   # on/off stop it first: a Start pressed while it runs must not race it
@@ -1290,6 +1309,7 @@ off)
   stop_bridge; L "iap2bt stopped"
   unbind_vbtd; restart_vbtd
   audio_down
+  popup_unbind
   hudshim_down
   ap_down; L "dhcpd + AP keeper stopped, supplicantmanager unmasked, firewall rules removed (the AP stays up)"
   rm -rf "$R"; L "back to stock (a reboot does the same)"
@@ -1304,9 +1324,11 @@ uninstall)
   if [ "$NOREBOOT" -eq 1 ]; then
     restart_vbtd
     audio_down
+    popup_unbind
     hudshim_down
   else
     unbind_fw
+    popup_unbind
     unbind_dlt
   fi
   mount -o remount,rw / 2>/dev/null || true
