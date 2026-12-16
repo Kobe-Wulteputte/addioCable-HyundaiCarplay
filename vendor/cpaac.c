@@ -2743,7 +2743,19 @@ __attribute__((constructor)) static void hello(void)
 	ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
 	if (n > 0) exe[n] = 0;
 	L("cpaac loaded into pid %d (%s)%s", (int)getpid(), exe, disabled() ? " - DISABLED by " OFF_FLAG : "");
-	if (!disabled()) verbose_airplay_logs();
+	if (!disabled()) {
+		verbose_airplay_logs();
+		/* If AppProjection crashed and was relaunched mid-session while iap2bt is still running,
+		 * notify the bridge non-blockingly so it clears any zombie tunnel state and reconnects.
+		 * At cold boot (no reader on TUN_UP yet) O_WRONLY|O_NONBLOCK returns ENXIO immediately. */
+		int fd = open(TUN_UP, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) {
+			static const unsigned char end_rec[5] = {3, 0, 0, 0, 0};
+			if (write(fd, end_rec, sizeof end_rec) == (ssize_t)sizeof end_rec)
+				L("tunnel: notified bridge of fresh AppProjection start (pid %d)", (int)getpid());
+			close(fd);
+		}
+	}
 	load_srcvers();
 	if (g_srcvers[0]) L("receiver version for the phone: %s (/info, RTSP Server header)", g_srcvers);
 }

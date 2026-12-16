@@ -26,7 +26,7 @@ mod tunnel;
 mod vbtd;
 mod wlcmd;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -344,6 +344,19 @@ fn iface_ipv4(iface: &str) -> Option<std::net::Ipv4Addr> {
     let mut it = text.split_whitespace();
     it.find(|t| *t == "inet")?;
     it.next()?.split('/').next()?.parse().ok()
+}
+
+/// True once `iface` has an IPv6 link-local (`fe80::`) address, which CarPlayStartSession needs.
+fn iface_has_ll6(iface: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let addr = parts.next().unwrap_or("");
+        let dev = parts.nth(4).unwrap_or("");
+        dev == iface && addr.len() >= 4 && addr[..4].eq_ignore_ascii_case("fe80")
+    })
 }
 
 /// A source_version set in the config (the script's 950.7.1) wins over what the receiver reports.
@@ -849,6 +862,10 @@ async fn run(c: conf::Conf) {
                         state("tunnel_end");
                         hud.end("the CarPlay session ended");
                         let _ = old.shutdown().await;
+                        if let Some(mut old_sess) = session.take() {
+                            log!("tunnel ended - closing stale BT session #{}", old_sess.sid);
+                            let _ = old_sess.wr.shutdown().await;
+                        }
                         resyncs = 0;
                         dropped_idle = 0;
                         bt_watch.on_tunnel_end(Instant::now());
@@ -918,15 +935,22 @@ async fn run(c: conf::Conf) {
             }
             _ = tokio::time::sleep_until(bt_due.map(tokio::time::Instant::from_std).unwrap_or_else(tokio::time::Instant::now)), if bt_due.is_some() => {
                 if let Some(due) = bt_due {
-                    if let Some(d) = bt_watch.take_due(Instant::now().max(due), bt_idle) {
-                        log!("no iAP2 connection from the phone - connecting from the car");
-                        state("connect_after_bt");
-                        let r = vbtd::call_i32(&conn, &d, "ConnectSPP", &(c.phone_uuid.as_str(), "iAP2")).await;
-                        log!("ConnectSPP({}) on {}: {r:?}", c.phone_uuid, d.path);
-                        // the fixed timers stay as the backstop, but none sooner than 15 s from now
-                        let min = tokio::time::Instant::now() + Duration::from_secs(15);
-                        early = early.into_iter().map(|t| t.max(min)).collect();
-                        early.dedup();
+                    let now = Instant::now().max(due);
+                    if let Some(d) = bt_watch.take_due(now, bt_idle) {
+                        let wifi_ready = ap_on_air().is_some() && iface_has_ll6(&c.wifi_iface);
+                        if !wifi_ready {
+                            log!("ConnectSPP deferred: waiting for Wi-Fi AP + link-local on {}", c.wifi_iface);
+                            bt_watch.defer(now, d);
+                        } else {
+                            log!("no iAP2 connection from the phone - connecting from the car");
+                            state("connect_after_bt");
+                            let r = vbtd::call_i32(&conn, &d, "ConnectSPP", &(c.phone_uuid.as_str(), "iAP2")).await;
+                            log!("ConnectSPP({}) on {}: {r:?}", c.phone_uuid, d.path);
+                            // the fixed timers stay as the backstop, but none sooner than 15 s from now
+                            let min = tokio::time::Instant::now() + Duration::from_secs(15);
+                            early = early.into_iter().map(|t| t.max(min)).collect();
+                            early.dedup();
+                        }
                     }
                 }
             }
@@ -938,14 +962,18 @@ const MAX_RESYNCS: u32 = 5;
 const DETECT_MARKER: [u8; 6] = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
 const DEFAULT_BT_RECONNECT_DELAY_SECS: u64 = 3;
 const TUNNEL_END_COOLDOWN_SECS: u64 = 5;
+const BT_RETRY_MAX: u8 = 3;
+const BT_RETRY_INTERVAL_SECS: u64 = 20;
+const BT_DEFER_SECS: u64 = 3;
 
-/// Tracks Bluetooth device connection transitions so the bridge issues at most one car-side
-/// `ConnectSPP` per BT connection episode whenever no SPP session or Wi-Fi CarPlay tunnel is
-/// active. Keeps working after the first session for walk-away / quick-stop reconnects.
+/// Tracks Bluetooth device connection transitions so the bridge issues bounded car-side
+/// `ConnectSPP` attempts (up to `BT_RETRY_MAX` per BT connection episode, spaced by
+/// `BT_RETRY_INTERVAL_SECS`) whenever no SPP session or Wi-Fi CarPlay tunnel is active.
+/// Keeps working after the first session for walk-away / quick-stop / crash-recovery reconnects.
 struct BtReconnectWatch {
     configured_delay: Option<u64>,
     cooldown_until: Option<Instant>,
-    seen_connected: HashSet<String>,
+    attempts: HashMap<String, (u8, Instant)>,
     pending: Option<(Instant, vbtd::Obj)>,
 }
 
@@ -954,7 +982,7 @@ impl BtReconnectWatch {
         Self {
             configured_delay,
             cooldown_until: None,
-            seen_connected: HashSet::new(),
+            attempts: HashMap::new(),
             pending: None,
         }
     }
@@ -978,11 +1006,12 @@ impl BtReconnectWatch {
     fn on_tunnel_start(&mut self) {
         self.pending = None;
         self.cooldown_until = None;
-        self.seen_connected.clear();
+        self.attempts.clear();
     }
 
     fn on_tunnel_end(&mut self, now: Instant) {
         self.pending = None;
+        self.attempts.clear();
         self.cooldown_until = Some(now + Duration::from_secs(TUNNEL_END_COOLDOWN_SECS));
     }
 
@@ -1004,7 +1033,7 @@ impl BtReconnectWatch {
         if self.cooldown_until.is_some_and(|until| now < until) {
             for (dev, connected) in states {
                 if !matches!(connected, Some(true)) {
-                    self.seen_connected.remove(&dev.path);
+                    self.attempts.remove(&dev.path);
                 }
             }
             return None;
@@ -1016,15 +1045,23 @@ impl BtReconnectWatch {
         for (dev, connected) in states {
             match connected {
                 Some(true) => {
-                    if scheduled.is_none() && !self.seen_connected.contains(&dev.path) {
-                        self.seen_connected.insert(dev.path.clone());
-                        let fire_at = now + Duration::from_secs(delay);
-                        self.pending = Some((fire_at, (*dev).clone()));
-                        scheduled = Some((fire_at, (*dev).clone()));
+                    if scheduled.is_none() {
+                        match self.attempts.get(&dev.path) {
+                            None => {
+                                let fire_at = now + Duration::from_secs(delay);
+                                self.pending = Some((fire_at, (*dev).clone()));
+                                scheduled = Some((fire_at, (*dev).clone()));
+                            }
+                            Some(&(count, next_at)) if count < BT_RETRY_MAX && now >= next_at => {
+                                self.pending = Some((now, (*dev).clone()));
+                                scheduled = Some((now, (*dev).clone()));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Some(false) | None => {
-                    self.seen_connected.remove(&dev.path);
+                    self.attempts.remove(&dev.path);
                 }
             }
         }
@@ -1040,7 +1077,25 @@ impl BtReconnectWatch {
         if now < *fire_at {
             return None;
         }
-        self.pending.take().map(|(_, dev)| dev)
+        let (_, dev) = self.pending.take()?;
+        let next_at = now + Duration::from_secs(BT_RETRY_INTERVAL_SECS);
+        let entry = self.attempts.entry(dev.path.clone()).or_insert((0, next_at));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = next_at;
+        Some(dev)
+    }
+
+    /// Re-queue a ConnectSPP that was deferred because Wi-Fi AP / link-local was not ready yet,
+    /// without consuming a retry attempt.
+    fn defer(&mut self, now: Instant, dev: vbtd::Obj) {
+        if let Some(entry) = self.attempts.get_mut(&dev.path) {
+            if entry.0 <= 1 {
+                self.attempts.remove(&dev.path);
+            } else {
+                entry.0 -= 1;
+            }
+        }
+        self.pending = Some((now + Duration::from_secs(BT_DEFER_SECS), dev));
     }
 }
 
@@ -1305,5 +1360,39 @@ mod tests {
             .expect("should schedule");
         assert!(watch.take_due(fire2, false).is_none());
         assert!(watch.pending_at().is_none());
+    }
+
+    #[test]
+    fn bt_reconnect_bounded_retries_and_defer_without_burning_attempts() {
+        let mut watch = BtReconnectWatch::new(Some(3));
+        let phone = dev("/dev/iphone1");
+        let t0 = Instant::now();
+
+        // Initial schedule at t0 + 3 s
+        let (fire1, _) = watch.observe(t0, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 1");
+        let d1 = watch.take_due(fire1, true).expect("due 1");
+
+        // Wi-Fi AP not ready yet -> defer by 3 s without consuming attempt #1
+        watch.defer(fire1, d1);
+        let fire1_deferred = fire1 + Duration::from_secs(BT_DEFER_SECS);
+        assert!(watch.take_due(fire1 + Duration::from_secs(2), true).is_none());
+        assert!(watch.take_due(fire1_deferred, true).is_some(), "attempt 1 fires after defer");
+
+        // Before 20 s retry interval -> no spam
+        assert!(watch.observe(fire1_deferred + Duration::from_secs(19), true, 0, 0, &[(&phone, Some(true))]).is_none());
+
+        // Attempt 2 at +20 s
+        let t2 = fire1_deferred + Duration::from_secs(BT_RETRY_INTERVAL_SECS);
+        let (fire2, _) = watch.observe(t2, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 2");
+        assert!(watch.take_due(fire2, true).is_some());
+
+        // Attempt 3 at +40 s
+        let t3 = t2 + Duration::from_secs(BT_RETRY_INTERVAL_SECS);
+        let (fire3, _) = watch.observe(t3, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 3");
+        assert!(watch.take_due(fire3, true).is_some());
+
+        // After BT_RETRY_MAX (3) attempts -> stops until BT disconnects or tunnel starts/ends
+        let t4 = t3 + Duration::from_secs(BT_RETRY_INTERVAL_SECS + 10);
+        assert!(watch.observe(t4, true, 0, 0, &[(&phone, Some(true))]).is_none());
     }
 }

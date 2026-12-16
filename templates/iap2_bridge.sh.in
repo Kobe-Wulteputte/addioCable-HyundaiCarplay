@@ -335,7 +335,7 @@ chan_mon(){
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
 # Three failed restarts in a row on 5 GHz -> back to the proven 2.4 GHz config.
 ap_keeper(){
-  LOG=$APLOG; n=0; fails=0
+  LOG=$APLOG; n=0; fails=0; bt_restarts=0
   L "keeper start: $(ap_brief) conf $(cat "$R/ap_conf" 2>/dev/null)"
   while :; do
     sleep 5
@@ -349,6 +349,20 @@ ap_keeper(){
         case "$(cat "$R/ap_conf" 2>/dev/null)" in *5g-*)
           [ $fails -ge 3 ] && { conf_24 > "$R/ap_conf"; L "5 GHz failed $fails times - falling back to 2.4 GHz"; fails=0; } ;;
         esac
+      fi
+    fi
+    if [ ! -f "$R/bootrun.pid" ] && [ -s "$R/pid" ] && [ -s "$CONF" ]; then
+      bp=$(cat "$R/pid" 2>/dev/null)
+      if [ -n "$bp" ] && ! kill -0 "$bp" 2>/dev/null; then
+        if [ "$bt_restarts" -lt 10 ]; then
+          bt_restarts=$((bt_restarts+1))
+          L "iap2bt (pid $bp) exited - watchdog restart #$bt_restarts"
+          setsid "$B/iap2bt" run "$CONF" >> "$BLOG" 2>&1 < /dev/null &
+          echo $! > "$R/pid"
+        elif [ "$bt_restarts" -eq 10 ]; then
+          bt_restarts=11
+          L "iap2bt watchdog cap reached (10 restarts) - stopping retries"
+        fi
       fi
     fi
   done
@@ -1148,13 +1162,13 @@ connect_early=30"
   else L "full AP setup"; ap_up; fi
   write_ids   # again, now that wlan0 (the deviceID) exists
   ensure_ll6
+  dhcp_up
   CH=$(ap_chan); CH=${CH:-6}
   if [ -z "$BR" ]; then write_conf; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
   elif [ "$AP_SSID" != "$(sed -n 's/^ssid=//p' "$CONF")" ] || [ "$AP_PSK" != "$(sed -n 's/^passphrase=//p' "$CONF")" ]; then
     L "the AP that came up differs from the saved config - restarting iap2bt with it"
     stop_bridge; sleep 1; write_conf; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
   fi
-  dhcp_up
   if boot_check; then
     echo 0 > "$TRIAL"
     L "came up: start at boot OK (trial reset)"
