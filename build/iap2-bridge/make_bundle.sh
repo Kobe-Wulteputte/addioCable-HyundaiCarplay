@@ -18,11 +18,23 @@ if [ -s "$PSK_FILE" ]; then PSK=$(cat "$PSK_FILE"); else PSK=$(python3 -c 'impor
 
 [ -s "$STOCK" ] || { echo "missing $STOCK (the unit's vbtd-51)"; exit 1; }
 sha=$(shasum -a 256 "$STOCK" | cut -d' ' -f1)
-[ "$sha" = "55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0" ] || { echo "stock vbtd sha mismatch: $sha"; exit 1; }
-
 mkdir -p "$B" "$D/out"
-# 1. patched vbtd + blobs
-python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch.inc" | tail -1
+PATCH_260128_INC="$D/vbtd_patch.inc"
+PATCH_260820_INC="$D/vbtd_patch_260820.inc"
+case "$sha" in
+  55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0)
+    python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch.inc" | tail -1
+    PATCH_260128_INC="$D/out/vbtd_patch.inc"
+    ;;
+  36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16)
+    python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260820.inc" VBTD_260820 | tail -1
+    PATCH_260820_INC="$D/out/vbtd_patch_260820.inc"
+    ;;
+  *)
+    echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07... or 260820 36276845...)"
+    exit 1
+    ;;
+esac
 # 2. iap2bt (static musl) — rebuild automatically if missing or older than Rust sources
 IAP=$SHARE/target/x86_64-unknown-linux-musl/release/iap2bt
 if [ ! -s "$IAP" ] || [ -n "$(find "$SHARE/src" "$SHARE/Cargo.toml" -newer "$IAP" 2>/dev/null | head -1)" ]; then
@@ -66,7 +78,7 @@ EOF
   rm -f "$B/libhudshim.so"
 fi
 # 4. script
-python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$D/out/vbtd_patch.inc" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
+PATCH_260820_INC="$PATCH_260820_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
 chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 [ -s "$B/libhudshim.so" ] && chmod 755 "$B/libhudshim.so"
 
@@ -74,7 +86,7 @@ chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 bash -n "$B/iap2_bridge.sh" || { echo "generated script fails bash -n"; exit 1; }
 file "$B/iap2bt" | grep -q "ELF 64-bit LSB" || { echo "iap2bt is not an x86-64 ELF"; exit 1; }
 psha=$(shasum -a 256 "$D/out/vbtd-51.patched" | cut -c1-16)
-grep -q "VBTD_PATCHED_SHA=$psha" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha"; exit 1; }
+grep -qE "VBTD(_260820)?_PATCHED_SHA=$psha" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha"; exit 1; }
 grep -qE "ssid=\"$SSID\"|SSID=$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded"; exit 1; }
 
 cat > "$B/DEPLOY.md" <<EOF

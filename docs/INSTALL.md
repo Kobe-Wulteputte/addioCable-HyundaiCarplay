@@ -1,7 +1,7 @@
 # Install (USB-only)
 
-For the **Linux-based Gen5W_L** unit with the **260128** build. Android-based Gen5W variants are a
-different platform and are not this installer.
+For the **Linux-based Gen5W_L** unit with the **260128** or **260820** build. Android-based Gen5W
+variants are a different platform and are not this installer.
 
 ## What you need
 
@@ -33,8 +33,8 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
    It copies the bundle, backs up the existing `payload.sh`, and arms the `deploy` marker.
 2. Engine/accessory on, head unit fully started. Insert the stick.
    The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
-   `libCarPlayAppFramework.so` hashes (260128), and the Broadcom Wi-Fi radio. If anything differs
-   it writes `INSTALL.log` on the stick and **changes nothing**.
+   `libCarPlayAppFramework.so` hashes (`260128` or `260820`), and the Broadcom Wi-Fi radio. If
+   anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
 3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart`, then
    reboots. Remove the stick while it reboots.
 4. Pair the iPhone once over Bluetooth ("Ioniq 6"); it receives the AP credentials and starts

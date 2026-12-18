@@ -4,6 +4,7 @@
 Usage: gen_iap2_bridge.py TEMPLATE PATCH_INC CPAAC_INC OUT SSID PSK [HUDSHIM_INC]
 Every substitution is asserted so a template edit cannot silently produce a broken script.
 """
+import os
 import sys
 
 
@@ -13,10 +14,16 @@ def main():
 
     tpl, patch_inc, cpaac_inc, out, ssid, psk = sys.argv[1:7]
     hudshim_inc = sys.argv[7] if len(sys.argv) == 8 else None
+    patch_260820_inc = os.environ.get(
+        "PATCH_260820_INC",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "vbtd_patch_260820.inc"),
+    )
     with open(tpl, "r", encoding="utf-8") as f:
         s = f.read()
     with open(patch_inc, "r", encoding="utf-8") as f:
         p = f.read().rstrip("\n")
+    with open(patch_260820_inc, "r", encoding="utf-8") as f:
+        p260820 = f.read().rstrip("\n")
     with open(cpaac_inc, "r", encoding="utf-8") as f:
         c = f.read().rstrip("\n")
     if hudshim_inc:
@@ -32,7 +39,8 @@ def main():
             sys.exit(f"substitution '{why}': found {n} occurrences (expected 1)")
         s = s.replace(old, new)
 
-    sub("@@PATCH_INC@@", p, "patch blobs")
+    sub("@@PATCH_INC@@", p, "patch blobs (260128)")
+    sub("@@PATCH_260820_INC@@", p260820, "patch blobs (260820)")
     sub("@@CPAAC_INC@@", c, "cpaac inc")
     sub("@@HUDSHIM_INC@@", h, "hudshim inc")
     sub("SSID=Ioniq5-CarPlay; PSK=change-me-carplay", f"SSID={ssid}; PSK={psk}", "top SSID/PSK")

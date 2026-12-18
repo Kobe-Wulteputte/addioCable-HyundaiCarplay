@@ -15,9 +15,9 @@ Open items: Waze cluster TBT and wireless cluster Now Playing metadata.
 |---|---|---|
 | Rooted unit + USB payload listener (any jailbreak; SINON is the reference) | the root procedure (separate) | `/rw_data` writable; the listener runs `payload.sh` from a FAT/exFAT stick |
 | macOS build host | — | `zig` (0.13/0.14 tested), Homebrew `llvm` (`clang`/`llvm-nm`/`llvm-readelf`/`llvm-objdump`/`llvm-objcopy`), `rustup` stable + `x86_64-unknown-linux-musl`, `python3` |
-| Unit framework | `build/iap2-bridge/unit/libCarPlayAppFramework.so` | must be this unit's file; the shim is ABI-bound (reference sha `e3603e6b…`) |
+| Unit framework | `build/iap2-bridge/unit/libCarPlayAppFramework.so` | must be a supported unit's file (`260128` `e3603e6b…` or `260820` `ac95ce65…`; ABI-identical) |
 | Unit glibc 2.25 libs | `build/iap2-bridge/unitlibs/` | `libc.so.6 libdl.so.2 libpthread.so.0 libm.so.6 libgcc_s.so.1` |
-| Unit stock vbtd-51 | `build/iap2-bridge/vbtd51-stock` | reference sha `55e21d07…`; the patch checks it |
+| Unit stock vbtd-51 | `build/iap2-bridge/vbtd51-stock` | `260128` `55e21d07…` or `260820` `36276845…`; `mkpatch_mac.py` selects the matching profile and the generated script embeds both |
 | Upstream ioniq5-mods iap2-bridge share | vendored: `third_party/ioniq5-mods/iap2-bridge` | base for `iap2bt` source/Cargo and **opus 1.6.1** (GPL-3.0-or-later; `SHARE-NOTES.md`); the build scripts default to it; our modified template/source are in this repo |
 | USB stick | — | exFAT; a static busybox is optional (any name; `sinon-busybox` in our runs) — the payload falls back to `/bin/busybox` |
 
@@ -113,9 +113,12 @@ the CAN path without navigation.
 | `iap2bt` | `5fb8e4ea4f3b55a3e8ccfecc51a77e998708a563294b68a5c0de8e54e51bcf1b` |
 | known-good `libcpaac.so` (share original) | `164981b9202e2b2951d8dd2b6467ebad3d38ba7dbe2c02f0324345f67c9a6446` |
 | socket-only shim (this repo, toolchain-dependent) | `7d031e44…` |
-| stock `vbtd-51` | `55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0` |
-| patched `vbtd-51` | `7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc` |
-| unit `libCarPlayAppFramework.so` | `e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2` |
+| stock `vbtd-51` (`260128`) | `55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0` |
+| patched `vbtd-51` (`260128`) | `7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc` |
+| unit `libCarPlayAppFramework.so` (`260128`) | `e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2` |
+| stock `vbtd-51` (`260820`) | `36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16` |
+| patched `vbtd-51` (`260820`) | `20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8` |
+| unit `libCarPlayAppFramework.so` (`260820`) | `ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793` |
 
 ## Deliberately not committed
 

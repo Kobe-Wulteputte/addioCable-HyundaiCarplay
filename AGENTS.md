@@ -1,7 +1,7 @@
 # AGENTS.md — end-to-end install for the user
 
 This repository installs **wireless CarPlay** on a rooted/jaibroken Hyundai/Kia **Gen5W_L**
-(Linux, 260128). You (the agent) do the host-side work and the analysis; the user does the
+(Linux, `260128` or `260820`). You (the agent) do the host-side work and the analysis; the user does the
 physical steps (plug the stick, start the car, pair the phone, drive). Never claim a car step was
 done unless the logs on the stick say so.
 
@@ -18,8 +18,8 @@ done unless the logs on the stick say so.
 
 ## Gates (stop if any fails)
 
-1. Unit: Linux Gen5W_L, **260128** build; the preflight hashes `55e21d07…` (`vbtd-51`) and
-   `e3603e6b…` (`libCarPlayAppFramework.so`), and a Broadcom Wi-Fi radio (SDIO).
+1. Unit: Linux Gen5W_L, **260128** or **260820** build; the preflight hashes `55e21d07…` / `36276845…` (`vbtd-51`) and
+   `e3603e6b…` / `ac95ce65…` (`libCarPlayAppFramework.so`), and a Broadcom Wi-Fi radio (PCIe or SDIO).
    Android-based Gen5W variants and units with no Wi-Fi radio (some EV6; no `wlan0`, empty
    `/sys/bus/sdio/devices`) are **not supported**: wired CarPlay only.
 2. The unit is rooted and `/rw_data` is writable; the user's jailbreak (SINON or any other) can run

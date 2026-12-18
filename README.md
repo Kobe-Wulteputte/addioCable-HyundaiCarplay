@@ -5,7 +5,7 @@
 **Dongle-free wireless Apple CarPlay for rooted Hyundai/Kia Linux Gen5W_L head units**
 
 [![Status](https://img.shields.io/badge/status-working-2ea44f?style=flat-square)](docs/RUNBOOK.md)
-[![Firmware](https://img.shields.io/badge/Gen5W__L-260128-0969da?style=flat-square)](docs/SUPPORTED.md)
+[![Firmware](https://img.shields.io/badge/Gen5W__L-260128%20%7C%20260820-0969da?style=flat-square)](docs/SUPPORTED.md)
 [![Audio](https://img.shields.io/badge/audio-0%20glitches-2ea44f?style=flat-square)](docs/fixAudio.md)
 [![Install](https://img.shields.io/badge/install-USB%20only%20%2F%20reversible-6f42c1?style=flat-square)](docs/INSTALL.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
@@ -19,10 +19,10 @@
 ---
 
 > [!IMPORTANT]
-> **Supported vehicles (Linux Gen5W_L `260128` + Broadcom Wi-Fi + writable `/rw_data`):**
+> **Supported vehicles (Linux Gen5W_L `260128` or `260820` + Broadcom Wi-Fi + writable `/rw_data`):**
 > - **Hyundai IONIQ 6** — **Verified** (`3gen` cluster TBT, `IONIQ6-CarPlay` AP)
 > - **Hyundai Inster** — **Verified** (auto-detected `2D` cluster TBT, `Inster-CarPlay` AP)
-> - **Hyundai IONIQ 5** — **Potentially supported (untested)** (same Linux Gen5W_L `260128` stack & `3gen` cluster)
+> - **Hyundai IONIQ 5** — **Potentially supported (untested)** (same Linux Gen5W_L `260128`/`260820` stack & `3gen` cluster)
 >
 > Android-based Gen5W units and Wi-Fi-less units (some EV6 trims) are **not supported**.
 > The USB installer runs a fail-closed [preflight check](scripts/preflight.sh) and refuses unsupported units without changing a single file.
@@ -197,7 +197,7 @@ See [usb-control/README.md](usb-control/README.md) for full details.
 | | |
 |---|---|
 | **Vehicles** | **Hyundai IONIQ 6** (verified), **Hyundai Inster** (verified), **Hyundai IONIQ 5** (potentially supported, untested) — Linux Gen5W_L (not ccNC) |
-| **Firmware** | `S5W_L.001.001.260128` |
+| **Firmware** | `S5W_L.001.001.260128` / `S5W_L.001.001.260820` (universal bundle) |
 | **SoC / OS** | Intel Atom A3930 · Linux 4.1 · glibc 2.25 |
 | **Wi-Fi / BT** | Broadcom BCM4359 (`bcmdhd` PCIe/SDIO) · `vbtd-51` |
 

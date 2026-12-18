@@ -8,8 +8,10 @@
 set -u
 ROOT=${ROOT_PREFIX:-}
 SKIP_WIFI=${SKIP_WIFI:-0}
-VBTD_SHA=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
-FW_SHA=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
+VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
+VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
+FW_SHA_260128=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
+FW_SHA_260820=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793
 say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*"; exit 1; }
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
@@ -27,7 +29,12 @@ FW="$ROOT/app/lib/libCarPlayAppFramework.so"
 vh=$(hash "$VBTD"); fh=$(hash "$FW")
 say "vbtd-51 sha256: $vh"
 say "framework sha256: $fh"
-[ "$vh" = "$VBTD_SHA" ] || fail "stock vbtd-51 is not the supported 260128 build (expected $VBTD_SHA)"
+case "$vh" in
+	"$VBTD_SHA_260128") FW_BUILD=260128; FW_SHA=$FW_SHA_260128 ;;
+	"$VBTD_SHA_260820") FW_BUILD=260820; FW_SHA=$FW_SHA_260820 ;;
+	*) fail "stock vbtd-51 is not a supported Gen5W_L build (expected 260128 $VBTD_SHA_260128 or 260820 $VBTD_SHA_260820)" ;;
+esac
+say "firmware build: Gen5W_L $FW_BUILD"
 # The bridge binds its audio shim over the framework at boot, so on a running unit this path is the
 # shim, not the firmware (2026-12-05: 96e999ab… = the socket-only shim, preflight refused a good
 # unit). Accept it only when the genuine copy kept by the bridge is the supported build AND the file
@@ -35,11 +42,11 @@ say "framework sha256: $fh"
 REAL="$ROOT/rw_data/om/a/libCarPlayAppFramework.real.so"
 SHIM="$ROOT/rw_data/om/a/libcpaac.so"
 if [ "$fh" != "$FW_SHA" ]; then
-	say "framework: $fh is not the stock build - checking for the bridge's shim"
-	[ -f "$REAL" ] || fail "libCarPlayAppFramework.so is not the supported 260128 build and no genuine copy exists at $REAL"
+	say "framework: $fh is not the stock $FW_BUILD build - checking for the bridge's shim"
+	[ -f "$REAL" ] || fail "libCarPlayAppFramework.so is not the supported $FW_BUILD build and no genuine copy exists at $REAL"
 	rh=$(hash "$REAL")
-	[ "$rh" = "$FW_SHA" ] || fail "the genuine copy at $REAL is not the supported 260128 build (expected $FW_SHA, got $rh)"
-	[ -f "$SHIM" ] && [ "$fh" = "$(hash "$SHIM")" ] || fail "libCarPlayAppFramework.so is not the supported 260128 build and is not the bridge's staged shim"
+	[ "$rh" = "$FW_SHA" ] || fail "the genuine copy at $REAL is not the supported $FW_BUILD build (expected $FW_SHA, got $rh)"
+	[ -f "$SHIM" ] && [ "$fh" = "$(hash "$SHIM")" ] || fail "libCarPlayAppFramework.so is not the supported $FW_BUILD build and is not the bridge's staged shim"
 	say "framework: audio shim bound over it (genuine copy verified at $REAL)"
 	fh=$rh
 fi
