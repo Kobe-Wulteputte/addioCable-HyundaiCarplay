@@ -318,7 +318,7 @@ prev_sta=$(iw dev wlan0 station dump 2>/dev/null | awk '/^Station /{print $2}' |
 prev_sig=""
 prev_rate=""
 weak_rssi_logged=0
-prev_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
+prev_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" && $3 !~ "^0100007F:" && $3 !~ "^00000000000000000000000001000000:" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
 prev_bt_cnt=$(ls -1 /log_data/backtrace 2>/dev/null | wc -l | tr -d ' ')
 prev_kline=$(dmesg 2>/dev/null | grep -iE 'WLC_E_|ch_switch|segfault|oom-killer|Out of memory|Killed process|gpuHang' | tail -n 1)
 prev_smack=$(dmesg 2>/dev/null | grep -i 'Smack' | tail -n 1)
@@ -470,8 +470,8 @@ while :; do
 		prev_sta=$cur_sta
 	fi
 
-	# 6. AirPlay TCP :7000 established sessions
-	cur_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
+	# 6. AirPlay TCP :7000 established sessions (excluding loopback /info probes)
+	cur_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" && $3 !~ "^0100007F:" && $3 !~ "^00000000000000000000000001000000:" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
 	if [ "${prev_tcp:-0}" -gt 0 ] && [ "${cur_tcp:-0}" -eq 0 ]; then
 		save_session_logs
 		record_event "AIRPLAY_TCP_CLOSED" "All established TCP :7000 AirPlay connections closed (was $prev_tcp)"

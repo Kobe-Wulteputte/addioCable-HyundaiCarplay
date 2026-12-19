@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, UdpSocket};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
 use crate::log;
@@ -114,14 +115,19 @@ pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
 
     let sock = UdpSocket::bind("0.0.0.0:67").map_err(|e| format!("bind :67: {e}"))?;
     sock.set_broadcast(true).map_err(|e| e.to_string())?;
-    let name = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
-    let rc = unsafe {
-        libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
-                         name.as_ptr().cast(), name.as_bytes_with_nul().len() as libc::socklen_t)
-    };
-    if rc != 0 {
-        return Err(format!("SO_BINDTODEVICE {iface}: {}", std::io::Error::last_os_error()));
+    #[cfg(target_os = "linux")]
+    {
+        let name = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
+        let rc = unsafe {
+            libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
+                             name.as_ptr().cast(), name.as_bytes_with_nul().len() as libc::socklen_t)
+        };
+        if rc != 0 {
+            return Err(format!("SO_BINDTODEVICE {iface}: {}", std::io::Error::last_os_error()));
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = iface;
     log!("dhcpd on {iface}: server {server}/{prefix}, pool {}-{}, no router/DNS", pool[0], pool[pool.len() - 1]);
 
     let mut leases: HashMap<[u8; 16], Ipv4Addr> = HashMap::new();

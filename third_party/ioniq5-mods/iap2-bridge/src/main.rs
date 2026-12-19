@@ -322,39 +322,52 @@ async fn wait_spp_closed(conn: &Connection, dev_path: &str, max_wait: Duration) 
         if !serial_ports(conn).await.iter().any(|p| p.starts_with(&prefix)) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
 
-/// Tear down any lingering SPP session on all paired devices (clears zombie RFCOMM channels).
-async fn disconnect_all_spp(conn: &Connection, uuid: &str) {
-    let Some(pid) = vbtd::vbtd_pid() else { return };
-    let ports = serial_ports(conn).await;
-    if ports.is_empty() {
-        return;
+/// Purge any leftover SPP records queued in `rec_rx` from a closed RFCOMM channel and clear the
+/// active UIPC channel before opening a new `ConnectSPP` (must run AFTER `wait_spp_closed` and
+/// BEFORE `ConnectSPP` so the new connection's `0xF0` open marker is never discarded).
+fn drain_stale_rx(
+    rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
+    chan_tx: &watch::Sender<Option<u16>>,
+    known_ports: &mut Vec<String>,
+    dev_prefix: &str,
+) {
+    let mut drained = 0usize;
+    while rec_rx.try_recv().is_ok() {
+        drained += 1;
     }
-    for d in vbtd::discover(conn, pid).await.iter().filter(|o| o.has("DisconnectSPP")) {
-        let prefix = format!("{}/", d.path);
-        if ports.iter().any(|p| p.starts_with(&prefix)) {
-            log!("closing stale SerialPort under {} after failed bring-up", d.path);
-            disconnect_spp_on(conn, d, uuid).await;
-        }
+    let _ = chan_tx.send(None);
+    known_ports.retain(|p| !p.starts_with(dev_prefix));
+    if drained > 0 {
+        log!("purged {drained} stale SPP FIFO record(s) from closed channel before ConnectSPP");
     }
 }
 
 /// ConnectSPP with automatic teardown of any stale/zombie RFCOMM SerialPort (fixes `Ok(6)` busy loop).
-async fn connect_spp_clean(conn: &Connection, dev: &vbtd::Obj, uuid: &str) -> Result<i32, String> {
+async fn connect_spp_clean(
+    conn: &Connection,
+    dev: &vbtd::Obj,
+    uuid: &str,
+    rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
+    chan_tx: &watch::Sender<Option<u16>>,
+    known_ports: &mut Vec<String>,
+) -> Result<i32, String> {
     let prefix = format!("{}/", dev.path);
     if serial_ports(conn).await.iter().any(|p| p.starts_with(&prefix)) {
         log!("stale SerialPort under {} - disconnecting before ConnectSPP", dev.path);
         disconnect_spp_on(conn, dev, uuid).await;
-        wait_spp_closed(conn, &dev.path, Duration::from_millis(1500)).await;
+        wait_spp_closed(conn, &dev.path, Duration::from_millis(2000)).await;
+        drain_stale_rx(rec_rx, chan_tx, known_ports, &prefix);
     }
     let r = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, "iAP2")).await;
     if matches!(r, Ok(6)) {
         log!("ConnectSPP({uuid}) on {} returned Ok(6) (already connected) - forcing DisconnectSPP + retry", dev.path);
         disconnect_spp_on(conn, dev, uuid).await;
-        wait_spp_closed(conn, &dev.path, Duration::from_millis(1500)).await;
+        wait_spp_closed(conn, &dev.path, Duration::from_millis(2000)).await;
+        drain_stale_rx(rec_rx, chan_tx, known_ports, &prefix);
         let r2 = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, "iAP2")).await;
         log!("ConnectSPP({uuid}) retry on {}: {r2:?}", dev.path);
         return r2;
@@ -364,10 +377,16 @@ async fn connect_spp_clean(conn: &Connection, dev: &vbtd::Obj, uuid: &str) -> Re
 }
 
 /// Car-side iAP2 connection: ConnectSPP(phone UUID) on every vbtd Device object.
-async fn connect_phone(conn: &Connection, uuid: &str) {
+async fn connect_phone(
+    conn: &Connection,
+    uuid: &str,
+    rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
+    chan_tx: &watch::Sender<Option<u16>>,
+    known_ports: &mut Vec<String>,
+) {
     let Some(pid) = vbtd::vbtd_pid() else { return };
     for d in vbtd::discover(conn, pid).await.iter().filter(|o| o.has("ConnectSPP")) {
-        let _ = connect_spp_clean(conn, d, uuid).await;
+        let _ = connect_spp_clean(conn, d, uuid, rec_rx, chan_tx, known_ports).await;
     }
 }
 
@@ -530,12 +549,40 @@ fn shim_public_key(path: &str) -> Option<String> {
     (pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit())).then(|| pk.to_ascii_lowercase())
 }
 
+fn fw_shim_mounted() -> bool {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|m| m.contains(" /app/lib/libCarPlayAppFramework.so "))
+        .unwrap_or(false)
+}
+
 async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str, last: &mut String) -> bool {
     if cp.public_key.is_empty() {
         if let Some(pk) = shim_public_key(shim) {
             log!("receiver public key from libcpaac.so ({shim}): {}...", &pk[..16]);
             cp.public_key = pk;
         }
+    }
+    if cp.device_id.is_none() {
+        if let Some(mac) = iface_mac_colon(iface) {
+            cp.device_id = Some(mac);
+        }
+    }
+    // Fast path: when libcpaac.so has written `cpaac.pk` and `wlan0` MAC is known (which matches the
+    // `deviceID` libcpaac.so injects into `/info`), both fields CarPlayStartSession needs are ready
+    // without blocking on mDNS timeouts or hitting libAirPlay's idle `455 Method Not Valid`.
+    if !cp.public_key.is_empty() && cp.device_id.is_some() {
+        let summary = format!(
+            "receiver identity ready from shim + {iface}: port={} device_id={:?} pk={}...",
+            cp.airplay_port,
+            cp.device_id,
+            &cp.public_key[..16.min(cp.public_key.len())]
+        );
+        if summary != *last {
+            log!("{summary}");
+            *last = summary;
+        }
+        state("receiver_info_ok");
+        return true;
     }
     let ip = iface_ipv4(iface);
     let m = tokio::task::spawn_blocking(move || mdns::query(ip)).await.unwrap_or_else(|e| Err(e.to_string()));
@@ -687,6 +734,7 @@ async fn run(c: conf::Conf) {
     let (chan_tx, chan_rx) = watch::channel::<Option<u16>>(None);
     let mut tx_confirmed = false;
     let mut connect_tick = tokio::time::interval(Duration::from_secs(30));
+    connect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     connect_tick.tick().await;
     let mut early: Vec<tokio::time::Instant> =
         c.connect_early.iter().map(|s| tokio::time::Instant::from_std(listened) + Duration::from_secs(*s)).collect();
@@ -714,7 +762,9 @@ async fn run(c: conf::Conf) {
     // LIVI's link opens by sending the iAP2 detect marker itself, so a session must start when vbtd
     // reports a new SPP connection, not only once the phone has sent something.
     let mut ports_tick = tokio::time::interval(Duration::from_millis(1500));
+    ports_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut receiver_tick = tokio::time::interval(Duration::from_secs(10));
+    receiver_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut known_ports = serial_ports(&conn).await;
     log!("SerialPort objects present at start (ignored): {known_ports:?}");
     let link = LinkConfig {
@@ -760,11 +810,32 @@ async fn run(c: conf::Conf) {
                 cp.device_id = Some(mac);
             }
         }
+        let shim_id_path = c.shim_identity.clone();
+        let wifi_if_name = c.wifi_iface.clone();
         tokio::spawn(async move {
+            // If the phone initiated SPP inbound at very early cold boot before AppProjection finished
+            // writing cpaac.pk, wait briefly (while link-layer SYN/ACK proceeds in spawn_link_stream)
+            // so CarPlayStartSession never goes out with pk_len=0.
+            if cp.public_key.is_empty() && fw_shim_mounted() && START.elapsed() < Duration::from_secs(35) {
+                for _ in 0..48 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if cp.device_id.is_none() {
+                        cp.device_id = iface_mac_colon(&wifi_if_name);
+                    }
+                    if let Some(pk) = shim_public_key(&shim_id_path) {
+                        log!("receiver public key arrived during early session #{sid}: {}...", &pk[..16]);
+                        cp.public_key = pk;
+                        break;
+                    }
+                }
+            }
+            if cp.device_id.is_none() {
+                cp.device_id = iface_mac_colon(&wifi_if_name);
+            }
             run_accessory(ev::EvChannel(channel), auth, id, cp, ev_tx, vfeed).await;
             let _ = end_tx.send(sid);
         });
-        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false }
+        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now() }
     };
 
     // iAP2 inside the CarPlay session (tunnel.rs): the shim's FIFOs exist only when the script set
@@ -789,6 +860,7 @@ async fn run(c: conf::Conf) {
     let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, &c.name);
     hud.own = c.hud_own.clone();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(200));
+    hud_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (switch_tx, mut switch_rx) = mpsc::channel::<String>(8);
     spawn_switch_server(switch_tx);
 
@@ -799,7 +871,20 @@ async fn run(c: conf::Conf) {
         }
         let bt_armed = bt_watch.is_enabled(sid, tun_n);
         let bt_due = bt_watch.pending_at();
+        let sess_deadline = if tun.is_none() {
+            session.as_ref().map(|s| {
+                let limit = if s.start_sent {
+                    BT_POST_START_TIMEOUT_SECS
+                } else {
+                    BT_BRINGUP_TIMEOUT_SECS
+                };
+                tokio::time::Instant::from_std(s.started_at + Duration::from_secs(limit))
+            })
+        } else {
+            None
+        };
         tokio::select! {
+            biased;
             Some(rec) = rec_rx.recv() => {
                 if rec.event != 3 {
                     // markers from the vbtd tap: 0xF0 = channel opened + RX-ready sent (offset field
@@ -905,70 +990,6 @@ async fn run(c: conf::Conf) {
                     }
                 }
             }
-            _ = receiver_tick.tick(), if !have_receiver => {
-                have_receiver = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
-            }
-            _ = ports_tick.tick() => {
-                let now = serial_ports(&conn).await;
-                if session.is_none() {
-                    let fresh: Vec<_> = now.iter().filter(|p| !known_ports.contains(p)).cloned().collect();
-                    if !fresh.is_empty() {
-                        log!("new SPP connection object(s): {fresh:?}");
-                        state("spp_connected");
-                        sid += 1;
-                        fresh_conn = false;
-                        bt_watch.cancel_pending();
-                        session = Some(start(&format!("new SerialPort {fresh:?}"), &cp, sid, false));
-                    }
-                }
-                known_ports = now;
-            }
-            Some(ev) = ev_rx.recv() => {
-                match &ev {
-                    BringupEvent::Incoming { msg_id, frame } => {
-                        log!("iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
-                        hud.on_frame(frame);
-                        np.on_frame(*msg_id, frame);
-                    }
-                    other => log!("BRINGUP: {other:?}"),
-                }
-                if matches!(ev, BringupEvent::Identified) {
-                    resyncs = 0;
-                }
-                if matches!(ev, BringupEvent::CarPlayStartSent { .. }) {
-                    if let Some(s) = session.as_mut() {
-                        s.start_sent = true;
-                    }
-                }
-                if let Some(s) = event_stage(&ev) {
-                    state(s);
-                }
-            }
-            Some(g) = end_rx.recv() => {
-                if session.as_ref().is_none_or(|s| s.sid != g) {
-                    continue; // an older session, already replaced
-                }
-                let prev = session.take();
-                let dropped = prev.as_ref().map_or(0, |s| s.dropped);
-                let start_sent = prev.as_ref().is_some_and(|s| s.start_sent);
-                log!("iAP2 session #{g} ended{}", if dropped > 0 { format!(" ({dropped} bytes dropped while gated)") } else { String::new() });
-                if tun.is_none() {
-                    if start_sent {
-                        // CarPlayStartSession succeeded over BT: give the iPhone 15 s to join Wi-Fi
-                        // before re-arming ConnectSPP as a fallback if Wi-Fi handover fails.
-                        log!("CarPlayStartSession was sent - waiting up to {HANDOVER_WAIT_SECS} s for Wi-Fi tunnel");
-                        bt_watch.on_cooldown(Instant::now(), HANDOVER_WAIT_SECS);
-                    } else {
-                        // Handshake failed before CarPlayStartSession: close any zombie RFCOMM channel
-                        // in vbtd (avoids `ConnectSPP -> Ok(6)`) and retry cleanly after 5 s.
-                        disconnect_all_spp(&conn, &c.phone_uuid).await;
-                        resyncs = 0;
-                        dropped_idle = 0;
-                        bt_watch.on_tunnel_end(Instant::now());
-                    }
-                }
-                log!("ready for a new connection");
-            }
             Some(up) = tun_rx.recv() => match up {
                 tunnel::Up::Start => {
                     let Some(down) = tun_down.clone() else { continue };
@@ -1050,6 +1071,27 @@ async fn run(c: conf::Conf) {
                     }
                 }
             },
+            Some(ev) = ev_rx.recv() => {
+                match &ev {
+                    BringupEvent::Incoming { msg_id, frame } => {
+                        log!("iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        hud.on_frame(frame);
+                        np.on_frame(*msg_id, frame);
+                    }
+                    other => log!("BRINGUP: {other:?}"),
+                }
+                if matches!(ev, BringupEvent::Identified) {
+                    resyncs = 0;
+                }
+                if matches!(ev, BringupEvent::CarPlayStartSent { .. }) {
+                    if let Some(s) = session.as_mut() {
+                        s.start_sent = true;
+                    }
+                }
+                if let Some(s) = event_stage(&ev) {
+                    state(s);
+                }
+            }
             Some(ev) = tev_rx.recv() => {
                 match &ev {
                     BringupEvent::Incoming { msg_id, frame } => {
@@ -1062,6 +1104,31 @@ async fn run(c: conf::Conf) {
                 if let Some(s) = event_stage(&ev) {
                     state(&format!("tunnel_{s}"));
                 }
+            }
+            Some(g) = end_rx.recv() => {
+                if session.as_ref().is_none_or(|s| s.sid != g) {
+                    continue; // an older session, already replaced
+                }
+                let prev = session.take();
+                let dropped = prev.as_ref().map_or(0, |s| s.dropped);
+                let start_sent = prev.as_ref().is_some_and(|s| s.start_sent);
+                log!("iAP2 session #{g} ended{}", if dropped > 0 { format!(" ({dropped} bytes dropped while gated)") } else { String::new() });
+                if tun.is_none() {
+                    if start_sent {
+                        // CarPlayStartSession succeeded over BT: give the iPhone 15 s to join Wi-Fi
+                        // before re-arming ConnectSPP as a fallback if Wi-Fi handover fails.
+                        log!("CarPlayStartSession was sent - waiting up to {HANDOVER_WAIT_SECS} s for Wi-Fi tunnel");
+                        bt_watch.on_cooldown(Instant::now(), HANDOVER_WAIT_SECS);
+                    } else {
+                        // Do NOT call DisconnectSPP asynchronously here (which races incoming packets
+                        // on ChId:13); connect_spp_clean tears down any stale SerialPort synchronously
+                        // right before the next ConnectSPP retry.
+                        resyncs = 0;
+                        dropped_idle = 0;
+                        bt_watch.on_bringup_failed(Instant::now());
+                    }
+                }
+                log!("ready for a new connection");
             }
             Some(target_addr) = switch_rx.recv() => {
                 log!("switch: UI requested wireless CarPlay on {target_addr}");
@@ -1089,7 +1156,7 @@ async fn run(c: conf::Conf) {
                         resyncs = 0;
                         dropped_idle = 0;
                         state("ui_switch");
-                        let _ = connect_spp_clean(&conn, &d, &c.phone_uuid).await;
+                        let _ = connect_spp_clean(&conn, &d, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
                     } else {
                         log!("switch: no paired vbtd device matched {target_addr}");
                     }
@@ -1098,26 +1165,33 @@ async fn run(c: conf::Conf) {
                 }
             }
             _ = hud_tick.tick() => hud.tick(),
-            _ = connect_tick.tick(), if session.is_none() && tun.is_none() && c.connect_out => {
-                connect_phone(&conn, &c.phone_uuid).await;
-            }
-            _ = tokio::time::sleep_until(early.first().copied().unwrap_or_else(tokio::time::Instant::now)), if !early.is_empty() => {
-                // only while the phone has opened nothing at all: no session, no channel
-                if sid == 0 && chan_rx.borrow().is_none() {
-                    let wifi_ready = ap_on_air().is_some() && iface_has_ll6(&c.wifi_iface);
-                    let rx_ready = receiver_ready(&c.airplay_ports, &c.shim_identity).await;
-                    if !wifi_ready || !rx_ready {
-                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
-                    } else {
-                        early.remove(0);
-                        log!("no iAP2 connection from the phone {} s after ListenSPP - connecting from the car",
-                             listened.elapsed().as_secs());
-                        state("connect_early");
-                        connect_phone(&conn, &c.phone_uuid).await;
+            _ = tokio::time::sleep_until(sess_deadline.unwrap_or_else(tokio::time::Instant::now)), if sess_deadline.is_some() => {
+                if tun.is_none() {
+                    if let Some(mut old) = session.take() {
+                        log!("iAP2 session #{} stalled ({:.1} s, start_sent={}) without Wi-Fi tunnel - closing to allow retry",
+                             old.sid, old.started_at.elapsed().as_secs_f32(), old.start_sent);
+                        state("session_timeout");
+                        let _ = old.wr.shutdown().await;
+                        resyncs = 0;
+                        dropped_idle = 0;
+                        bt_watch.on_bringup_failed(Instant::now());
                     }
-                } else {
-                    early.clear();
                 }
+            }
+            // Background D-Bus / receiver polling runs ONLY while completely idle (no BT session and
+            // no Wi-Fi tunnel) so D-Bus introspection can never starve incoming iAP2 packets or HUD ticks.
+            _ = ports_tick.tick(), if session.is_none() && tun.is_none() => {
+                let now = serial_ports(&conn).await;
+                let fresh: Vec<_> = now.iter().filter(|p| !known_ports.contains(p)).cloned().collect();
+                if !fresh.is_empty() {
+                    log!("new SPP connection object(s): {fresh:?}");
+                    state("spp_connected");
+                    sid += 1;
+                    fresh_conn = false;
+                    bt_watch.cancel_pending();
+                    session = Some(start(&format!("new SerialPort {fresh:?}"), &cp, sid, false));
+                }
+                known_ports = now;
             }
             _ = bt_poll.tick(), if bt_armed && bt_idle && bt_due.is_none() => {
                 if !bt_poll_slow && listened.elapsed() > Duration::from_secs(120) {
@@ -1163,7 +1237,7 @@ async fn run(c: conf::Conf) {
                         } else {
                             log!("no iAP2 connection from the phone - connecting from the car");
                             state("connect_after_bt");
-                            let _ = connect_spp_clean(&conn, &d, &c.phone_uuid).await;
+                            let _ = connect_spp_clean(&conn, &d, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
                             // the fixed timers stay as the backstop, but none sooner than 15 s from now
                             let min = tokio::time::Instant::now() + Duration::from_secs(15);
                             early = early.into_iter().map(|t| t.max(min)).collect();
@@ -1171,6 +1245,30 @@ async fn run(c: conf::Conf) {
                         }
                     }
                 }
+            }
+            _ = tokio::time::sleep_until(early.first().copied().unwrap_or_else(tokio::time::Instant::now)), if !early.is_empty() => {
+                // only while the phone has opened nothing at all: no session, no channel
+                if sid == 0 && chan_rx.borrow().is_none() {
+                    let wifi_ready = ap_on_air().is_some() && iface_has_ll6(&c.wifi_iface);
+                    let rx_ready = receiver_ready(&c.airplay_ports, &c.shim_identity).await;
+                    if !wifi_ready || !rx_ready {
+                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
+                    } else {
+                        early.remove(0);
+                        log!("no iAP2 connection from the phone {} s after ListenSPP - connecting from the car",
+                             listened.elapsed().as_secs());
+                        state("connect_early");
+                        connect_phone(&conn, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                    }
+                } else {
+                    early.clear();
+                }
+            }
+            _ = connect_tick.tick(), if session.is_none() && tun.is_none() && c.connect_out => {
+                connect_phone(&conn, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+            }
+            _ = receiver_tick.tick(), if !have_receiver && session.is_none() && tun.is_none() => {
+                have_receiver = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
             }
         }
     }
@@ -1181,7 +1279,9 @@ const DETECT_MARKER: [u8; 6] = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
 const DEFAULT_BT_RECONNECT_DELAY_SECS: u64 = 3;
 const TUNNEL_END_COOLDOWN_SECS: u64 = 5;
 const HANDOVER_WAIT_SECS: u64 = 15;
-const BT_RETRY_MAX: u8 = 3;
+const BT_BRINGUP_TIMEOUT_SECS: u64 = 45;
+const BT_POST_START_TIMEOUT_SECS: u64 = 60;
+const BT_RETRY_MAX: u8 = 4;
 const BT_RETRY_INTERVAL_SECS: u64 = 20;
 const BT_DEFER_SECS: u64 = 3;
 
@@ -1236,6 +1336,21 @@ impl BtReconnectWatch {
         self.pending = None;
         self.attempts.clear();
         self.cooldown_until = Some(now + Duration::from_secs(secs));
+    }
+
+    /// Called when an SPP bring-up fails or stalls before `CarPlayStartSession`.
+    /// Preserves the per-device `attempts` count (capping total retries at `BT_RETRY_MAX` so a
+    /// non-CarPlay BT phone never loops forever) while allowing the next retry right after the
+    /// 5 s cooldown.
+    fn on_bringup_failed(&mut self, now: Instant) {
+        self.pending = None;
+        let retry_at = now + Duration::from_secs(TUNNEL_END_COOLDOWN_SECS);
+        for (_, next_at) in self.attempts.values_mut() {
+            if *next_at > retry_at {
+                *next_at = retry_at;
+            }
+        }
+        self.cooldown_until = Some(retry_at);
     }
 
     fn observe(
@@ -1331,6 +1446,7 @@ struct Sess {
     gated: bool,
     dropped: usize,
     start_sent: bool,
+    started_at: Instant,
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1615,9 +1731,73 @@ mod tests {
         let (fire3, _) = watch.observe(t3, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 3");
         assert!(watch.take_due(fire3, true).is_some());
 
-        // After BT_RETRY_MAX (3) attempts -> stops until BT disconnects or tunnel starts/ends
-        let t4 = t3 + Duration::from_secs(BT_RETRY_INTERVAL_SECS + 10);
-        assert!(watch.observe(t4, true, 0, 0, &[(&phone, Some(true))]).is_none());
+        // Attempt 4 at +60 s
+        let t4 = t3 + Duration::from_secs(BT_RETRY_INTERVAL_SECS);
+        let (fire4, _) = watch.observe(t4, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 4");
+        assert!(watch.take_due(fire4, true).is_some());
+
+        // After BT_RETRY_MAX (4) attempts -> stops until BT disconnects or tunnel starts/ends
+        let t5 = t4 + Duration::from_secs(BT_RETRY_INTERVAL_SECS + 10);
+        assert!(watch.observe(t5, true, 0, 0, &[(&phone, Some(true))]).is_none());
+    }
+
+    #[test]
+    fn bt_bringup_failure_retries_after_5s_cooldown_and_caps_at_max() {
+        let mut watch = BtReconnectWatch::new(Some(3));
+        let phone = dev("/dev/iphone1");
+        let mut t = Instant::now();
+
+        // Attempt 1 fires at t + 3 s
+        let (f1, _) = watch.observe(t, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 1");
+        assert!(watch.take_due(f1, true).is_some());
+        t = f1 + Duration::from_secs(10);
+
+        // Session #1 fails before CarPlayStartSession -> 5 s cooldown, then retries immediately
+        watch.on_bringup_failed(t);
+        assert!(watch.observe(t + Duration::from_secs(4), true, 1, 0, &[(&phone, Some(true))]).is_none());
+        let (f2, _) = watch
+            .observe(t + Duration::from_secs(TUNNEL_END_COOLDOWN_SECS), true, 1, 0, &[(&phone, Some(true))])
+            .expect("attempt 2 after 5s cooldown");
+        assert!(watch.take_due(f2, true).is_some());
+
+        // Fail attempts 2, 3, 4 -> capped at BT_RETRY_MAX (4), no infinite loop!
+        t = f2 + Duration::from_secs(8);
+        watch.on_bringup_failed(t);
+        let (f3, _) = watch
+            .observe(t + Duration::from_secs(TUNNEL_END_COOLDOWN_SECS), true, 2, 0, &[(&phone, Some(true))])
+            .expect("attempt 3");
+        assert!(watch.take_due(f3, true).is_some());
+
+        t = f3 + Duration::from_secs(8);
+        watch.on_bringup_failed(t);
+        let (f4, _) = watch
+            .observe(t + Duration::from_secs(TUNNEL_END_COOLDOWN_SECS), true, 3, 0, &[(&phone, Some(true))])
+            .expect("attempt 4");
+        assert!(watch.take_due(f4, true).is_some());
+
+        t = f4 + Duration::from_secs(8);
+        watch.on_bringup_failed(t);
+        assert!(
+            watch.observe(t + Duration::from_secs(30), true, 4, 0, &[(&phone, Some(true))]).is_none(),
+            "must stop after BT_RETRY_MAX so non-CarPlay phones never loop forever"
+        );
+    }
+
+    #[test]
+    fn drain_stale_rx_purges_old_fifo_records_and_known_ports() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (chan_tx, chan_rx) = watch::channel(Some(13u16));
+        let mut known_ports = vec![
+            "/dev_58_0F_A5_3F_11_96/serial_00000000_deca_fade_deca_deafdecacafe".to_string(),
+            "/dev_AA_BB_CC_DD_EE_FF/serial_other".to_string(),
+        ];
+        tx.send(fifo::Rec { event: 3, channel: 13, offset: 0, layer_specific: 13, data: vec![0xff, 0x5a] }).unwrap();
+        tx.send(fifo::Rec { event: 5, channel: 13, offset: 0, layer_specific: 13, data: vec![] }).unwrap();
+
+        super::drain_stale_rx(&mut rx, &chan_tx, &mut known_ports, "/dev_58_0F_A5_3F_11_96/");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(*chan_rx.borrow(), None);
+        assert_eq!(known_ports, vec!["/dev_AA_BB_CC_DD_EE_FF/serial_other".to_string()]);
     }
 
     #[test]

@@ -4,8 +4,11 @@
 //! keep-alive ports. Every UDP datagram over IPv4/IPv6, both directions, cut to SNAP bytes, as a
 //! pcap file (Ethernet link type); stops after `secs` or MAX_BYTES.
 
+#[cfg(target_os = "linux")]
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 const SNAP: usize = 160;
@@ -20,6 +23,13 @@ fn is_udp(f: &[u8]) -> bool {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn run(iface: &str, out: &str, secs: u64) -> Result<(u64, u64), String> {
+    let _ = (iface, out, secs, SNAP, MAX_BYTES, is_udp as fn(&[u8]) -> bool);
+    Err("AF_PACKET sniff is only supported on Linux".to_string())
+}
+
+#[cfg(target_os = "linux")]
 pub fn run(iface: &str, out: &str, secs: u64) -> Result<(u64, u64), String> {
     let name = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };

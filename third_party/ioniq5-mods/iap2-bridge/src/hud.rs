@@ -806,7 +806,10 @@ impl Hud {
             let label = c"*";
             // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call
             let r = unsafe {
-                libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0)
+                #[cfg(target_os = "linux")]
+                { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0) }
+                #[cfg(not(target_os = "linux"))]
+                { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0, 0) }
             };
             log!("hud: {} touched every second while guiding (Smack label * {})", self.own,
                  if r == 0 { "set".to_string() } else { format!("not set: {}", std::io::Error::last_os_error()) });
