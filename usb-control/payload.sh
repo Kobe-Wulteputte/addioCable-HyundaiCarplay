@@ -89,8 +89,8 @@ fi
 
 # ---- Flight recorder blackbox (persistent across inserts, zero reboot) ----------------------
 if [ -f "$usb_root/flight-off" ]; then
-	for p in $(cat /run/iap2bt/flightwatch.pid 2>/dev/null); do kill "$p" 2>/dev/null; done
-	rm -f /run/iap2bt/flightwatch.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box"
+	for p in $(cat /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid 2>/dev/null); do kill "$p" 2>/dev/null; done
+	rm -f /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box"
 	mv "$usb_root/flight-off" "$usb_root/flight-off.done" 2>/dev/null
 	log "flight-off: flight recorder watcher stopped and removed (no reboot)"
 	exit 0
@@ -98,10 +98,14 @@ fi
 
 if [ -f "$usb_root/flight-box" ]; then
 	if [ -f "$usb_root/scripts/flight_watch.sh" ] && [ -d /rw_data/om/iap2 ]; then
-		if cp "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null; then
-			chmod 755 /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null
-			chsmack -a '_' /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null || true
-			mv -f /rw_data/om/iap2/flight_watch.sh.new /rw_data/om/iap2/flight_watch.sh
+		_fw_changed=0
+		if ! cmp -s "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh 2>/dev/null; then
+			_fw_changed=1
+			if cp "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null; then
+				chmod 755 /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null
+				chsmack -a '_' /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null || true
+				mv -f /rw_data/om/iap2/flight_watch.sh.new /rw_data/om/iap2/flight_watch.sh
+			fi
 		fi
 		# Refresh iap2_bridge.sh in place (no reboot) if SHA256SUMS passes so next boot rotates history & autostarts watcher
 		if [ -f "$usb_root/iap2/iap2_bridge.sh" ] && [ -f "$usb_root/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
@@ -118,14 +122,14 @@ if [ -f "$usb_root/flight-box" ]; then
 			rm -f /tmp/fb.sum
 		fi
 		fwp=$(cat /run/iap2bt/flightwatch.pid 2>/dev/null)
-		if [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; then
+		if [ "$_fw_changed" -eq 1 ] || [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; then
 			if command -v setsid >/dev/null 2>&1; then
 				setsid sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
 			else
 				sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
 			fi
 			sleep 1
-			log "flight-box: live watcher started (pid $(cat /run/iap2bt/flightwatch.pid 2>/dev/null || echo '?'))"
+			log "flight-box: live watcher active (pid $(cat /run/iap2bt/flightwatch.pid 2>/dev/null || echo '?'))"
 		fi
 	fi
 	if [ -f "$usb_root/scripts/flight_collect.sh" ]; then
