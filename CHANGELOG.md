@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-19 (Cluster/HUD distances in yards/miles, tested on IONIQ 5)
+
+- **Imperial cluster/HUD TBT distances (`src/hud.rs`, `src/conf.rs`, `src/main.rs`):**
+  - Decoded the Gen3 cluster distance-unit encoding from factory-navigation captures on an IONIQ 5 (`260128`): unit nibble `0` = metres, `1` = km (whole + tenths), `2` = miles (whole + tenths), `4` = yards (the value is yards); `0x4E8` byte 6 is `0x60` metric / `0x50` imperial.
+  - `hud.rs` now encodes `0x4CC`, `0x63E`, `0x641` and `0x4E8` distances in the unit the phone reports (`distance_to_maneuver_units` / `distance_remaining_units`, iAP2/LIVI `NavigationDistanceUnit`), with a magnitude fallback (yards below ~0.2 mi) when the phone sends none, instead of hardcoding metric. Metric output is unchanged.
+  - Added `hud_units` (`auto` default: follow the phone; `metric`; `imperial`) in `src/conf.rs`; e.g. `hud_units=imperial` in `iap2_extra.conf` forces yards/miles.
+  - Known limit: the compact near-maneuver `0x4CC` form has no unit field and stays in metres.
+  - Added unit tests pinning the encoding to the captured IONIQ 5 frames (`enc()` / `sub_for()`); they need a Linux host to run because the crate links Linux-only libc.
+
 ## 2026-12-19 (Zero-restart early `libhudshim.so` filter, `>= 1 km` cluster/HUD TBT distances, and session stability)
 
 - **Zero-restart early `libhudshim.so` cluster TBT filter (`om-hudshim-early.service`, default-on — car-verified by `@Kelyaenn`):**

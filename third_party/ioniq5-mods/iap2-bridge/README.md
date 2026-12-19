@@ -361,7 +361,8 @@ page): a clean recording means the car plays it wrong, a garbled one means the d
 
 Bridge config keys (defaults in `src/conf.rs`): `ssid`, `passphrase`, `channel`, `wifi_iface`,
 `airplay_ports`, `link_max_packet` (1024), `link_rto_ms` (3000), `link_retries` (10), `device_id`,
-`public_key`, `connect_out`, `mfi_dev`, `mfi_addr`, …
+`public_key`, `connect_out`, `mfi_dev`, `mfi_addr`, `hud_units` (`auto` follows the phone's iAP2
+route-guidance units; `metric` = m/km; `imperial` = yards/miles), …
 
 ## Building and testing
 

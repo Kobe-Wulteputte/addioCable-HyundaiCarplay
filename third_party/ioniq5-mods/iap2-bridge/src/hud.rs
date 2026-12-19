@@ -322,6 +322,96 @@ fn le(v: u32) -> [u8; 2] {
     (v.min(0xFFFE) as u16).to_le_bytes()
 }
 
+/// Cluster/HUD distance units. Auto follows the phone's iAP2 route-guidance units
+/// (`distance_*_units`); metric/imperial force the system.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Units {
+    #[default]
+    Auto,
+    Metric,
+    Imperial,
+}
+
+impl Units {
+    pub fn parse(s: &str) -> Units {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "metric" | "km" | "m" => Units::Metric,
+            "imperial" | "mi" | "mile" | "miles" | "yd" | "us" | "uk" => Units::Imperial,
+            _ => Units::Auto,
+        }
+    }
+}
+
+/// The car's distance-unit nibble, decoded from the IONIQ 5 cluster capture:
+/// 0 = metres, 1 = km (whole + tenths), 2 = miles (whole + tenths), 4 = yards (value is yards).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sub {
+    Meters,
+    Km,
+    Miles,
+    Yards,
+}
+
+const M_PER_MILE: f64 = 1609.344;
+const M_PER_YARD: f64 = 0.9144;
+/// below this (~0.2 mi) an imperial distance with no explicit phone unit is shown in yards
+const YARDS_BELOW_M: u32 = 322;
+
+/// iAP2/LIVI NavigationDistanceUnit: 1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards.
+fn unit_is_imperial(u: Option<u8>) -> Option<bool> {
+    match u {
+        Some(4) | Some(5) | Some(6) | Some(7) => Some(true),
+        Some(1) | Some(2) | Some(3) => Some(false),
+        _ => None,
+    }
+}
+
+/// Pick the sub-unit for one distance given the resolved system and the phone's own unit (if any).
+fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<u8>) -> Sub {
+    if imperial {
+        match phone_unit {
+            Some(4) | Some(5) => Sub::Miles,
+            Some(6) | Some(7) => Sub::Yards,
+            _ => {
+                if dist_m < YARDS_BELOW_M {
+                    Sub::Yards
+                } else {
+                    Sub::Miles
+                }
+            }
+        }
+    } else {
+        match phone_unit {
+            Some(1) => Sub::Meters,
+            Some(2) | Some(3) => Sub::Km,
+            _ => {
+                if dist_m < 1000 {
+                    Sub::Meters
+                } else {
+                    Sub::Km
+                }
+            }
+        }
+    }
+}
+
+/// Encode a distance (metres) in the given sub-unit: (unit nibble, value for the LE field, tenths).
+fn enc(dist_m: u32, sub: Sub) -> (u8, u16, u8) {
+    match sub {
+        Sub::Meters => (0, dist_m.min(0xFFFE) as u16, 0),
+        Sub::Km => (1, (dist_m / 1000).min(0xFFFE) as u16, ((dist_m % 1000) / 100) as u8),
+        Sub::Yards => (
+            4,
+            ((dist_m as f64 / M_PER_YARD).round() as u32).min(0xFFFE) as u16,
+            0,
+        ),
+        Sub::Miles => {
+            let tenths = (dist_m as f64 / (M_PER_MILE / 10.0)).round() as u32;
+            (2, (tenths / 10).min(0xFFFE) as u16, (tenths % 10) as u8)
+        }
+    }
+}
+
 fn be(v: u32) -> [u8; 2] {
     (v.min(0xFFFE) as u16).to_be_bytes()
 }
@@ -351,6 +441,8 @@ struct Route {
     current: Vec<u16>,
     dist_to_maneuver: Option<u32>,
     dist_remaining: Option<u32>,
+    dist_to_maneuver_units: Option<u8>,
+    dist_remaining_units: Option<u8>,
     time_remaining: Option<u64>,
     road: Option<String>,
     dest: Option<String>,
@@ -379,6 +471,8 @@ pub struct Hud {
     /// the flag file for libhudshim.so ("" = none)
     pub own: String,
     owned_at: Option<Instant>,
+    /// distance units on the cluster/HUD (default Auto: follow the phone)
+    pub units: Units,
 }
 
 fn system_utc() -> u64 {
@@ -426,6 +520,7 @@ impl Hud {
             now_utc: system_utc,
             own: String::new(),
             owned_at: None,
+            units: Units::Auto,
         }
     }
 
@@ -505,6 +600,8 @@ impl Hud {
             r.current = list.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
         }
         r.dist_to_maneuver = m.distance_to_maneuver.or(r.dist_to_maneuver);
+        r.dist_to_maneuver_units = m.distance_to_maneuver_units.or(r.dist_to_maneuver_units);
+        r.dist_remaining_units = m.distance_remaining_units.or(r.dist_remaining_units);
         if before.1 != r.current {
             r.near = false;
         }
@@ -647,35 +744,43 @@ impl Hud {
 
         match self.profile {
             Profile::Gen3 => {
+                // Resolve the unit system once for the whole route. Auto follows the phone's iAP2
+                // route-guidance units; if the phone sent none, Auto stays metric (stock behaviour).
+                let imp = match self.units {
+                    Units::Metric => false,
+                    Units::Imperial => true,
+                    Units::Auto => unit_is_imperial(r.dist_to_maneuver_units.or(r.dist_remaining_units))
+                        .unwrap_or(false),
+                };
                 let d = le(dist);
                 f.can.push((0x4CC, if near {
                     [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0, 0]
-                } else if dist < 1000 {
-                    [lk.code, 0, 0, 0xFF, d[0], d[1], 0xF0, 0]
                 } else {
-                    let km = le(dist / 1000);
-                    [lk.code, 0, 0, 0xFF, km[0], km[1], 0xF1, (((dist % 1000) / 100) << 4) as u8]
+                    let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
+                    let v = le(val as u32);
+                    [lk.code, 0, 0, 0xFF, v[0], v[1], 0xF0 | nb, t << 4]
                 }));
-                let list_entry = |m_opt: Option<u32>| -> (u8, u8, [u8; 2]) {
+                // (unit nibble, tenths, LE value) for the 0x63E / 0x641 list entries
+                let list_entry = |m_opt: Option<u32>, unit: Option<u8>| -> (u8, u8, [u8; 2]) {
                     match m_opt {
                         None => (0x0F, 0x0F, [0xFF, 0xFF]),
-                        Some(v) if v < 1000 => (0x00, 0x00, le(v)),
-                        Some(v) => (0x01, ((v % 1000) / 100) as u8, le(v / 1000)),
+                        Some(v) => {
+                            let (nb, val, t) = enc(v, sub_for(v, imp, unit));
+                            (nb, t, le(val as u32))
+                        }
                     }
                 };
                 let next = |k: u16| cur.and_then(|c| r.maneuvers.get(&(c + k)));
                 let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().map(|n| n.distance_between.unwrap_or(0));
-                let (u1, t1, w1) = list_entry(Some(dist));
-                let (u2, t2, w2) = list_entry(next_gap(1));
-                let (u3, t3, w3) = list_entry(next_gap(2));
+                let (u1, t1, w1) = list_entry(Some(dist), r.dist_to_maneuver_units);
+                let (u2, t2, w2) = list_entry(next_gap(1), None);
+                let (u3, t3, w3) = list_entry(next_gap(2), None);
                 f.can.push((0x63E, [(t1 << 4) | u1, (t3 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
-                f.can.push((0x4E8, if rem < 1000 {
-                    let x = le(rem);
-                    [0x00, eh, em, arrow, x[0], x[1], 0x60, 0]
-                } else {
-                    let x = le(rem / 1000);
-                    [((((rem % 1000) / 100) as u8) << 4) | 0x01, eh, em, arrow, x[0], x[1], 0x60, 0]
+                f.can.push((0x4E8, {
+                    let (nb, val, t) = enc(rem, sub_for(rem, imp, r.dist_remaining_units));
+                    let x = le(val as u32);
+                    [(t << 4) | nb, eh, em, arrow, x[0], x[1], if imp { 0x50 } else { 0x60 }, 0]
                 }));
                 f.can.push((0x641, [0xFF, 0xFF, 0xFF, (u2 << 4) | u1, u3, 0xFF, 0xFF, 0xFF]));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination);
@@ -982,6 +1087,45 @@ pub fn demo_route() -> Vec<(u64, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Pins the imperial encoding to the real IONIQ 5 cluster frames captured 2026-12-19
+    // (collected/hud-shim.log). 0x4E8 destination: 1.2 mi -> d0=0x22, d4d5=01 00; 270 yd ->
+    // d0=0x04, d4d5=0E 01. 0x4CC/0x63E turn: 100 yd -> value 100, unit nibble 4.
+    #[test]
+    fn imperial_enc_matches_ioniq5_capture() {
+        // 1.2 mi destination (~1931 m): nibble 2 (miles), whole 1, tenths 2
+        let (nb, val, t) = enc(1931, Sub::Miles);
+        assert_eq!((nb, t), (2, 2));
+        assert_eq!(le(val as u32), [0x01, 0x00]);
+        // 270 yd (~247 m): nibble 4 (yards), value 270 LE = 0E 01
+        let (nb, val, t) = enc(247, Sub::Yards);
+        assert_eq!((nb, t), (4, 0));
+        assert_eq!(le(val as u32), [0x0E, 0x01]);
+        // 100 yd turn (~91 m): value 100 LE = 64 00
+        let (nb, val, _) = enc(91, Sub::Yards);
+        assert_eq!((nb, le(val as u32)), (4, [0x64, 0x00]));
+        // metric unchanged: 670 m -> nibble 0, value 670; 1500 m -> nibble 1 km, tenths 5
+        assert_eq!(enc(670, Sub::Meters), (0, 670, 0));
+        assert_eq!(enc(1500, Sub::Km), (1, 1, 5));
+    }
+
+    #[test]
+    fn sub_for_follows_phone_and_magnitude() {
+        // phone unit wins
+        assert_eq!(sub_for(300, true, Some(7)), Sub::Yards);
+        assert_eq!(sub_for(50, true, Some(4)), Sub::Miles);
+        // imperial, no phone unit: magnitude switch at ~0.2 mi
+        assert_eq!(sub_for(247, true, None), Sub::Yards);
+        assert_eq!(sub_for(1931, true, None), Sub::Miles);
+        // metric
+        assert_eq!(sub_for(500, false, None), Sub::Meters);
+        assert_eq!(sub_for(1500, false, None), Sub::Km);
+        // iAP2/LIVI unit classification
+        assert_eq!(unit_is_imperial(Some(7)), Some(true));
+        assert_eq!(unit_is_imperial(Some(4)), Some(true));
+        assert_eq!(unit_is_imperial(Some(2)), Some(false));
+        assert_eq!(unit_is_imperial(None), None);
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
