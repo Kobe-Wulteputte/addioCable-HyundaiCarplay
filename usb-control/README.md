@@ -21,6 +21,8 @@ and reboots the head unit.
 ├── disable-ap          empty marker: next boot = stock (home Wi-Fi, SSH)
 ├── enable-ap           empty marker: next boot = AP + CarPlay
 ├── collect             copy logs + diagnostics to collected/ and diag/ (no reboot)
+├── hudshim-off / -on   disable or re-enable early cluster TBT filter (on by default)
+├── flight-box / -off   persistent non-rebooting in-drive blackbox + snapshotter (off by default)
 ├── diag-on / diag-off  toggle heavy DLT/channel/shim diagnostics (off by default)
 ├── sniff-on / sniff-off toggle 15-min UDP pcap capture at boot (off by default)
 └── iap2/               bundle files for deploy

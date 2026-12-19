@@ -26,7 +26,12 @@ install -m 755 "$B/iap2_bridge.sh" "$OUT/usb/iap2/iap2_bridge.sh"
 if [ -s "$B/libcpaac.so" ]; then install -m 755 "$B/libcpaac.so" "$OUT/usb/iap2/libcpaac.so"; else echo "warn: no libcpaac.so (video-only bundle)"; fi
 if [ -s "$B/libhudshim.so" ]; then install -m 755 "$B/libhudshim.so" "$OUT/usb/iap2/libhudshim.so"; fi
 install -m 644 "$SVC" "$OUT/usb/iap2/om-iap2-boot.service"
+HSVC="$D/build/iap2-bridge/out/om-hudshim-early.service"
+if [ -s "$HSVC" ] && [ -s "$B/libhudshim.so" ]; then install -m 644 "$HSVC" "$OUT/usb/iap2/om-hudshim-early.service"; fi
 install -m 755 "$D/scripts/capture-cluster.sh" "$OUT/usb/scripts/capture-cluster.sh"
+install -m 755 "$D/scripts/flight_watch.sh" "$OUT/usb/scripts/flight_watch.sh"
+install -m 755 "$D/scripts/flight_collect.sh" "$OUT/usb/scripts/flight_collect.sh"
+install -m 755 "$D/scripts/flight_watch.sh" "$OUT/usb/iap2/flight_watch.sh"
 install -m 755 "$D/scripts/preflight.sh" "$OUT/usb/scripts/preflight.sh"
 install -m 755 "$D/scripts/probe-wifi.sh" "$OUT/usb/scripts/probe-wifi.sh"
 install -m 755 "$D/install.sh" "$OUT/install.sh"

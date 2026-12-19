@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-19 (Zero-restart early `libhudshim.so` filter, `>= 1 km` cluster/HUD TBT distances, and session stability)
+
+- **Zero-restart early `libhudshim.so` cluster TBT filter (`om-hudshim-early.service`, default-on — car-verified by `@Kelyaenn`):**
+  - Diagnosed and car-verified on IONIQ 6 (`260128`) by **`@Kelyaenn`** (Kelyan Pegeot Selme): while CarPlay guides, built-in `AppNavi` keeps writing `0x4CC 08 00 00 <heading>` (compass on heading changes / roundabouts) as well as passive junction-assist `0x640` countdowns and TP `0x680`/`0x681` lane splits through `micommanager_userspace` -> `/dev/ttyS1`, overriding CarPlay's TBT card and road names.
+  - Added `build/iap2-bridge/out/om-hudshim-early.service` (`DefaultDependencies=no`, `After=rw_data.mount`, `Before=dbus-com.lge.car.micom.service`, ordering-only with no `Requires=`) and `hudshimearly` / `hudshimwait` in `templates/iap2_bridge.sh.in`: bind-mounts `libhudshim.so` over `/usr/lib/libdlt.so.2.17.0` before `micommanager_userspace` starts (~4.7 s), removes the bind as soon as `micommanager_userspace` maps it (~5.7 s) with **zero service restarts**, supports both `260128` and `260820` `libdlt.so.2.17.0` hashes, and falls back to stock after 2 incomplete boots (`hudshim.trial`).
+  - Enabled by default on wireless CarPlay boots (`hudshim-off` / `nohudshim` / `iap2_nohudshim` to disable; `hudshim-on` to re-enable; skipped automatically when `autostart` is off or `wiredboot` is active).
+- **Cluster & HUD `>= 1000 m` (`km`) TBT distance fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported with drive traces by `@Kelyaenn`):**
+  - Fixed `0x4CC` far-maneuver `km` byte 6 from `0x01` to `0xF1` (`(TBT_BarLevel=0xF << 4) | TBT_Scale=1`), matching OEM `AppNavi` (`sendClusterTurnData_3GEN_Linux`) so the cluster renders distances `>= 1.0 km` instead of leaving the distance field blank until `< 1000 m`.
+  - Fixed `0x63E` (and companion `0x641` unit nibbles) to encode `>= 1000 m` entries as `(tenths << 4) | 0x01` + whole `km` LE and `0xF` / `0xFFFF` for absent following turns (`sendClusterTBTListInfo_Linux`).
+- **Mid-drive `AppProjection` crash fix, readiness-gated `ConnectSPP`, zombie RFCOMM cleanup & flight recorder (`src/nowplaying.rs`, `src/main.rs`, `scripts/flight_watch.sh`, `scripts/flight_collect.sh`):**
+  - Deduplicated 2-3 Hz `elapsed_ms`-only `0x5001` ticks in `nowplaying.rs` so `0x55FB` is only injected on real metadata/playback/app changes, preventing an OEM `AppProjection` `QString` race (`SIGABRT` double-free) on long drives.
+  - Gated `ConnectSPP` on `receiver_ready` (`cpaac.pk` + `127.0.0.1:7000` listening) so iAP2 never starts before `AppProjection` finishes booting or while `AppManager` restarts `AppProjection` for reverse cameras; added `wlan0` MAC `device_id` fallback.
+  - Added D-Bus `DisconnectSPP(uuid)` cleanup whenever a stale `SerialPort` remains open, `ConnectSPP` returns `Ok(6)` (`ALREADY_CONNECTED`), or BT bring-up fails before `CarPlayStartSession`.
+  - Added optional low-wear `flight-box` / `flight-off` USB flight recorder (`flight_watch.sh` + `flight_collect.sh`) and 3-boot log history rotation (`/rw_data/om/history/prev-1..3`).
+
 ## 2026-12-12 (Hotfix: disable `libhudshim.so` by default)
 
 - **Boot hotfix (`templates/iap2_bridge.sh.in`):**

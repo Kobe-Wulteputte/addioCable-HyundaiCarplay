@@ -22,6 +22,7 @@ ALL_MARKERS=(
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu
 	hud-demo capture-cluster pull-libs probe-wifi
+	hudshim-on hudshim-off flight-box flight-off
 )
 
 clear_markers() {

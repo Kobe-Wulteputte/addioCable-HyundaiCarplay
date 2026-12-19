@@ -49,7 +49,7 @@ usb_mounts(){ awk '$2 ~ "^/media/usb"||$2 ~ "^/run/media"||$2 ~ "^/mnt/usb"{prin
 copy_usb(){
   for m in $(usb_mounts); do
     mount -o remount,rw "$m" 2>/dev/null
-    for f in "$OM"/iap2-bridge-*.log "$BLOG" "$VBTCAP" "$OM/iap2-ap-recipe.log" "$OM/iap2-dhcp.log" "$OM/iap2-ap.log" "$OM/iap2-wpa5.log" "$DLTCAP" "$DLTLIVE" "$OM/iap2-cpaac.log" "$OM/iap2-sockets.log" "$OM/iap2-udp.pcap"; do [ -f "$f" ] && cp "$f" "$m/" 2>/dev/null; done
+    for f in "$OM"/iap2-bridge-*.log "$OM/iap2-hudshim.log" "$BLOG" "$VBTCAP" "$OM/iap2-ap-recipe.log" "$OM/iap2-dhcp.log" "$OM/iap2-ap.log" "$OM/iap2-wpa5.log" "$DLTCAP" "$DLTLIVE" "$OM/iap2-cpaac.log" "$OM/iap2-sockets.log" "$OM/iap2-udp.pcap"; do [ -f "$f" ] && cp "$f" "$m/" 2>/dev/null; done
   done
   chsmack -a '*' "$OM" "$OM"/iap2-*.log "$BLOG" "$VBTCAP" 2>/dev/null; sync 2>/dev/null
 }
@@ -598,7 +598,7 @@ ensure_ll6(){
 }
 
 ap_down(){
-  for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" "$R/flightwatch.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
   # the AP stays (it is the owner's access path); supplicantmanager may run again
   systemctl unmask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   for t in iptables ip6tables; do
@@ -831,8 +831,13 @@ hudshim_off_reason(){
 }
 hudshim_wanted(){
   [ -n "$(hudshim_off_reason)" ] && return 1
-  [ -f "$OM/iap2/hudshim_on" ] && return 0
-  for m in $(usb_mounts); do [ -f "$m/iap2_hudshim_on" ] && return 0; done
+  return 0
+}
+hudshim_dlt_ok(){
+  case "${1:-}" in
+    '') return 1 ;;
+    "${HUDSHIM_DLT_SHA:-}"|"${HUDSHIM_DLT_260820_SHA:-}"|f40763fb5019fe36bc2f42dc3c706e690776ee0fcb199d7bb012943986f02325|476a413decce0430a6a81e53ec4c375ee34532d6ccbfdcb60e59aebedf4ba144) return 0 ;;
+  esac
   return 1
 }
 unbind_dlt(){ n=0; while umount -l "$DLT" 2>/dev/null; do n=$((n+1)); [ "$n" -ge 12 ] && break; done; return 0; }
@@ -862,9 +867,64 @@ hudshim_up(){
     fi
     return 0
   fi
-  if ! hudshim_wanted; then L "hudshim: off (default; opt-in via hudshim_on)"; return 0; fi
-  L "hudshim: runtime micommanager restart disabled to avoid systemd Requires= cascade (early-boot mechanism required)"
+  if ! hudshim_wanted; then L "hudshim: off ($(hudshim_off_reason))"; return 0; fi
+  L "hudshim: not mapped at early boot (om-hudshim-early.service activates on next boot; runtime micommanager restart disabled)"
   return 0
+}
+# Zero-restart early load (unit om-hudshim-early.service, Before=dbus-com.lge.car.micom.service):
+# binds libhudshim.so over libdlt.so.2.17.0 before micommanager_userspace starts so micommanager maps
+# the shim on its first start, and a background waiter removes the bind right after. Supports both
+# 260128 and 260820 libdlt hashes and falls back to stock after 2 incomplete boots (hudshim.trial).
+hudshim_early(){
+  [ -n "${HUDSHIM_SHA:-}" ] || { L "hudshim early: this build has no libhudshim - nothing to do"; return 0; }
+  [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || { L "hudshim early: autostart off - left stock"; return 0; }
+  [ -f "$OM/iap2/nohudshim" ] && { L "hudshim early: off ($OM/iap2/nohudshim)"; return 0; }
+  [ -f "$OM/iap2/wiredboot" ] && { L "hudshim early: wiredboot - left stock"; return 0; }
+  p=$(mm_pid)
+  [ -z "$p" ] || { L "hudshim early: micommanager_userspace already running (pid $p) - too late, left stock"; return 0; }
+  ht=$(cat "$OM/iap2/hudshim.trial" 2>/dev/null); case "$ht" in ''|*[!0-9]*) ht=0;; esac
+  if [ "$ht" -ge 2 ]; then
+    L "hudshim early: the last $ht boots with the filter did not fully come up - left stock (deploy or hudshim-on re-arms it)"
+    return 0
+  fi
+  echo $((ht+1)) > "$OM/iap2/hudshim.trial"
+  MM=$(dirname "$HUDSHIM_REAL")
+  grep -q " $DLT " /proc/mounts 2>/dev/null && unbind_dlt
+  s1=$(sha "$DLT")
+  if ! hudshim_dlt_ok "$s1"; then
+    L "hudshim early: unsupported libdlt sha (${s1:-none}) - left stock"
+    return 0
+  fi
+  s2=$(sha "$HUDSHIM_REAL")
+  if [ "$s2" != "$s1" ]; then
+    cp "$DLT" "$HUDSHIM_REAL.new" 2>/dev/null && chmod 755 "$HUDSHIM_REAL.new" 2>/dev/null && \
+      chsmack -a '_' "$HUDSHIM_REAL.new" 2>/dev/null && mv -f "$HUDSHIM_REAL.new" "$HUDSHIM_REAL" 2>/dev/null
+    s2=$(sha "$HUDSHIM_REAL")
+  fi
+  s3=$(sha "$MM/libhudshim.so")
+  if [ "$s2" != "$s1" ] || [ "$s3" != "$HUDSHIM_SHA" ]; then
+    L "hudshim early: sha check failed (libdlt ${s1:-none}, copy ${s2:-none}, shim ${s3:-none}) - left stock"
+    return 0
+  fi
+  mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  rm -f "$R/hudshim.off"; : >> "$HUDSHIMLOG"; chmod 666 "$HUDSHIMLOG"; chsmack -a '*' "$HUDSHIMLOG" 2>/dev/null
+  mount --bind "$MM/libhudshim.so" "$DLT" 2>>"$LOG" || { L "hudshim early: bind FAILED - left stock"; return 0; }
+  setsid sh "$0" hudshimwait < /dev/null > /dev/null 2>&1 &
+  L "hudshim early: shim bound over $DLT before micommanager starts (waiter pid $!)"
+}
+hudshim_wait(){
+  i=0; seen=0; ok=""
+  while [ $i -lt 240 ]; do
+    p=$(mm_pid)
+    if [ -n "$p" ]; then
+      grep -q "$HUDSHIM_REAL" "/proc/$p/maps" 2>/dev/null && { ok=$p; break; }
+      seen=$((seen+1)); [ $seen -ge 40 ] && break
+    fi
+    sleep 0.25; i=$((i+1))
+  done
+  unbind_dlt
+  if [ -n "$ok" ]; then L "hudshim early: ON - micommanager_userspace pid $ok mapped the shim (bind removed, nothing restarted)"
+  else L "hudshim early: micommanager_userspace (pid '$(mm_pid)') did not map the shim in time - bind removed, stock"; fi
 }
 hudshim_summary(){
   R_ "===== cluster TBT filter (micommanager + libhudshim.so) ====="
@@ -1082,7 +1142,7 @@ MODE=on
 case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
 [ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1177,6 +1237,29 @@ bt_ui_unbind(){
   done
 }
 
+rotate_boot_history(){
+  mkdir -p "$OM/history" 2>/dev/null
+  if [ -s "$BLOG" ] || [ -s "$BOOTLOG" ] || [ -s "$APLOG" ]; then
+    rm -rf "$OM/history/prev-3" 2>/dev/null
+    [ -d "$OM/history/prev-2" ] && mv -f "$OM/history/prev-2" "$OM/history/prev-3" 2>/dev/null
+    [ -d "$OM/history/prev-1" ] && mv -f "$OM/history/prev-1" "$OM/history/prev-2" 2>/dev/null
+    mkdir -p "$OM/history/prev-1" 2>/dev/null
+    for _hf in "$BOOTLOG" "$BLOG" "$APLOG" "$DLOG" "$OM/iap2-hudshim.log"; do
+      [ -s "$_hf" ] && cp -f "$_hf" "$OM/history/prev-1/$(basename "$_hf")" 2>/dev/null
+    done
+    [ -d "$OM/flight-last-session" ] && cp -rf "$OM/flight-last-session" "$OM/history/prev-1/last-session" 2>/dev/null || true
+    chsmack -a '*' "$OM/history" "$OM/history/prev-1" "$OM/history/prev-1"/* 2>/dev/null || true
+  fi
+}
+start_flight_watch(){
+  fw="$OM/iap2/flight_watch.sh"
+  [ -f "$fw" ] || return 0
+  fp=$(cat "$R/flightwatch.pid" 2>/dev/null)
+  [ -n "$fp" ] && kill -0 "$fp" 2>/dev/null && return 0
+  setsid sh "$fw" < /dev/null > /dev/null 2>&1 &
+  L "flight recorder watcher started (pid $!)"
+}
+
 case "$MODE" in
 apkeeper)
   ap_keeper; exit 0
@@ -1186,6 +1269,12 @@ chanmon)
   ;;
 dltkeeper)
   dlt_keeper; exit 0
+  ;;
+hudshimearly)
+  UP=1; LOG=$OM/iap2-hudshim.log; : > "$LOG"; hudshim_early; sync 2>/dev/null; exit 0
+  ;;
+hudshimwait)
+  UP=1; LOG=$OM/iap2-hudshim.log; hudshim_wait; sync 2>/dev/null; exit 0
   ;;
 wired)   # wired-CarPlay baseline: the shim only logs (kill switch set once it is loaded) + live DLT.
   # Run it, then plug the phone in by USB: the session SETUPs / audio streams of a session whose
@@ -1211,6 +1300,7 @@ audio|audio_off)   # only the media audio fix: audio = install/refresh, audio_of
   audio_summary
   ;;
 boot)   # start at boot, early part - see "start at boot" above. Must stay quick: the launcher waits.
+  rotate_boot_history
   UP=1; LOG=$BOOTLOG; : > "$LOG"
   L "==== start at boot: early part (before AppProjection and vbtd start)  build $VBTD_PATCHED_SHA ===="
   R_ "  own smack label: $(cat /proc/self/attr/current 2>/dev/null) (the unit runs it as _, like Run from USB), work dir $B"
@@ -1292,6 +1382,7 @@ connect_early=30"
   fi
   if boot_check; then
     echo 0 > "$TRIAL"
+    [ -f "$OM/iap2/hudshim.trial" ] && echo 0 > "$OM/iap2/hudshim.trial"
     L "came up: start at boot OK (trial reset)"
     hudshim_up
     lane_send
@@ -1301,6 +1392,7 @@ connect_early=30"
   fi
   [ -f "$OM/iap2/once" ] && { rm -f "$OM/iap2/once"; L "one-shot boot: bridge applied early once (autostart untouched)"; }
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null
+  start_flight_watch
   if diag_wanted; then
     setsid sh "$B/iap2_bridge.sh" dltkeeper < /dev/null > /dev/null 2>&1 &
     echo $! > "$R/dltkeeper.pid"; L "DLT live collector started (pid $!)"
@@ -1325,7 +1417,7 @@ on)
   L "==== iAP2 BT bridge: ON   uid=$(id -u)  build $VBTD_PATCHED_SHA ===="
   smack_state
   # a clean, stock starting point
-  stop_bridge; for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done; unbind_vbtd
+  stop_bridge; for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" "$R/flightwatch.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done; unbind_vbtd
   # om_carplay's `off` restarts AppProjection (the receiver), so only run it if its binds are live
   if [ -x "$OM/om_carplay.sh" ] && grep -qE ' /app/bin/(iAP2Service-2.0|BluetoothHMI|AppProjection) ' /proc/mounts; then
     sh "$OM/om_carplay.sh" off >/dev/null 2>&1; L "om_carplay binds were live - reverted"
@@ -1362,6 +1454,7 @@ on)
   R_ "===== receiver identity ====="; "$B/iap2bt" info-test "$CONF" >> "$LOG" 2>&1
   start_iap2bt
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null
+  start_flight_watch
   if diag_wanted; then
     setsid sh "$B/iap2_bridge.sh" dltkeeper < /dev/null > /dev/null 2>&1 &
     echo $! > "$R/dltkeeper.pid"; L "DLT live collector started (pid $!, log $(basename "$DLTLIVE"))"
@@ -1439,9 +1532,11 @@ uninstall)
   mount -o remount,rw / 2>/dev/null || true
   rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
   rm -f /etc/systemd/system/om-iap2-boot.service
+  rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
+  rm -f /etc/systemd/system/om-hudshim-early.service
   systemctl daemon-reload 2>/dev/null || true
-  rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$R"
-  rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM"/iap2-*.log
+  rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$OM/history" "$OM/flight-last-session" "$R"
+  rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log
   rmdir "$OM" 2>/dev/null || true
   sync 2>/dev/null || true
   echo "RESULT: DONE addioCable uninstalled (log: $LOG)"
@@ -1453,6 +1548,7 @@ uninstall)
   ;;
 esac
 R_ ""; R_ "================ DONE - Export logs -> USB, send iap2-bridge-*.log + iap2bt.log + vbt-capture.log + iap2-dlt.log ================"
+
 case "$MODE" in
   on) finish DONE "bridge $(kill -0 "$(cat "$R/pid" 2>/dev/null)" 2>/dev/null && echo running || echo NOT running), AP $(ap_on_air && echo on air || echo DOWN)" ;;
   status) finish DONE "last milestone: $(grep -v tap_event "$R/state" 2>/dev/null | tail -1)" ;;

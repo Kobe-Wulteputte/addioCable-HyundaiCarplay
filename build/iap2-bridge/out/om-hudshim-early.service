@@ -1,0 +1,20 @@
+[Unit]
+Description=owner-menu: cluster TBT filter (libhudshim) before micommanager starts
+# Ordering only (no Requires= on micom): if this unit is skipped or fails, micommanager starts stock.
+DefaultDependencies=no
+RequiresMountsFor=/rw_data
+After=rw_data.mount
+Before=dbus-com.lge.car.micom.service
+ConditionPathExists=/rw_data/om/iap2/autostart
+ConditionPathExists=!/rw_data/om/iap2/nohudshim
+ConditionPathExists=!/rw_data/om/iap2/wiredboot
+ConditionPathExists=/rw_data/om/mm/libhudshim.so
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=10
+ExecStart=/bin/sh /rw_data/om/iap2/iap2_bridge.sh hudshimearly
+
+[Install]
+WantedBy=multi-user.target

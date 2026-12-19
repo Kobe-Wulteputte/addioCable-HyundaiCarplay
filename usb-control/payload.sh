@@ -4,12 +4,18 @@
 # A/B switches, log collection, and clean rollback.
 #
 # Key markers (empty files at the stick root; renamed to <marker>.done after running):
-#   deploy         preflight gate -> install bundle + boot unit + autostart -> reboot
+#   deploy         preflight gate -> install bundle + boot units + autostart -> reboot
+#   hudshim-off    disable the early cluster TBT filter (live pass-through + stock on next boot)
+#   hudshim-on     re-enable the early cluster TBT filter (default on)
+#   flight-box     persistent non-rebooting in-drive blackbox + snapshotter
+#   flight-off     stop and remove the in-drive blackbox watcher (no reboot)
 #   uninstall      (or uninstall.txt) remove boot unit, autostart, bundle & logs -> reboot to stock
 #   disable-ap     remove autostart -> reboot to stock (home Wi-Fi + SSH)
 #   enable-ap      enable autostart + reset trial -> reboot to wireless CarPlay AP
 #   collect        copy logs + system diagnostics to collected/ and diag/ (no reboot)
 #   collect-keep   same as collect, stays armed across inserts
+#   flight-box     persistent crash/disconnect blackbox: dumps past + live logs to flight-logs/ & keeps watcher running (no reboot)
+#   flight-off     stop and remove the in-drive flight recorder watcher (no reboot)
 #   finalize       reset audio config to compiled defaults, re-arm autostart, dump state
 #   diag-on/off    enable/disable heavy DLT/channel/shim diagnostics (off by default)
 #   sniff-on/off   enable/disable 15-min UDP pcap capture at boot (off by default)
@@ -61,13 +67,15 @@ if [ -n "$UNINST_MARK" ]; then
 	mount -o remount,rw / 2>/dev/null || true
 	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
 	rm -f /etc/systemd/system/om-iap2-boot.service
+	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
+	rm -f /etc/systemd/system/om-hudshim-early.service
 	systemctl daemon-reload 2>/dev/null || true
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
-	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio
-	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/iap2-*.log
+	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio /rw_data/om/history /rw_data/om/flight-last-session
+	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/flight-recorder.log /rw_data/om/iap2-*.log
 	rmdir /rw_data/om 2>/dev/null || true
-	rm -f "$usb_root/deploy" "$usb_root/collect" "$usb_root/collect-keep" 2>/dev/null
+	rm -f "$usb_root/deploy" "$usb_root/collect" "$usb_root/collect-keep" "$usb_root/flight-box" 2>/dev/null
 	for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do
 		[ -f "$_um" ] && mv -f "$_um" "$usb_root/uninstall.done" 2>/dev/null
 	done
@@ -78,6 +86,58 @@ fi
 
 # Optional read-only reverse-engineering probes (only if placed on the stick).
 [ -f "$usb_root/probes.sh" ] && . "$usb_root/probes.sh"
+
+# ---- Flight recorder blackbox (persistent across inserts, zero reboot) ----------------------
+if [ -f "$usb_root/flight-off" ]; then
+	for p in $(cat /run/iap2bt/flightwatch.pid 2>/dev/null); do kill "$p" 2>/dev/null; done
+	rm -f /run/iap2bt/flightwatch.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box"
+	mv "$usb_root/flight-off" "$usb_root/flight-off.done" 2>/dev/null
+	log "flight-off: flight recorder watcher stopped and removed (no reboot)"
+	exit 0
+fi
+
+if [ -f "$usb_root/flight-box" ]; then
+	if [ -f "$usb_root/scripts/flight_watch.sh" ] && [ -d /rw_data/om/iap2 ]; then
+		if cp "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null; then
+			chmod 755 /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null
+			chsmack -a '_' /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null || true
+			mv -f /rw_data/om/iap2/flight_watch.sh.new /rw_data/om/iap2/flight_watch.sh
+		fi
+		# Refresh iap2_bridge.sh in place (no reboot) if SHA256SUMS passes so next boot rotates history & autostarts watcher
+		if [ -f "$usb_root/iap2/iap2_bridge.sh" ] && [ -f "$usb_root/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
+			grep ' iap2/iap2_bridge.sh$' "$usb_root/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
+			if [ -s /tmp/fb.sum ] && ( cd "$usb_root" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
+				if ! cmp -s "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh 2>/dev/null; then
+					cp "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh.new && \
+					chmod 755 /rw_data/om/iap2/iap2_bridge.sh.new && \
+					chsmack -a '_' /rw_data/om/iap2/iap2_bridge.sh.new 2>/dev/null && \
+					mv -f /rw_data/om/iap2/iap2_bridge.sh.new /rw_data/om/iap2/iap2_bridge.sh && \
+					log "flight-box: refreshed /rw_data/om/iap2/iap2_bridge.sh (boot history + watcher autostart)"
+				fi
+			fi
+			rm -f /tmp/fb.sum
+		fi
+		fwp=$(cat /run/iap2bt/flightwatch.pid 2>/dev/null)
+		if [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; then
+			if command -v setsid >/dev/null 2>&1; then
+				setsid sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
+			else
+				sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
+			fi
+			sleep 1
+			log "flight-box: live watcher started (pid $(cat /run/iap2bt/flightwatch.pid 2>/dev/null || echo '?'))"
+		fi
+	fi
+	if [ -f "$usb_root/scripts/flight_collect.sh" ]; then
+		snap=$(sh "$usb_root/scripts/flight_collect.sh" "$usb_root" 2>/dev/null)
+		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
+	fi
+	_more=0
+	for _m in deploy collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+		[ -f "$usb_root/$_m" ] && { _more=1; break; }
+	done
+	[ "$_more" -eq 1 ] || exit 0
+fi
 
 # ---- Read-only Wi-Fi hardware probe (no reboot) --------------------------------------------
 if [ -f "$usb_root/probe-wifi" ]; then
@@ -165,7 +225,7 @@ if [ -f "$usb_root/collect" ] || [ -f "$usb_root/collect-keep" ]; then
 		mv "$usb_root/collected" "$usb_root/collected-prev"
 	fi
 	mkdir -p "$usb_root/collected"
-	for f in cpaac-live.log iap2bt.log iap2-bridge-boot.log iap2-on.out cluster-dbus.log iap2-udp.pcap iap2-ap.log; do
+	for f in cpaac-live.log iap2bt.log iap2-bridge-boot.log iap2-hudshim.log iap2-on.out cluster-dbus.log iap2-udp.pcap iap2-ap.log; do
 		[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f" && log "collected $f"; }
 	done
 	[ -f /run/iap2bt/cpaac.log ] && { cp /run/iap2bt/cpaac.log "$usb_root/collected/cpaac-run.log"; log "collected cpaac-run.log"; }
@@ -391,7 +451,7 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 	mkdir -p /rw_data/om/iap2 || { log "deploy: FAILED creating /rw_data/om/iap2 - aborting"; exit 1; }
 	chsmack -a '_' /rw_data/om /rw_data/om/iap2 2>/dev/null || true
 	rm -f /rw_data/om/iap2/hudshim_on
-	for f in iap2_bridge.sh iap2bt libcpaac.so libhudshim.so; do
+	for f in iap2_bridge.sh iap2bt libcpaac.so libhudshim.so flight_watch.sh; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if ! ( cp "$usb_root/iap2/$f" "/rw_data/om/iap2/$f.new" && chmod 755 "/rw_data/om/iap2/$f.new" && mv -f "/rw_data/om/iap2/$f.new" "/rw_data/om/iap2/$f" ); then
 			rm -f "/rw_data/om/iap2/$f.new"
@@ -419,6 +479,15 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
 	if [ -f "$usb_root/wireless" ]; then rm -f /rw_data/om/iap2/wiredboot; mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null; log "wiredboot flag removed (deploy)"; fi
 	if [ -f "$usb_root/display-stock" ]; then rm -f /rw_data/om/iap2/display.conf; : > /rw_data/om/iap2/display_stock; open_smack /rw_data/om/iap2/display_stock; mv "$usb_root/display-stock" "$usb_root/display-stock.done" 2>/dev/null; log "display-stock flag set (deploy)"; fi
+	if [ -f "$usb_root/hudshim-off" ]; then
+		: > /rw_data/om/iap2/nohudshim; open_smack /rw_data/om/iap2/nohudshim
+		mv "$usb_root/hudshim-off" "$usb_root/hudshim-off.done" 2>/dev/null
+		log "hudshim-off with deploy"
+	elif [ -f "$usb_root/hudshim-on" ]; then
+		rm -f /rw_data/om/iap2/nohudshim
+		mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
+		log "hudshim-on with deploy"
+	fi
 	if [ -f "$usb_root/iap2/om-iap2-boot.service" ]; then
 		if ! mount -o remount,rw / 2>/dev/null; then
 			log "deploy: warning - mount -o remount,rw / failed"
@@ -430,6 +499,25 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 			exit 1
 		fi
 		chsmack -a '_' /etc/systemd/system/om-iap2-boot.service 2>/dev/null || true
+		# Early cluster TBT filter (om-hudshim-early.service, Before=dbus-com.lge.car.micom.service):
+		# enabled by default when libhudshim.so is in the bundle unless nohudshim is set.
+		rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+		if [ ! -f /rw_data/om/iap2/nohudshim ] && [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
+			grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
+			if mkdir -p /rw_data/om/mm && cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+			   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+			   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
+			   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
+				chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
+				chsmack -a '_' /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so /etc/systemd/system/om-hudshim-early.service 2>/dev/null || true
+				echo 0 > /rw_data/om/iap2/hudshim.trial
+				chsmack -a '_' /rw_data/om/iap2/hudshim.trial 2>/dev/null || true
+				log "deploy: cluster TBT filter ON - om-hudshim-early.service installed (loads before micommanager)"
+			else
+				rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+				log "deploy: cluster TBT filter staging FAILED - left off"
+			fi
+		fi
 		systemctl daemon-reload 2>/dev/null || true
 		if ! : > /rw_data/om/iap2/autostart || ! echo 0 > /rw_data/om/iap2/boot.trial; then
 			log "deploy: FAILED writing autostart/boot.trial - aborting"
@@ -443,6 +531,42 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 	log "deploy done - rebooting (collect armed for next insert)"
 	reboot_hu
 	exit 0
+fi
+
+# ---- Cluster TBT filter toggles -------------------------------------------------------------
+if [ -f "$usb_root/hudshim-off" ]; then
+	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	: > /rw_data/om/iap2/nohudshim; open_smack /rw_data/om/iap2/nohudshim
+	: > /run/iap2bt/hudshim.off; open_smack /run/iap2bt/hudshim.off
+	mount -o remount,rw / 2>/dev/null || true
+	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+	systemctl daemon-reload 2>/dev/null || true
+	mv "$usb_root/hudshim-off" "$usb_root/hudshim-off.done" 2>/dev/null
+	log "hudshim-off: live pass-through active + om-hudshim-early.service removed (stock micommanager from next boot, no reboot)"
+	exit 0
+fi
+
+if [ -f "$usb_root/hudshim-on" ]; then
+	mkdir -p /rw_data/om/iap2
+	rm -f /rw_data/om/iap2/nohudshim /run/iap2bt/hudshim.off
+	echo 0 > /rw_data/om/iap2/hudshim.trial
+	chsmack -a '_' /rw_data/om/iap2/hudshim.trial 2>/dev/null || true
+	if [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
+		grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
+		mount -o remount,rw / 2>/dev/null || true
+		if mkdir -p /rw_data/om/mm /etc/systemd/system/multi-user.target.wants && \
+		   cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+		   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+		   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
+		   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
+			chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
+			chsmack -a '_' /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so /etc/systemd/system/om-hudshim-early.service 2>/dev/null || true
+			systemctl daemon-reload 2>/dev/null || true
+		fi
+	fi
+	mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
+	log "hudshim-on: om-hudshim-early.service armed - rebooting to load before micommanager"
+	reboot_hu; exit 0
 fi
 
 # ---- Rebooting mode toggles ----------------------------------------------------------------
@@ -528,6 +652,7 @@ if [ -f "$usb_root/enable-ap" ]; then
 	mkdir -p /rw_data/om/iap2
 	: > /rw_data/om/iap2/autostart
 	echo 0 > /rw_data/om/iap2/boot.trial
+	[ -f /rw_data/om/iap2/hudshim.trial ] && echo 0 > /rw_data/om/iap2/hudshim.trial
 	mv "$usb_root/enable-ap" "$usb_root/enable-ap.done" 2>/dev/null
 	log "enable-ap: autostart set, trial reset -> rebooting to CarPlay AP"
 	reboot_hu; exit 0

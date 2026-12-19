@@ -8,9 +8,11 @@
 //! micommanager does:
 //!   0x4CC maneuver   `<mode> 00 00 <arrow> <metres LE> 00 00` within 400 m (mode 0D turn, 1F
 //!                    U-turn, 60+k/C0+k roundabout, 71 destination; arrow = clockwise angle in
-//!                    7.5 degree steps), else `<HUD code> 00 00 ff <metres LE> f0 00`; 09/0A
-//!                    calculating, 03 guidance ended
-//!   0x63E distances  `00 00 <to this turn> <this -> next> <next -> the one after>` (metres LE)
+//!                    7.5 degree steps), `<HUD code> 00 00 ff <metres LE> f0 00` up to 999 m,
+//!                    else `<HUD code> 00 00 ff <km LE> f1 <tenths<<4>`; 09/0A calculating,
+//!                    03 guidance ended
+//!   0x63E/0x641      TBT list distances (`<t1<<4|u1> <t3<<4|t2> <d1 LE> <d2 LE> <d3 LE>`,
+//!                    0x641 `ff ff ff <u2<<4|u1> <u3> ff ff ff`; u=0 m, 1 km, F none)
 //!   0x640 approach   `<metres to the turn LE> 00 00 ff ff ff <bar %>` (bar 90..10 over 400 m)
 //!   0x4E8 destination `<tenths<<4 | unit> <ETA h> <ETA m> <arrow> <distance LE> 60 00`
 //!   text, via the micom's own ISO-TP (`AA 04 03 <n> <id> <len> <msg> 00 <xor>`), on 0x6E7:
@@ -565,6 +567,7 @@ impl Hud {
                     (0x4E8, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]),
                     (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]),
                     (0x63E, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]),
+                    (0x641, [0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF]),
                     (0x4CC, [0x08, 0, 0, 0, 0, 0, 0, 0]),
                 ]
                 .iter()
@@ -651,12 +654,21 @@ impl Hud {
                     [lk.code, 0, 0, 0xFF, d[0], d[1], 0xF0, 0]
                 } else {
                     let km = le(dist / 1000);
-                    [lk.code, 0, 0, 0xFF, km[0], km[1], 0x01, (((dist % 1000) / 100) << 4) as u8]
+                    [lk.code, 0, 0, 0xFF, km[0], km[1], 0xF1, (((dist % 1000) / 100) << 4) as u8]
                 }));
+                let list_entry = |m_opt: Option<u32>| -> (u8, u8, [u8; 2]) {
+                    match m_opt {
+                        None => (0x0F, 0x0F, [0xFF, 0xFF]),
+                        Some(v) if v < 1000 => (0x00, 0x00, le(v)),
+                        Some(v) => (0x01, ((v % 1000) / 100) as u8, le(v / 1000)),
+                    }
+                };
                 let next = |k: u16| cur.and_then(|c| r.maneuvers.get(&(c + k)));
-                let gap = |k: u16| next(k).and_then(|n| n.distance_between).unwrap_or(0);
-                let (g1, g2) = (le(gap(1)), le(gap(2)));
-                f.can.push((0x63E, [0, 0, d[0], d[1], g1[0], g1[1], g2[0], g2[1]]));
+                let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().map(|n| n.distance_between.unwrap_or(0));
+                let (u1, t1, w1) = list_entry(Some(dist));
+                let (u2, t2, w2) = list_entry(next_gap(1));
+                let (u3, t3, w3) = list_entry(next_gap(2));
+                f.can.push((0x63E, [(t1 << 4) | u1, (t3 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
                 f.can.push((0x4E8, if rem < 1000 {
                     let x = le(rem);
@@ -665,6 +677,7 @@ impl Hud {
                     let x = le(rem / 1000);
                     [((((rem % 1000) / 100) as u8) << 4) | 0x01, eh, em, arrow, x[0], x[1], 0x60, 0]
                 }));
+                f.can.push((0x641, [0xFF, 0xFF, 0xFF, (u2 << 4) | u1, u3, 0xFF, 0xFF, 0xFF]));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination);
                 f.street = (!street.is_empty()).then(|| text_street(&street));
                 let mut codes = vec![lk.code];
@@ -755,7 +768,7 @@ impl Hud {
         self.touch_own();
         let id_tag = match self.profile { Profile::Gen3 => "4CC", Profile::Classic2D => "115" };
         let note = format!("{id_tag} {} | list {} | lanes {}",
-            f.can.first().map_or(String::new(), |(_, d)| crate::hex(&d[..6], 6)),
+            f.can.first().map_or(String::new(), |(_, d)| crate::hex(&d[..8], 8)),
             f.list.as_deref().map_or(String::new(), |l| crate::hex(&l[..5], 5)),
             if f.lanes.is_some() { "on" } else { "off" });
         if note != self.last_note {
@@ -1349,5 +1362,69 @@ mod tests {
         drop(rx);
         h.send(vec![can(0x4CC, &[0; 8])]);
         assert!(h.out.is_none(), "disconnected receiver must clear self.out");
+    }
+
+    #[test]
+    fn km_maneuver_distances_use_oem_f1_and_63e_641_encoding() {
+        let mut h = hud();
+        // Match Kelyaenn's 2026-12-19 IONIQ 6 drive cases:
+        // #0: highway right fork (53 -> 0x42) onto A 502, followed by #1 roundabout straight (29 -> 0x60) 14.2 km after
+        let man = |i: u16, kind: u8, angle: Option<i16>, between: Option<u32>, road: &str| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(road.into()),
+                distance_between: between,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: Some(0),
+                junction_type: angle.map(|_| 1),
+                junction_element_angles: Vec::new(),
+                exit_angle: angle,
+                linked_lane_guidance: None,
+                exit_info: None,
+            }
+            .encode()
+        };
+        h.on_frame(&man(0, 53, None, Some(8100), "A 502"));
+        h.on_frame(&man(1, 29, Some(7), Some(14200), "D 559"));
+
+        let upd = |cur: u16, to: u32, rem: u32| {
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.current_maneuver_list = Some(cur.to_be_bytes().to_vec());
+            u.distance_to_maneuver = Some(to);
+            u.distance_remaining = Some(rem);
+            u.encode()
+        };
+
+        // 7,755 m -> 7.7 km: 0x4CC d6 must be 0xF1 (bar=0xF invalid, scale=1 km), d7=0x70
+        h.on_frame(&upd(0, 7755, 25200));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x42, 0x00, 0x00, 0xFF, 0x07, 0x00, 0xF1, 0x70]));
+        // 0x63E: entry 1 = 7.7 km (b0=0x71, b2..3=07 00), entry 2 = 14.2 km (t2=2), entry 3 = none (t3=0xF -> b1=0xF2, b6..7=FF FF)
+        assert_eq!(f.can[1], (0x63E, [0x71, 0xF2, 0x07, 0x00, 0x0E, 0x00, 0xFF, 0xFF]));
+        // 0x641: u1=1 (km), u2=1 (km) -> b3=0x11; u3=0xF (none) -> b4=0x0F
+        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0x11, 0x0F, 0xFF, 0xFF, 0xFF]));
+
+        // 14,215 m on final maneuver #1 (no #2/#3): 14.2 km -> 60 00 00 FF 0E 00 F1 20
+        h.on_frame(&upd(1, 14215, 18000));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x0E, 0x00, 0xF1, 0x20]));
+        assert_eq!(f.can[1], (0x63E, [0x21, 0xFF, 0x0E, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF1, 0x0F, 0xFF, 0xFF, 0xFF]));
+
+        // 5,991 m -> 5.9 km: 60 00 00 FF 05 00 F1 90
+        h.on_frame(&upd(1, 5991, 9500));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x05, 0x00, 0xF1, 0x90]));
+
+        // Dropping below 1,000 m (923 m) switches back to far metres (0xF0, 0x00)
+        h.on_frame(&upd(1, 923, 4500));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x9B, 0x03, 0xF0, 0x00]));
+        assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x9B, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF0, 0x0F, 0xFF, 0xFF, 0xFF]));
     }
 }

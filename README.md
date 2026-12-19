@@ -47,7 +47,7 @@
 | Wireless CarPlay at boot | **Working** | Automatic via `om-iap2-boot.service` + autostart |
 | BT iAP2 pairing & 5 GHz AP | **Working** | Patched `vbtd` + `iap2bt` (auto-named `IONIQ6-CarPlay` / `Inster-CarPlay`, ch149) |
 | Media audio (AAC-LC 102) | **Fixed** | Exact-frame timeline (`frames=1`) + EMA delay (`ema_ms=500`) |
-| Cluster + HUD turn-by-turn | **Working** | Verified on **IONIQ 6** (`3gen`) and **Inster** (`2D`, auto-detected) with **Apple Maps** & **Google Maps** |
+| Cluster + HUD turn-by-turn | **Working** | Verified on **IONIQ 6** (`3gen`, zero-restart `libhudshim.so` filter + `km`/`m` distances) and **Inster** (`2D`, auto-detected) with **Apple Maps** & **Google Maps** |
 | Display scale / DPI | **Fixed** | Matches wired CarPlay |
 | Offline USB install & rollback | **Working** | Fail-closed `preflight.sh` + `SHA256SUMS` verification |
 | Siri & phone calls | **Working** | Opus 16/24 kHz + echo cancelling (ECNR) |
@@ -150,6 +150,8 @@ Compiled defaults need **zero configuration files** (`frames=1`, `ema_ms=500`). 
 |---|:---:|---|
 | `disable-ap` / `enable-ap` | Yes | Toggle between stock boot (home Wi-Fi + SSH) and CarPlay AP |
 | `collect` / `collect-keep` | No | Copy logs + system diagnostics to `collected/` and `diag/` |
+| `hudshim-off` / `hudshim-on` | No / Yes | Disable or re-enable the early `libhudshim.so` cluster TBT filter (on by default) |
+| `flight-box` / `flight-off` | No | Arm persistent non-rebooting in-drive anomaly recorder + snapshotter, or stop it |
 | `diag-on` / `diag-off` | No | Toggle heavy diagnostics (DLT live collector, tmpfs channel monitor, shim WAV/biquad) |
 | `sniff-on` / `sniff-off` | Yes | Toggle 15-minute UDP pcap capture on `wlan0` at boot |
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline |
@@ -203,5 +205,5 @@ See [usb-control/README.md](usb-control/README.md) for full details.
 
 </details>
 
-Built on `ioniq5-mods` and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**); Hyundai Inster `2D` cluster CAN layout informed by [cohaolain/ndg](https://github.com/cohaolain/ndg). See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Built on `ioniq5-mods` and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**); Hyundai Inster `2D` cluster CAN layout informed by [cohaolain/ndg](https://github.com/cohaolain/ndg) (tested on Inster by **Keevy**); zero-restart early `libhudshim.so` cluster filter (`om-hudshim-early.service`) and IONIQ 6 `> 1 km` TBT drive diagnostics contributed by **[Kelyaenn](https://github.com/kelyaenn)**. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 Proprietary Hyundai/LG binaries, secrets (`AP.txt`), and unit logs are strictly excluded and never committed.
