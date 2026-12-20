@@ -16,9 +16,62 @@ V=$(cd "$D" && git describe --tags --always --dirty 2>/dev/null || date +%Y-%m-%
 B="$D/build/iap2-bridge/bundle"
 SVC="$D/build/iap2-bridge/out/om-iap2-boot.service"
 for f in iap2bt iap2_bridge.sh; do
-	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (docs/REPRODUCE.md)"; exit 1; }
+	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (docs/REPRODUCE.md)" >&2; exit 1; }
 done
-[ -s "$SVC" ] || { echo "missing $SVC"; exit 1; }
+[ -s "$SVC" ] || { echo "missing $SVC" >&2; exit 1; }
+
+stale_reasons=()
+IAP_SHARE="$D/third_party/ioniq5-mods/iap2-bridge"
+if [ -n "$(find "$IAP_SHARE/src" "$IAP_SHARE/Cargo.toml" -newer "$B/iap2bt" 2>/dev/null | head -1)" ]; then
+	stale_reasons+=("iap2bt is older than Rust sources")
+fi
+if [ -s "$B/libcpaac.so" ]; then
+	for s in "$D/vendor/cpaac.c" "$D/build/iap2-bridge/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh"; do
+		if [ -s "$s" ] && [ "$s" -nt "$B/libcpaac.so" ]; then
+			stale_reasons+=("libcpaac.so is older than $(basename "$s")")
+			break
+		fi
+	done
+elif [ "${ALLOW_VIDEO_ONLY:-0}" != "1" ] && [ -s "$D/build/iap2-bridge/unit/libCarPlayAppFramework.so" ]; then
+	stale_reasons+=("libcpaac.so is missing from bundle (set ALLOW_VIDEO_ONLY=1 if intentional)")
+fi
+if [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridge/unitlibs/libdl.so.2" ]; then
+	if [ ! -s "$B/libhudshim.so" ]; then
+		stale_reasons+=("libhudshim.so is missing from bundle")
+	else
+		for s in "$IAP_SHARE/hudshim/hudshim.c" "$D/build/iap2-bridge/build_hudshim_zig.sh"; do
+			if [ -s "$s" ] && [ "$s" -nt "$B/libhudshim.so" ]; then
+				stale_reasons+=("libhudshim.so is older than $(basename "$s")")
+				break
+			fi
+		done
+	fi
+elif [ -s "$B/libhudshim.so" ]; then
+	for s in "$IAP_SHARE/hudshim/hudshim.c" "$D/build/iap2-bridge/build_hudshim_zig.sh"; do
+		if [ -s "$s" ] && [ "$s" -nt "$B/libhudshim.so" ]; then
+			stale_reasons+=("libhudshim.so is older than $(basename "$s")")
+			break
+		fi
+	done
+fi
+for s in "$D/templates/iap2_bridge.sh.in" "$D/build/iap2-bridge/gen_iap2_bridge.py" \
+         "$D/build/iap2-bridge/make_bundle.sh" "$D/build/iap2-bridge/cave.s" \
+         "$D/build/iap2-bridge/mkpatch_mac.py" "$B/iap2bt" "$B/libcpaac.so" "$B/libhudshim.so"; do
+	if [ -s "$s" ] && [ "$s" -nt "$B/iap2_bridge.sh" ]; then
+		stale_reasons+=("iap2_bridge.sh is older than $(basename "$s")")
+		break
+	fi
+done
+if [ "${#stale_reasons[@]}" -gt 0 ]; then
+	echo "error: stale or incomplete bundle in $B:" >&2
+	for r in "${stale_reasons[@]}"; do echo "  - $r" >&2; done
+	cat >&2 <<'EOF'
+Rebuild the bundle before running make-release.sh:
+  ./scripts/build-socketonly-shim.sh
+  CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
+EOF
+	exit 1
+fi
 mkdir -p "$OUT/usb/iap2" "$OUT/usb/scripts" "$OUT/docs"
 install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/payload.sh"
 install -m 755 "$B/iap2bt" "$OUT/usb/iap2/iap2bt"

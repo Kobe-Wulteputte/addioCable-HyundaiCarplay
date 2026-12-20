@@ -8,7 +8,7 @@ pub const IAP_CLIENT_UUID: &str = "00000000-DECA-FADE-DECA-DEAFDECACAFE";
 pub const CARPLAY_UUID: &str = "EC884348-CD41-40A2-9727-575D50BF1FD3";
 const VBT_CONFIG: &str = "/app/data/vbt/VBTConfig.json";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Conf {
     pub ssid: String,
     pub passphrase: String,
@@ -60,6 +60,48 @@ pub struct Conf {
     pub ev_range: Option<u16>,
     /// the charge from the car (0x2FC), written by the bridge script's DLT keeper
     pub ev_soc_file: String,
+}
+
+impl std::fmt::Debug for Conf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conf")
+            .field("ssid", &self.ssid)
+            .field("passphrase", &"<redacted>")
+            .field("channel", &self.channel)
+            .field("wifi_iface", &self.wifi_iface)
+            .field("name", &self.name)
+            .field("bt_mac", &self.bt_mac)
+            .field("bt_mac_source", &self.bt_mac_source)
+            .field("fifo", &self.fifo)
+            .field("tx_fifo", &self.tx_fifo)
+            .field("mfi_dev", &self.mfi_dev)
+            .field("mfi_addr", &self.mfi_addr)
+            .field("airplay_ports", &self.airplay_ports)
+            .field("device_id", &self.device_id)
+            .field("public_key", &self.public_key)
+            .field("source_version", &self.source_version)
+            .field("session_env", &self.session_env)
+            .field("listen", &self.listen)
+            .field("phone_uuid", &self.phone_uuid)
+            .field("connect_out", &self.connect_out)
+            .field("connect_early", &self.connect_early)
+            .field("connect_after_bt", &self.connect_after_bt)
+            .field("state_file", &self.state_file)
+            .field("link_max_packet", &self.link_max_packet)
+            .field("link_rto_ms", &self.link_rto_ms)
+            .field("link_retries", &self.link_retries)
+            .field("tunnel_up", &self.tunnel_up)
+            .field("tunnel_down", &self.tunnel_down)
+            .field("shim_identity", &self.shim_identity)
+            .field("hud_tty", &self.hud_tty)
+            .field("hud_profile", &self.hud_profile)
+            .field("hud_own", &self.hud_own)
+            .field("ev", &self.ev)
+            .field("ev_soc", &self.ev_soc)
+            .field("ev_range", &self.ev_range)
+            .field("ev_soc_file", &self.ev_soc_file)
+            .finish()
+    }
 }
 
 impl Conf {
@@ -224,5 +266,14 @@ mod tests {
         let c = load("ev=0\nev_soc=56\nev_range=250\n").unwrap();
         assert!(!c.ev && c.ev_soc == Some(56.0) && c.ev_range == Some(250));
         assert!(load("ev_soc=101\n").is_err());
+    }
+
+    #[test]
+    fn debug_redacts_passphrase() {
+        let c = load("").unwrap();
+        assert_eq!(c.passphrase, "12345678");
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("12345678"), "Debug output must never leak AP passphrase: {dbg}");
+        assert!(dbg.contains("passphrase: \"<redacted>\""));
     }
 }

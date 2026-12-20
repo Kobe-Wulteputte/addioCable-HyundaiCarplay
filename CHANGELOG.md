@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-20 (Hyundai Inster `Classic2D` far-mode & roundabout TBT fix, stale-bundle guard, PSK redaction)
+
+- **Hyundai Inster (`Profile::Classic2D`) cluster TBT fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `hudshim/hudshim.c` — reported with drive log by `@Keevy`, cross-checked against `cohaolain/ndg` 2D `AppNavi` RE):**
+  - Fixed `0x115` (`HU_CLU_PE_02`) far-mode (`> 400 m`) encoding to match OEM Inster `AppNavi` (`sendClusterTurnData_Linux`): `TBT_Direction = 0xFF`, `byte 6 = 0x0F` (`< 1000 m`) or `0x1F` (`>= 1000 m`), and `byte 7 = 0xF0 | tenths` (`TBT_BarLevel = 0xF` off), plus `bar_lvl << 4` in near mode and `0xFF` in `0x123` (`HU_CLU_PE_07`) byte 6 (`BAR_NOLANE`). Previously, far-mode maneuvers sent `TBT_Direction != 0xFF` with `byte 6 = 0x00 / 0x10` and `TBT_BarLevel = 0`, causing the 2D cluster to reject the maneuver card past 400 m.
+  - Added 2D-specific maneuver opcodes in `look_for_profile(..., Profile::Classic2D)` while keeping `Profile::Gen3` (IONIQ 5/6) unchanged: near roundabouts use OEM 2D `0x21` (LHT clockwise) / `0x20` (RHT anticlockwise), highway forks and off-ramps use 2D `0xAD`/`0xAE` (far) and `0x19` + `0x0C`/`0x24` (near), LHT U-turns use `0x48` (far) + `0x1F`/`0x0C` (near), and empty 2D destination TP (`0x49B`) uses 4-byte `F4 00 00 00`.
+  - Added `-pvv:0x55` detection and lazy first-guidance `/proc` re-check when `hud_profile=auto` started before `AppNavi`, and added 2D list CAN IDs `0x507`/`0x3CA` to `libhudshim.so`.
+- **Release packaging guard & log privacy (`scripts/make-release.sh`, `third_party/ioniq5-mods/iap2-bridge/src/conf.rs`):**
+  - `scripts/make-release.sh` now fails closed with rebuild instructions whenever `build/iap2-bridge/bundle/` is older than Rust/C/template sources or missing `libcpaac.so` / `libhudshim.so` when unit build inputs are present, preventing `git pull && ./scripts/make-release.sh` from silently re-packaging stale binaries.
+  - Redacted `passphrase` in `Conf`'s `Debug` implementation so `iap2bt.log` never logs the car's Wi-Fi AP PSK in cleartext.
+
 ## 2026-12-19 (Zero-restart early `libhudshim.so` filter, `>= 1 km` cluster/HUD TBT distances, and session stability)
 
 - **Zero-restart early `libhudshim.so` cluster TBT filter (`om-hudshim-early.service`, default-on — car-verified by `@Kelyaenn`):**
