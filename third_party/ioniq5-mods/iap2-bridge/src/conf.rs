@@ -80,6 +80,9 @@ pub struct Conf {
     pub hud_tty: String,
     /// cluster CAN profile: "auto" (default), "3gen" (IONIQ 5/6: 0x4CC/0x4E8/0x6E7), or "2d" (Inster: 0x115/0x123/0x1E7/0x49B)
     pub hud_profile: String,
+    /// distance units on the cluster/HUD: "auto" (default; follow the phone's iAP2 units),
+    /// "metric" (m/km) or "imperial" (yards/miles)
+    pub hud_units: String,
     /// flag file touched while CarPlay guides, for libhudshim.so in micommanager; empty = none
     pub hud_own: String,
     /// Apple Maps EV routing (ev.rs): plugs in the identification + battery status; `ev=0` = off
@@ -233,6 +236,7 @@ impl Conf {
             shim_identity: get("shim_identity", "/run/iap2bt/cpaac.pk"),
             hud_tty: get("hud_tty", "/dev/ttyS1"),
             hud_profile: get("hud_profile", "auto"),
+            hud_units: get("hud_units", "auto"),
             hud_own: get("hud_own", "/run/om_hud_own"),
             ev: get("ev", "1") != "0",
             ev_soc: match get("ev_soc", "").trim() {
