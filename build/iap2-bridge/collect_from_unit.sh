@@ -19,15 +19,19 @@ for f in libc.so.6 libdl.so.2 libpthread.so.0 libm.so.6; do
   $SSH "cat /lib/$f" > "$D/unitlibs/$f"
 done
 $SSH 'cat /usr/lib/libgcc_s.so.1' > "$D/unitlibs/libgcc_s.so.1" || true
-vsha=$(shasum -a 256 "$D/vbtd51-stock" | cut -d' ' -f1)
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else sha256sum "$1" | cut -d' ' -f1; fi
+}
+vsha=$(sha256_file "$D/vbtd51-stock")
 echo "stock vbtd sha: $vsha"
 case "$vsha" in
   55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0) echo "detected supported Gen5W_L 260128 vbtd-51" ;;
   36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16) echo "detected supported Gen5W_L 260820 vbtd-51" ;;
   *) echo "WARNING: stock vbtd sha differs from documented 260128/260820 builds (patch may not apply)" ;;
 esac
-shasum -a 256 "$D/unit/libCarPlayAppFramework.so" | cut -c1-24
+sha256_file "$D/unit/libCarPlayAppFramework.so" | cut -c1-24
 ls -l "$D/unit" "$D/unitlibs" "$D/vbtd51-stock"
-echo "next:"
-echo "  FW=$D/unit/libCarPlayAppFramework.so LIBS=$D/unitlibs OUT=$D/cpaac-out $D/build_cpaac_zig.sh"
-echo "  CPINC=$D/cpaac-out/cpaac.inc $D/make_bundle.sh"
+echo ""
+echo "Done! You only ever need to run this once."
+echo "Next: plug in your USB stick and run: ./install.sh"

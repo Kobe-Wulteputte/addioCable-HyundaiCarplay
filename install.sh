@@ -1,16 +1,34 @@
 #!/usr/bin/env bash
-# install.sh - arm the addioCable wireless CarPlay / Android Auto release on a USB stick.
-# usage: ./install.sh [--carplay | --aa | --both | --mode <carplay|aa|both> | --uninstall] /Volumes/<stick>
-# From the release directory (has usb/) or from the repo (runs scripts/make-release.sh).
+# install.sh - guided installer & updater for addioCable (Wireless CarPlay & Android Auto).
+#
+# Usage:
+#   ./install.sh                                          (guided: auto-detects USB stick, builds if needed)
+#   ./install.sh [--carplay | --aa | --both] [/path/to/USB]
+#   ./install.sh --rebuild [/path/to/USB]                 (force rebuild before writing USB stick)
+#   ./install.sh --uninstall [/path/to/USB]               (arm full factory uninstall on USB stick)
+#
+# Works both from a pre-built release folder (contains usb/) and directly from the git repo.
 set -euo pipefail
 
 D=$(cd "$(dirname "$0")" && pwd)
 MODE=install
 WMODE=""
+REBUILD=0
 V=""
 
 usage() {
-	echo "usage: ./install.sh [--carplay | --aa | --both | --mode <carplay|aa|both> | --uninstall] /Volumes/<stick>"
+	cat <<'EOF'
+addioCable installer — Wireless Apple CarPlay & Android Auto for Hyundai/Kia Gen5W_L
+
+Usage:
+  ./install.sh                                   Guided install or update (auto-detects USB stick)
+  ./install.sh /path/to/USB                      Install or update onto a specific USB stick
+  ./install.sh --both /path/to/USB               Choose mode without prompt (--carplay, --aa, or --both)
+  ./install.sh --rebuild [/path/to/USB]          Force a fresh build before copying to the USB stick
+  ./install.sh --uninstall [/path/to/USB]        Prepare the USB stick to completely uninstall addioCable
+
+Need to uninstall? You can also run: ./uninstall.sh
+EOF
 }
 
 norm_mode() {
@@ -22,12 +40,208 @@ norm_mode() {
 	esac
 }
 
+sha256_check() {
+	if command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 -c "$1" >/dev/null
+	elif command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -c "$1" >/dev/null
+	else
+		echo "error: neither 'shasum' nor 'sha256sum' is installed" >&2
+		return 1
+	fi
+}
+
+pick_usb_stick() {
+	local action_label="$1"
+	local candidates=()
+	local priority=()
+	local root v bn
+
+	for root in /Volumes /media/"${USER:-}" /run/media/"${USER:-}" /mnt; do
+		[ -d "$root" ] || continue
+		for v in "$root"/*; do
+			[ -d "$v" ] && [ -w "$v" ] || continue
+			bn=$(basename "$v")
+			case "$bn" in
+				"Macintosh HD"*|"Preboot"|"Recovery"|"Update"|"VM"|"Data"|"Time Machine"*|".timemachine"|"com.apple."*) continue ;;
+			esac
+			if [ -f "$v/payload.sh" ] || [ -d "$v/iap2" ] || [ -f "$v/sinon-busybox" ] || [ -f "$v/busybox" ]; then
+				priority+=("$v")
+			else
+				candidates+=("$v")
+			fi
+		done
+	done
+
+	local all=("${priority[@]+"${priority[@]}"}" "${candidates[@]+"${candidates[@]}"}")
+
+	if [ "${#all[@]}" -eq 0 ]; then
+		echo "No writable USB stick was detected automatically." >&2
+		echo "" >&2
+		echo "Plug in your FAT32/exFAT jailbreak USB stick and re-run:" >&2
+		echo "  ./install.sh" >&2
+		echo "Or pass the USB folder path directly, for example:" >&2
+		echo "  ./install.sh /Volumes/YOUR_USB_NAME      (macOS)" >&2
+		echo "  ./install.sh /media/$USER/YOUR_USB_NAME  (Linux)" >&2
+		exit 1
+	fi
+
+	if [ ! -t 0 ]; then
+		if [ "${#priority[@]}" -eq 1 ]; then
+			V="${priority[0]}"
+			echo "Auto-selected USB stick: $V"
+			return 0
+		fi
+		echo "error: pass the USB stick path explicitly in non-interactive mode (e.g. ./install.sh /Volumes/<STICK>)" >&2
+		exit 2
+	fi
+
+	if [ "${#priority[@]}" -eq 1 ] && [ "${#candidates[@]}" -eq 0 ]; then
+		V="${priority[0]}"
+		printf 'Found jailbreak USB stick: "%s"\n' "$V"
+		printf 'Use this USB stick to %s? [Y/n] ' "$action_label"
+		read -r ans
+		case "${ans:-y}" in
+			[yY]|[yY][eE][sS]|"") return 0 ;;
+			*) echo "Cancelled."; exit 1 ;;
+		esac
+	fi
+
+	echo "Select the USB stick to $action_label:"
+	local i=1 tag
+	for v in "${all[@]}"; do
+		tag=""
+		if [ -f "$v/payload.sh" ] || [ -d "$v/iap2" ] || [ -f "$v/sinon-busybox" ] || [ -f "$v/busybox" ]; then
+			tag=" (detected jailbreak/addioCable stick)"
+		fi
+		echo "  $i) $v$tag"
+		i=$((i + 1))
+	done
+	while :; do
+		printf "Enter number [1-%d] (or q to quit): " "${#all[@]}"
+		read -r sel
+		case "$sel" in
+			q|Q) echo "Cancelled."; exit 1 ;;
+			''|*[!0-9]*) echo "Please enter a number between 1 and ${#all[@]}." ;;
+			*)
+				if [ "$sel" -ge 1 ] && [ "$sel" -le "${#all[@]}" ]; then
+					V="${all[$((sel - 1))]}"
+					return 0
+				fi
+				echo "Please enter a number between 1 and ${#all[@]}."
+				;;
+		esac
+	done
+}
+
+bundle_needs_build() {
+	local b="$D/build/iap2-bridge/bundle"
+	local iap="$D/third_party/ioniq5-mods/iap2-bridge"
+	[ "$REBUILD" -eq 1 ] && return 0
+	[ -s "$b/iap2bt" ] && [ -s "$b/iap2_bridge.sh" ] && [ -s "$b/libcpaac.so" ] || return 0
+	[ -n "$(find "$iap/src" "$iap/Cargo.toml" -newer "$b/iap2bt" 2>/dev/null | head -1)" ] && return 0
+	local s
+	for s in "$D/vendor/cpaac.c" "$D/vendor/aawireless.c" "$D/vendor/aawireless.h" \
+	         "$D/build/iap2-bridge/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh"; do
+		[ -s "$s" ] && [ "$s" -nt "$b/libcpaac.so" ] && return 0
+	done
+	for s in "$D/templates/iap2_bridge.sh.in" "$D/build/iap2-bridge/gen_iap2_bridge.py" \
+	         "$D/build/iap2-bridge/make_bundle.sh" "$D/build/iap2-bridge/cave.s" \
+	         "$D/build/iap2-bridge/mkpatch_mac.py" "$b/iap2bt" "$b/libcpaac.so"; do
+		[ -s "$s" ] && [ "$s" -nt "$b/iap2_bridge.sh" ] && return 0
+	done
+	if [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridge/unitlibs/libdl.so.2" ]; then
+		[ -s "$b/libhudshim.so" ] || return 0
+		for s in "$iap/hudshim/hudshim.c" "$D/build/iap2-bridge/build_hudshim_zig.sh"; do
+			[ -s "$s" ] && [ "$s" -nt "$b/libhudshim.so" ] && return 0
+		done
+	fi
+	return 1
+}
+
+ensure_unit_files() {
+	local bd="$D/build/iap2-bridge"
+	if [ -s "$bd/vbtd51-stock" ] && [ -s "$bd/unit/libCarPlayAppFramework.so" ] && [ -s "$bd/unitlibs/libc.so.6" ]; then
+		return 0
+	fi
+	echo ""
+	echo "=== First-Time Setup: Copy 4 System Files From Your Car ==="
+	echo "Because Hyundai/LG system files cannot be shared on GitHub, we need to copy"
+	echo "them once from your own head unit over SSH (you never have to do this again"
+	echo "for future updates)."
+	echo ""
+	if [ ! -t 0 ]; then
+		echo "Run this once while connected to your car over SSH, then re-run ./install.sh:" >&2
+		echo "  HOST=sinon@<CAR_IP> PORT=2222 build/iap2-bridge/collect_from_unit.sh" >&2
+		exit 1
+	fi
+	printf "Is your car currently on your home Wi-Fi with SSH enabled? [Y/n] "
+	read -r has_ssh
+	case "${has_ssh:-y}" in
+		[nN]|[nN][oO])
+			echo ""
+			echo "No problem! When your car is on Wi-Fi with SSH ready, run:"
+			echo "  HOST=sinon@<CAR_IP> PORT=2222 build/iap2-bridge/collect_from_unit.sh"
+			echo "Then run ./install.sh again. See docs/INSTALL.md for step-by-step help."
+			exit 1
+			;;
+	esac
+	printf "Car IP address (e.g. 192.168.1.50): "
+	read -r car_ip
+	[ -n "$car_ip" ] || { echo "No IP entered — cancelled."; exit 1; }
+	printf "SSH username [sinon]: "
+	read -r ssh_user
+	ssh_user=${ssh_user:-sinon}
+	printf "SSH port [2222]: "
+	read -r ssh_port
+	ssh_port=${ssh_port:-2222}
+	echo "Copying required stock files from ${ssh_user}@${car_ip}:${ssh_port}..."
+	HOST="${ssh_user}@${car_ip}" PORT="$ssh_port" "$bd/collect_from_unit.sh"
+}
+
+check_build_tools() {
+	local missing=()
+	command -v zig >/dev/null 2>&1 || missing+=("zig")
+	command -v python3 >/dev/null 2>&1 || missing+=("python3")
+	if ! command -v rustup >/dev/null 2>&1 && ! [ -x "/opt/homebrew/opt/rustup/bin/rustup" ]; then
+		missing+=("rustup")
+	fi
+	if [ "${#missing[@]}" -gt 0 ]; then
+		echo "error: missing required build tool(s): ${missing[*]}" >&2
+		echo "" >&2
+		echo "Install them once:" >&2
+		echo "  macOS (Homebrew): brew install zig llvm rustup python3 && rustup target add x86_64-unknown-linux-musl" >&2
+		echo "  Linux (Debian/Ubuntu): install zig, llvm/clang, python3, and rustup + target x86_64-unknown-linux-musl" >&2
+		echo "See docs/INSTALL.md for full copy-paste instructions." >&2
+		exit 1
+	fi
+}
+
+build_bundle_if_needed() {
+	bundle_needs_build || return 0
+	ensure_unit_files
+	check_build_tools
+	echo ""
+	echo "=== Building latest addioCable software (takes ~20-40 seconds) ==="
+	export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${HOME}/.cargo/bin:${PATH}"
+	echo "[1/3] Building wireless bridge (iap2bt)..."
+	"$D/build/iap2-bridge/build_iap2bt.sh"
+	echo "[2/3] Building audio & Android Auto shim (libcpaac.so)..."
+	"$D/scripts/build-socketonly-shim.sh"
+	echo "[3/3] Packaging head-unit bundle..."
+	CPINC=/tmp/cpaac-sock/cpaac.inc "$D/build/iap2-bridge/make_bundle.sh"
+	echo "Build complete!"
+	echo ""
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 		-h|--help)
 			usage; exit 0 ;;
 		--uninstall)
 			MODE=uninstall; shift ;;
+		--rebuild)
+			REBUILD=1; shift ;;
 		--carplay)
 			WMODE=carplay; shift ;;
 		--aa|--android-auto)
@@ -52,10 +266,17 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-[ -n "$V" ] || { usage >&2; exit 2; }
-[ -d "$V" ] || { echo "not a mounted directory: $V"; exit 1; }
-[ -w "$V" ] || { echo "not writable: $V"; exit 1; }
-{ [ -f "$V/sinon-busybox" ] || [ -f "$V/busybox" ]; } || echo "warning: no static busybox on the stick; the payload falls back to the unit's /bin/busybox (some applets may be missing)"
+if [ -z "$V" ]; then
+	if [ "$MODE" = "uninstall" ]; then
+		pick_usb_stick "UNINSTALL addioCable"
+	else
+		pick_usb_stick "install/update addioCable"
+	fi
+fi
+
+[ -d "$V" ] || { echo "error: not a mounted folder: $V" >&2; exit 1; }
+[ -w "$V" ] || { echo "error: USB folder is not writable: $V" >&2; exit 1; }
+{ [ -f "$V/sinon-busybox" ] || [ -f "$V/busybox" ]; } || echo "Note: no static busybox on the stick (that's fine — the car's built-in busybox will be used)."
 
 ALL_MARKERS=(
 	deploy uninstall
@@ -85,27 +306,38 @@ if [ "$MODE" = "uninstall" ]; then
 		elif [ -f "$D/usb-control/payload.sh" ]; then
 			cp "$D/usb-control/payload.sh" "$V/payload.sh"
 		else
-			echo "error: no payload.sh on $V and none found in $D"; exit 1
+			echo "error: no payload.sh on $V and none found in $D" >&2; exit 1
 		fi
-		echo "installed payload.sh on $V"
+		echo "Copied uninstall payload onto $V"
 	fi
 	clear_markers
 	: > "$V/uninstall"
 	sync
-	echo "uninstall armed on $V"
-	echo "Insert the stick in the car (engine/accessory on): it removes the boot unit, autostart and"
-	echo "bundle, then reboots to stock. The vendor rootfs is untouched."
+	echo ""
+	echo "================================================================"
+	echo "  USB stick is ready to UNINSTALL addioCable ($V)"
+	echo "================================================================"
+	echo ""
+	echo "In your car (parked):"
+	echo "  1. Safely eject this USB stick from your computer."
+	echo "  2. Turn the car ON (READY/Accessory) and wait for the screen to finish loading."
+	echo "  3. Plug the USB stick into the car's USB data port."
+	echo "  4. Wait ~10-20 seconds — the screen will reboot automatically."
+	echo "  5. Unplug the USB stick while the Hyundai logo restarts."
+	echo ""
+	echo "Done! Your car is 100% back to factory settings (no system partitions were ever changed)."
 	exit 0
 fi
 
 if [ -z "$WMODE" ]; then
 	if [ -t 0 ]; then
+		echo ""
 		while :; do
-			echo "Choose wireless projection mode:"
+			echo "Which wireless mode do you want in your car?"
 			echo "  1) Apple CarPlay only"
 			echo "  2) Android Auto only"
-			echo "  3) Both Apple CarPlay & Android Auto [default]"
-			printf "Selection [1-3] (Enter = 3): "
+			echo "  3) Both Apple CarPlay & Android Auto [recommended]"
+			printf "Choose 1, 2, or 3 (press Enter for 3): "
 			if ! IFS= read -r _sel; then
 				echo ""
 				WMODE=both
@@ -115,7 +347,7 @@ if [ -z "$WMODE" ]; then
 				1) WMODE=carplay; break ;;
 				2) WMODE=aa; break ;;
 				3|"") WMODE=both; break ;;
-				*) echo "Please enter 1, 2, or 3." ;;
+				*) echo "Please type 1, 2, or 3." ;;
 			esac
 		done
 	else
@@ -127,18 +359,19 @@ fi
 if [ -d "$D/usb" ]; then
 	SRC="$D/usb"
 elif [ -x "$D/scripts/make-release.sh" ]; then
+	build_bundle_if_needed
 	T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 	"$D/scripts/make-release.sh" --out "$T/rel" --no-archive >/dev/null
 	SRC="$T/rel/usb"
 else
-	echo "no usb/ here and no scripts/make-release.sh"; exit 1
+	echo "error: no usb/ folder and no scripts/make-release.sh found in $D" >&2; exit 1
 fi
-[ -f "$SRC/payload.sh" ] || { echo "broken release: $SRC/payload.sh missing"; exit 1; }
-[ -f "$SRC/scripts/preflight.sh" ] || { echo "broken release: $SRC/scripts/preflight.sh missing"; exit 1; }
+[ -f "$SRC/payload.sh" ] || { echo "broken release: $SRC/payload.sh missing" >&2; exit 1; }
+[ -f "$SRC/scripts/preflight.sh" ] || { echo "broken release: $SRC/scripts/preflight.sh missing" >&2; exit 1; }
 
 if [ -f "$V/payload.sh" ] && ! cmp -s "$V/payload.sh" "$SRC/payload.sh"; then
 	cp -p "$V/payload.sh" "$V/payload.sh.before-carplay"
-	echo "backed up payload.sh -> payload.sh.before-carplay"
+	echo "Backed up your previous payload.sh -> payload.sh.before-carplay"
 fi
 rm -rf "$V/iap2" "$V/scripts"
 cp -R "$SRC"/. "$V"/
@@ -146,28 +379,40 @@ clear_markers
 : > "$V/deploy"
 : > "$V/mode-$WMODE"
 if [ -f "$V/SHA256SUMS" ]; then
-	( cd "$V" && shasum -a 256 -c SHA256SUMS >/dev/null ) || { echo "error: SHA256SUMS verification failed on $V"; exit 1; }
+	( cd "$V" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (SHA256SUMS) failed on $V" >&2; exit 1; }
 fi
 sync
-echo "armed deploy (mode: $WMODE) on $V (SHA256SUMS verified)"
-echo
-echo "Next:"
-echo " 1. Engine/accessory on, head unit fully started; insert the stick."
-echo " 2. The payload runs scripts/preflight.sh and verifies SHA256SUMS first (INSTALL.log on the stick);"
-echo "    if the unit is supported it installs the bundle, the boot unit and autostart, then reboots."
-echo "    Remove the stick while it reboots."
+
+echo ""
+echo "================================================================"
+echo "  USB stick is ready!  (Mode: $WMODE · Files verified)"
+echo "  Location: $V"
+echo "================================================================"
+echo ""
+echo "Next steps in your car (parked, car in READY mode):"
+echo "  1. Safely eject the USB stick from your computer."
+echo "  2. Start the car and wait until the infotainment screen finishes booting."
+echo "  3. Plug the USB stick into the car's front USB data port."
+echo "  4. Wait ~15-30 seconds:"
+echo "     - The installer checks your car first. If unsupported, it changes NOTHING"
+echo "       and writes the reason to INSTALL.log on the stick."
+echo "     - If supported, it installs automatically and reboots the screen."
+echo "  5. Unplug the USB stick while the screen is rebooting (you don't need to keep it plugged in)."
 case "$WMODE" in
 	carplay)
-		echo " 3. Pair the iPhone once over Bluetooth; it receives the AP credentials and starts Wireless CarPlay." ;;
+		echo "  6. Pair your iPhone once via Bluetooth — Wireless CarPlay will launch automatically." ;;
 	aa)
-		echo " 3. Pair your Android phone once over Bluetooth (with Wireless Android Auto enabled in Android Auto settings);"
-		echo "    it receives the 5 GHz AP credentials over Bluetooth WPP and starts Wireless Android Auto." ;;
+		echo "  6. Make sure 'Wireless Android Auto' is enabled in Android Auto settings on your phone,"
+		echo "     then pair your phone once via Bluetooth — Wireless Android Auto will launch automatically." ;;
 	both)
-		echo " 3. Pair your iPhone and/or Android phone once over Bluetooth:"
-		echo "    - iPhone receives the AP credentials via iAP2 and starts Wireless CarPlay."
-		echo "    - Android phone receives the 5 GHz AP credentials via Bluetooth WPP and starts Wireless Android Auto." ;;
+		echo "  6. Pair your iPhone and/or Android phone once via Bluetooth:"
+		echo "     - iPhone: launches Wireless Apple CarPlay automatically."
+		echo "     - Android: enable 'Wireless Android Auto' in phone settings; launches automatically."
+		echo "     - To switch phones later: open Settings -> Device Connections -> Phone Connection"
+		echo "       on the car screen and tap the projection icon next to the other phone." ;;
 esac
-echo
-echo " Switch mode later: ./install.sh --carplay|--aa|--both $V"
-echo "   (or drop an empty mode-carplay / mode-aa / mode-both file at the stick root and insert in the car)"
-echo " Undo: ./install.sh --uninstall $V"
+echo ""
+echo "Good to know:"
+echo "  - Updating later? Just run 'git pull && ./install.sh' (no need to re-copy car files)."
+echo "  - Want to uninstall? Run './uninstall.sh', OR create an empty 'uninstall.txt' file on"
+echo "    this USB stick and plug it into the car."

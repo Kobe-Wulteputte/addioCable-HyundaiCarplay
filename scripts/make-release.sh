@@ -92,10 +92,20 @@ install -m 755 "$D/uninstall.sh" "$OUT/uninstall.sh"
 for f in docs/INSTALL.md docs/SUPPORTED.md AGENTS.md README.md LICENSE NOTICE.md; do
 	if [ -s "$D/$f" ]; then install -m 644 "$D/$f" "$OUT/$f"; else echo "warn: missing $D/$f"; fi
 done
-( cd "$OUT/usb" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS )
-( cd "$OUT" && find usb -type f | sort | xargs shasum -a 256 > SHA256SUMS )
+sha256_run() {
+	if command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$@"
+	elif command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$@"
+	else
+		echo "error: neither 'shasum' nor 'sha256sum' found" >&2
+		return 1
+	fi
+}
+( cd "$OUT/usb" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+( cd "$OUT" && find usb -type f | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
 echo "release: $OUT"
-( cd "$OUT" && shasum -a 256 -c SHA256SUMS >/dev/null && echo "SHA256SUMS OK" )
+( cd "$OUT" && sha256_run -c SHA256SUMS >/dev/null && echo "SHA256SUMS OK" )
 if [ "$ARCHIVE" = 1 ]; then
 	( cd "$(dirname "$OUT")" && tar -czf "$(basename "$OUT").tar.gz" "$(basename "$OUT")" )
 	echo "archive: $OUT.tar.gz"

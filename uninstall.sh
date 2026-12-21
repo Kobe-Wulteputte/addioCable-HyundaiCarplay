@@ -1,47 +1,90 @@
 #!/usr/bin/env bash
-# uninstall.sh - arm a USB stick to completely uninstall addioCable from the head unit.
-# usage: ./uninstall.sh [/Volumes/<STICK>]
-# Without an argument, auto-detects a mounted USB stick that has payload.sh or iap2/ and asks first.
+# uninstall.sh - prepare a USB stick to completely uninstall addioCable and return to factory stock.
+#
+# Usage:
+#   ./uninstall.sh                 (auto-detects your USB stick and asks before writing)
+#   ./uninstall.sh /path/to/USB    (prepares a specific USB stick)
 set -euo pipefail
 
 D=$(cd "$(dirname "$0")" && pwd)
 
 if [ $# -ge 1 ]; then
+	case "$1" in
+		-h|--help)
+			echo "Usage: ./uninstall.sh [/path/to/USB]"
+			echo ""
+			echo "Prepares your USB stick to completely remove addioCable and reboot the car to factory stock."
+			echo "No computer terminal? Just create an empty file named 'uninstall.txt' on your USB stick"
+			echo "and plug it into the car."
+			exit 0
+			;;
+	esac
 	exec "$D/install.sh" --uninstall "$1"
 fi
 
-CANDIDATES=()
+PRIORITY=()
+OTHERS=()
 for root in /Volumes /media/"${USER:-}" /run/media/"${USER:-}" /mnt; do
 	[ -d "$root" ] || continue
 	for v in "$root"/*; do
 		[ -d "$v" ] && [ -w "$v" ] || continue
 		case "$(basename "$v")" in
-			"Macintosh HD"*|"Preboot"|"Recovery"|"Update"|"VM"|"Data") continue ;;
+			"Macintosh HD"*|"Preboot"|"Recovery"|"Update"|"VM"|"Data"|"Time Machine"*|".timemachine"|"com.apple."*) continue ;;
 		esac
 		if [ -f "$v/payload.sh" ] || [ -d "$v/iap2" ] || [ -f "$v/sinon-busybox" ] || [ -f "$v/busybox" ]; then
-			CANDIDATES+=("$v")
+			PRIORITY+=("$v")
+		else
+			OTHERS+=("$v")
 		fi
 	done
 done
 
-if [ "${#CANDIDATES[@]}" -eq 0 ]; then
-	echo "usage: $0 /Volumes/<STICK>"
-	echo "(no mounted CarPlay/jailbreak USB stick auto-detected)"
-	echo
-	echo "Tip: you do not even need a script — on any computer (Windows, Mac, Linux),"
-	echo "create an empty file named 'uninstall' or 'uninstall.txt' at the root of your"
-	echo "CarPlay USB stick and plug it into the car."
-	exit 1
-elif [ "${#CANDIDATES[@]}" -gt 1 ]; then
-	echo "Multiple USB volumes found; pass the one you want explicitly:"
-	for c in "${CANDIDATES[@]}"; do echo "  $0 \"$c\""; done
+ALL=("${PRIORITY[@]+"${PRIORITY[@]}"}" "${OTHERS[@]+"${OTHERS[@]}"}")
+
+if [ "${#ALL[@]}" -eq 0 ]; then
+	echo "No USB stick was detected automatically."
+	echo ""
+	echo "Option 1: Plug in your USB stick and run ./uninstall.sh again"
+	echo "          (or pass its path: ./uninstall.sh /Volumes/YOUR_USB_NAME)."
+	echo ""
+	echo "Option 2 (no script needed — works on Windows, Mac, Linux, or a phone):"
+	echo "          Create an empty file named 'uninstall.txt' at the top level of"
+	echo "          your addioCable USB stick and plug it into the car."
 	exit 1
 fi
 
-STICK="${CANDIDATES[0]}"
-printf 'Arm full addioCable uninstall on "%s"? [y/N] ' "$STICK"
-read -r ans
-case "$ans" in
-	[yY]|[yY][eE][sS]) exec "$D/install.sh" --uninstall "$STICK" ;;
-	*) echo "cancelled."; exit 1 ;;
-esac
+STICK=""
+if [ "${#PRIORITY[@]}" -eq 1 ] && [ "${#OTHERS[@]}" -eq 0 ]; then
+	STICK="${PRIORITY[0]}"
+	printf 'Prepare full addioCable uninstall on "%s"? [Y/n] ' "$STICK"
+	read -r ans
+	case "${ans:-y}" in
+		[yY]|[yY][eE][sS]|"") exec "$D/install.sh" --uninstall "$STICK" ;;
+		*) echo "Cancelled."; exit 1 ;;
+	esac
+fi
+
+echo "Select the USB stick to arm for uninstall:"
+i=1
+for c in "${ALL[@]}"; do
+	tag=""
+	if [ -f "$c/payload.sh" ] || [ -d "$c/iap2" ] || [ -f "$c/sinon-busybox" ] || [ -f "$c/busybox" ]; then
+		tag=" (detected addioCable/jailbreak stick)"
+	fi
+	echo "  $i) $c$tag"
+	i=$((i + 1))
+done
+while :; do
+	printf "Enter number [1-%d] (or q to quit): " "${#ALL[@]}"
+	read -r sel
+	case "$sel" in
+		q|Q) echo "Cancelled."; exit 1 ;;
+		''|*[!0-9]*) echo "Please enter a number between 1 and ${#ALL[@]}." ;;
+		*)
+			if [ "$sel" -ge 1 ] && [ "$sel" -le "${#ALL[@]}" ]; then
+				exec "$D/install.sh" --uninstall "${ALL[$((sel - 1))]}"
+			fi
+			echo "Please enter a number between 1 and ${#ALL[@]}."
+			;;
+	esac
+done

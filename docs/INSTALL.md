@@ -1,78 +1,157 @@
-# Install (USB-only)
+# Step-by-Step Install, Update & Uninstall Guide
 
-For the **Linux-based Gen5W_L** unit with the **260128** or **260820** build. Android-based Gen5W
-variants are a different platform and are not this installer.
+This guide walks you through installing, updating, or removing **addioCable** (Wireless Apple CarPlay & Wireless Android Auto) on a rooted **Hyundai/Kia Linux Gen5W_L** head unit (`260128` or `260820`).
 
-## What you need
+> [!IMPORTANT]
+> **Safety first:** Always plug in the USB stick while **parked** with the car in **READY** mode (engine/EV system ON — not just Accessory, which can drain the 12 V battery). Never modify the head unit while driving.
 
-- a rooted head unit with a jailbreak that runs `payload.sh` from a FAT/exFAT stick (SINON or any
-  other USB payload mechanism);
-- that stick; optionally a static busybox on it (e.g. `sinon-busybox` or `busybox`) if the unit's
-  busybox lacks `sync`/`date` — the payload falls back to `/bin/busybox`;
-- the release (`dist/addioCable-HyundaiCarplay-<ver>/`) or this repository;
-- macOS (the host scripts use `shasum`, `cmp`, `cp`).
+---
 
-## From the repo (developer/agent)
+## 1. What You Need
 
-The upstream `iap2bt`/Opus source is vendored in `third_party/ioniq5-mods/`; the car's proprietary
-files are not. Build and release:
+1. **A supported, already-rooted car** (software version ending in `260128` or `260820` — check in **Settings -> General -> Version Info**; see [SUPPORTED.md](SUPPORTED.md)).
+2. **Your jailbreak USB stick** (FAT32 or exFAT — the same USB stick your jailbreak/SINON uses).
+3. **A Mac or Linux computer** to prepare the USB stick *(for uninstalling later, even a Windows PC or phone works — no computer tools needed)*.
 
-1. Collect the user's unit inputs over SSH: `HOST=<ssh-user>@<unit> PORT=2222
-   build/iap2-bridge/collect_from_unit.sh` (the account your jailbreak provides; `sinon` is the
-   SINON example) — framework, glibc 2.25 libs, stock `vbtd-51`.
-2. `build/iap2-bridge/build_iap2bt.sh`, `scripts/build-socketonly-shim.sh`,
-   `CPINC=/tmp/cpaac-sock/cpaac.inc build/iap2-bridge/make_bundle.sh` (fresh `AP.txt`).
-3. `scripts/make-release.sh`; then the USB steps below.
+### One-Time Computer Tools Setup
 
-The end-to-end runbook for an agent is `AGENTS.md`; the from-zero recipe `docs/REPRODUCE.md`.
-The proprietary unit files and the AP PSK are never committed or redistributed.
+You only install these tools once:
 
-## Install
+- **macOS (with [Homebrew](https://brew.sh)):**
+  ```sh
+  brew install zig llvm rustup python3
+  rustup default stable
+  rustup target add x86_64-unknown-linux-musl
+  ```
+- **Linux (Debian / Ubuntu):**
+  Install `zig`, `llvm`/`clang`, `python3`, and Rust via [rustup.rs](https://rustup.rs), then run:
+  ```sh
+  rustup target add x86_64-unknown-linux-musl
+  ```
 
-1. Plug the stick into the Mac: `./install.sh /Volumes/<STICK>`.
-   - Interactively choose **1) Apple CarPlay only**, **2) Android Auto only**, or **3) Both Apple CarPlay & Android Auto** (default), or pass `--carplay`, `--aa`, `--both`, or `--mode <carplay|aa|both>` directly.
-   - It copies the bundle, backs up the existing `payload.sh`, and arms `deploy` + `mode-<choice>` at the stick root (keeping `SHA256SUMS` intact).
-2. Engine/accessory on, head unit fully started. Insert the stick.
-   The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
-   `libCarPlayAppFramework.so` hashes (`260128` or `260820`), and the Broadcom Wi-Fi radio. If
-   anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
-3. Supported unit: the deploy installs `/rw_data/om/iap2/*` (including `/rw_data/om/iap2/mode.conf`),
-   the boot unit and `autostart`, then reboots. Remove the stick while it reboots.
-4. Pair your phone once over Bluetooth:
-   - **iPhone (CarPlay):** receives the 5 GHz AP credentials via iAP2 and starts Wireless CarPlay.
-   - **Android (Android Auto):** with Wireless Android Auto enabled in Android Auto settings, receives
-     the 5 GHz AP credentials via Bluetooth WPP and starts Wireless Android Auto.
-   - The AP is `IONIQ6-CarPlay` (or `Inster-CarPlay` on Hyundai Inster); its PSK is in
-     `iap2/iap2_bridge.sh` (keep it secret).
-5. **Switch modes later (offline):** run `./install.sh --carplay|--aa|--both /Volumes/<STICK>` or
-   create an empty `mode-carplay`, `mode-aa`, or `mode-both` file at the root of the stick and
-   insert it in the car (updates `/rw_data/om/iap2/mode.conf` and reboots).
-6. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
-   `/rw_data/om/iap2-bridge-boot.log` show the milestones (wireless mode, shim, patched vbtd, AP,
-   `iap2bt`).
+---
 
-## Logs
+## 2. First-Time Install
 
-- `INSTALL.log` — the preflight verdict (kept on the stick).
-- `CONTROL.log` — every payload action.
-- `collected/` — the `collect` marker; `diag/system.txt` has load, OEM apps, `wl`/`iw`,
-  channel/`chanim` stats (used for the audio-stutter work).
+### Step A — Prepare the USB Stick on Your Computer
 
-## Uninstall
+1. Download the repository:
+   ```sh
+   git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
+   cd addioCable-HyundaiCarplay
+   ```
+2. Plug your jailbreak USB stick into your computer and run:
+   ```sh
+   ./install.sh
+   ```
+3. Follow the simple prompts on screen:
+   - **Select your USB stick** (automatically detected).
+   - **Pick your wireless mode:**
+     - `1)` Apple CarPlay only
+     - `2)` Android Auto only
+     - `3)` **Both Apple CarPlay & Android Auto** *(recommended)*
+   - **First time only — copy 4 system files from your car over SSH:**
+     Because Hyundai/LG system files cannot be uploaded to GitHub, `./install.sh` asks for your car's IP address on your home Wi-Fi (default SSH user `sinon`, port `2222`) and copies the 4 required files from your car onto your computer. *(You never need to repeat this step for future updates.)*
+   - `./install.sh` automatically compiles everything, copies the bundle to your USB stick, and verifies every file with `SHA256SUMS`.
+4. Safely **eject** the USB stick once it says `USB stick is ready!`.
 
-Pick whichever is easiest — the vendor rootfs is untouched:
+*(Power users: you can also run `./install.sh --both /Volumes/<STICK>`, `./install.sh --carplay /Volumes/<STICK>`, or `./install.sh --aa /Volumes/<STICK>` non-interactively.)*
 
-- **No terminal (Windows, macOS, Linux, phone):** create an empty file named `uninstall` or
-  `uninstall.txt` at the root of your CarPlay USB stick and insert it in the car (engine/accessory
-  on). It removes the boot unit, `autostart`, the bundle, and logs, writes `UNINSTALLED.txt`,
-  restores `payload.sh.before-carplay` if present, and reboots to stock.
-- **macOS / Linux script:** `./uninstall.sh` (auto-detects the stick) or
-  `./install.sh --uninstall /Volumes/<STICK>`, then insert it in the car.
-- **Over SSH (no USB stick needed):** `sh /rw_data/om/iap2/iap2_bridge.sh uninstall`.
+### Step B — Install in Your Car (~20 Seconds)
 
-## Notes
+1. Turn your car **ON (READY)** and wait until the infotainment home screen is completely loaded.
+2. Plug the USB stick into the **front USB data port** (the same port you use for wired CarPlay).
+3. Wait **15–30 seconds** without touching anything:
+   - First, the installer runs a **safety preflight check** (`scripts/preflight.sh`). If your car's firmware or Wi-Fi hardware doesn't match, it stops immediately without changing a single file and explains why in `INSTALL.log` on the stick.
+   - If your car matches, it installs addioCable, enables autostart, and **reboots the screen automatically**.
+4. **Unplug the USB stick** while the screen is restarting (Hyundai logo). You do **not** leave the USB stick in the car!
 
-- The car's Wi-Fi client and the AP share the radio: leave the stock Wi-Fi client off.
-- Keep the car in READY while installing/testing; the 12 V battery drains otherwise.
-- A re-deploy is idempotent.
-- Community mod on a rooted unit: no warranty, at your own risk.
+### Step C — Pair Your Phone Once
+
+1. On the car screen, go to **Settings -> Device Connections -> Bluetooth -> Add New**.
+2. Pair your phone over Bluetooth:
+   - **iPhone:** Tap **"Use CarPlay"** when iOS prompts you. Wireless CarPlay will launch over the car's 5 GHz Wi-Fi hotspot (`IONIQ6-CarPlay` or `Inster-CarPlay`).
+   - **Android:** Make sure **Wireless Android Auto** is enabled in your phone's Android Auto settings, then accept the prompt. Wireless Android Auto will launch over the 5 GHz hotspot.
+3. Next time you start the car, it connects automatically in a few seconds.
+
+### Switching Between Two Phones in the Car
+
+If both an iPhone and an Android phone (or two iPhones / two Android phones) are paired:
+1. Open **Settings -> Device Connections -> Phone Connection** on the car screen.
+2. Tap the **projection icon** next to the phone you want to switch to.
+3. addioCable cleanly disconnects the active phone and starts wireless projection on the phone you tapped (even if its Bluetooth wasn't connected yet).
+
+---
+
+## 3. How to Update Later
+
+When a new version of addioCable is released, **you do NOT need to uninstall, re-pair Bluetooth, or copy files from your car again.**
+
+Just plug your USB stick into your computer and run:
+
+```sh
+cd addioCable-HyundaiCarplay
+git pull
+./install.sh
+```
+
+`./install.sh` automatically detects that source files changed, rebuilds the updated files, copies them to your USB stick, and verifies `SHA256SUMS`. Plug the stick into your parked car, wait for the automatic reboot, and unplug it. Your paired phones and Wi-Fi password are kept intact.
+
+---
+
+## 4. How to Switch Wireless Mode Later (CarPlay / Android Auto / Both)
+
+You can switch modes anytime without re-copying car files:
+
+- **With your computer:** Run `./install.sh --carplay`, `./install.sh --aa`, or `./install.sh --both` and plug the stick into the car.
+- **Without a terminal (any OS):** Create an empty file named `mode-carplay`, `mode-aa`, or `mode-both` at the top level of your USB stick and plug it into the car. It updates `/rw_data/om/iap2/mode.conf` and reboots automatically.
+
+---
+
+## 5. How to Uninstall (100% Back to Factory)
+
+addioCable **never touches your car's factory firmware partitions**. Pick whichever uninstall method is easiest for you:
+
+### Method 1 — No Terminal Needed *(Windows, Mac, Linux, or Phone)*
+
+1. Plug your addioCable USB stick into any computer (or phone).
+2. Create an empty file named **`uninstall.txt`** (or **`uninstall`**) at the top level of the USB stick (right next to `payload.sh`).
+   - *Windows:* Right-click inside the USB drive -> **New -> Text Document** -> rename it to `uninstall.txt`.
+3. Safely eject the USB stick.
+4. Plug it into your parked car (car ON, screen fully booted).
+5. Wait **10–20 seconds** — addioCable removes itself, restores your original `payload.sh` (if there was one), writes **`UNINSTALLED.txt`** onto the stick, and reboots your screen **100% back to factory stock**.
+6. Unplug the stick while it reboots.
+
+### Method 2 — One Command *(Mac / Linux)*
+
+```sh
+./uninstall.sh
+```
+
+*(Or `./install.sh --uninstall /Volumes/<STICK>`.)* Eject the stick, plug it into your parked car, wait for the automatic reboot, and unplug it.
+
+### Method 3 — Over SSH *(No USB Stick Needed)*
+
+```sh
+sh /rw_data/om/iap2/iap2_bridge.sh uninstall
+```
+
+---
+
+## 6. Temporarily Boot Stock (To Use Home Wi-Fi & SSH Again)
+
+Because the car's Wi-Fi chip is used as a 5 GHz hotspot for CarPlay/Android Auto, turn off the hotspot temporarily whenever you want the car to connect to your home Wi-Fi for SSH:
+
+1. Create an empty file named **`disable-ap`** on the USB stick and plug it into the car -> reboots into stock mode (home Wi-Fi + SSH active).
+2. When finished, create an empty file named **`enable-ap`** on the USB stick and plug it into the car -> reboots back into Wireless CarPlay / Android Auto.
+
+---
+
+## 7. Quick Troubleshooting
+
+- **Nothing happened when I plugged in the USB stick:**
+  Check `INSTALL.log` and `CONTROL.log` on the USB stick from your computer. If preflight refused the unit, `INSTALL.log` tells you the exact reason (and nothing on your car was modified).
+- **Want to share logs to get help?**
+  Create an empty file named **`collect`** on the USB stick and plug it into the car (does **not** reboot). Wait ~10 seconds, unplug the stick, and inspect `collected/` and `diag/` on the stick. *(Never post `AP.txt` or your Wi-Fi password publicly.)*
+- **Wired CarPlay / Android Auto:** Still works anytime you plug in a USB cable.
+- **Community software notice:** addioCable is a community mod for rooted head units provided with no warranty — use at your own risk.
