@@ -45,7 +45,7 @@ def main():
     sub("@@HUDSHIM_INC@@", h, "hudshim inc")
     sub("SSID=Hyundai-CarPlay; PSK=change-me-carplay", f"SSID={ssid}; PSK={psk}", "top SSID/PSK")
     sub("AP_PSK=ChangeMe-OwnerPSK", f"AP_PSK={psk}", "AP_PSK default")
-    sub("AP_SSID=Hyundai-CarPlay", f"AP_SSID={ssid}", "AP_SSID default")
+    sub("DEFAULT_SSID=Hyundai-CarPlay", f"DEFAULT_SSID={ssid}", "DEFAULT_SSID fallback")
 
     with open(out, "w", encoding="utf-8") as f:
         f.write(s)

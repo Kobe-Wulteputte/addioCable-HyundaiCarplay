@@ -34,14 +34,29 @@ fi
 FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CPAAC_REAL), set below
 DLT=/usr/lib/libdlt.so.2.17.0; HUDSHIMLOG=$R/hud-shim.log
 SSID=Hyundai-CarPlay; PSK=change-me-carplay
-# Auto-name the AP SSID per vehicle model (VBTConfig.json Default Device Name)
-_vbt_name=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p')
-case "$_vbt_name" in
-  *[Ii]nster*) SSID=Inster-CarPlay ;;
-  *[Ii][Oo][Nn][Ii][Qq]*5*) SSID=IONIQ5-CarPlay ;;
-  *[Ii][Oo][Nn][Ii][Qq]*6*) SSID=IONIQ6-CarPlay ;;
-  *[Ee][Vv]6*) SSID=EV6-CarPlay ;;
-esac
+DEFAULT_SSID=Hyundai-CarPlay
+# Auto-name the AP SSID per vehicle model (VBTConfig.json Default Device Name). LG firmware
+# writes "Soul" there as an early-boot placeholder: trim it, treat empty/"Soul" as unknown,
+# fall back to the generic name, and re-read once the head unit has finished booting.
+vbt_name(){
+  _vbt_raw=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "$_vbt_raw" in ''|[Ss][Oo][Uu][Ll]) return 0 ;; esac
+  printf '%s\n' "$_vbt_raw"
+}
+vbt_model_ssid(){
+  case "$1" in
+    *[Ii]nster*) printf '%s\n' Inster-CarPlay ;;
+    *[Ii][Oo][Nn][Ii][Qq]*5*) printf '%s\n' IONIQ5-CarPlay ;;
+    *[Ii][Oo][Nn][Ii][Qq]*6*) printf '%s\n' IONIQ6-CarPlay ;;
+    *[Ee][Vv]6*) printf '%s\n' EV6-CarPlay ;;
+    *) printf '%s\n' "$DEFAULT_SSID" ;;
+  esac
+}
+refresh_vbt_name(){
+  _vbt_name=$(vbt_name)
+  SSID=$(vbt_model_ssid "$_vbt_name")
+}
+refresh_vbt_name
 # Pre-built public releases ship PSK=__AUTO_PER_CAR_PSK__ so no two cars share a Wi-Fi password:
 # generate and persist a unique 96-bit random WPA2 passphrase per car in /rw_data/om/iap2/ap.psk.
 PSK_STORE=$OM/iap2/ap.psk
@@ -290,6 +305,7 @@ evict_oem_wifi(){
 # when `pgrep -f 'wpa_supplicant.*wpa_ap.conf'` finds nothing, so it leaves ours alone.
 conf_24(){
   [ -f "$OWNER_AP_CONF" ] && { echo "$OWNER_AP_CONF"; return; }
+  refresh_vbt_name
   printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK" > "$R/wpa_ap.conf"
   echo "$R/wpa_ap.conf"
 }
@@ -513,13 +529,8 @@ ap_creds(){
     AP_PSK=$PSK; AP_SRC="$PSK_STORE (per-car generated)"
   fi
   if [ -z "$AP_SSID" ]; then
-    AP_SSID=Hyundai-CarPlay
-    case "$_vbt_name" in
-      *[Ii]nster*) AP_SSID=Inster-CarPlay ;;
-      *[Ii][Oo][Nn][Ii][Qq]*5*) AP_SSID=IONIQ5-CarPlay ;;
-      *[Ii][Oo][Nn][Ii][Qq]*6*) AP_SSID=IONIQ6-CarPlay ;;
-      *[Ee][Vv]6*) AP_SSID=EV6-CarPlay ;;
-    esac
+    refresh_vbt_name
+    AP_SSID=$SSID
   fi
   L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
 }
@@ -866,6 +877,7 @@ audio_bind(){
     if [ -n "$dstock" ]; then
       L "display override: none (stock 243x91 requested via $dstock)"
     else
+      refresh_vbt_name
       case "$_vbt_name" in
         *[Ii]nster*)
           L "display override: none (Inster 10.25\" panel uses framework default 243x91)"
@@ -1514,6 +1526,8 @@ connect_early=20"
   L "bootrun: waiting for vbtd and the session bus"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
   L "vbtd pid $(vbtd_pid || true), session bus $([ -s /tmp/session_appmgr.env ] && echo ready || echo 'NOT ready')"
+  refresh_vbt_name
+  L "vehicle model name: '${_vbt_name:-unknown/placeholder}' -> AP SSID $SSID"
   cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
   # vbtd must run the patched image BEFORE iap2bt listens - a restart later would drop the listen
   if vbtd_patched; then L "vbtd runs the patched image from its first start"
