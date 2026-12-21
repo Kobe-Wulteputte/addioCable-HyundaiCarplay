@@ -19,6 +19,7 @@ build/iap2-bridge/out/libcpaac.so
 build/iap2-bridge/out/libhudshim.so
 build/iap2-bridge/out/vbtd_patch.inc
 build/iap2-bridge/out/vbtd-51.patched
+build/iap2-bridge/out/vbtd_patch_260820.inc
 build/iap2-bridge/unit/
 
 # vendored ioniq5-mods share: car firmware and build outputs are never committed
