@@ -213,6 +213,8 @@ pub struct EvTelemetry {
     pub ac_charging: bool,
     pub has_disp_soc: bool,
     pub has_vcu_dte: bool,
+    pub has_bms_200ms: bool,
+    pub has_obc_status: bool,
     pub clu_imperial: Option<bool>,
 }
 
@@ -243,6 +245,8 @@ impl EvTelemetry {
             id,
             0x0BC2_FA02
                 | 0x0C83_2001
+                | 0x0EC3_B501
+                | 0x0EC3_B502
                 | 0x0AC2_B502
                 | 0x0882_2501
                 | 0x0AC2_B501
@@ -258,8 +262,31 @@ impl EvTelemetry {
                     }
                 }
                 0x0C83_2001 if data.len() >= 8 => {
-                    if !self.has_disp_soc && (1..=200).contains(&data[7]) {
-                        self.soc_pct = Some(data[7] as f64 * 0.5);
+                    if (1..=200).contains(&data[7]) {
+                        if !self.has_disp_soc {
+                            self.soc_pct = Some(data[7] as f64 * 0.5);
+                        }
+                        let bms_chg = (data[4] & 0x04) != 0;
+                        self.has_bms_200ms = true;
+                        self.charging = Some(bms_chg);
+                        if !bms_chg {
+                            self.ac_charging = false;
+                            self.dc_charging = false;
+                        }
+                    }
+                }
+                0x0EC3_B501 if data.len() >= 4 => {
+                    let obc_ac = (data[3] & 0x20) != 0;
+                    self.has_obc_status = true;
+                    self.ac_charging = obc_ac;
+                    if obc_ac {
+                        self.charging = Some(true);
+                    }
+                }
+                0x0EC3_B502 if data.len() >= 4 => {
+                    if (1..=0xFD).contains(&data[3]) {
+                        self.ac_charging = true;
+                        self.charging = Some(true);
                     }
                 }
                 0x2B7 | 0x0AC2_B502 if data.len() >= 2 => {
@@ -301,16 +328,20 @@ impl EvTelemetry {
                 }
                 0x326 | 0x0C83_2501 if data.len() >= 5 => {
                     let chg = data[4] & 0x03;
-                    if chg <= 1 {
-                        self.charging = Some(chg == 1);
+                    if chg == 1 {
+                        self.charging = Some(true);
+                    } else if chg == 0 && !self.has_bms_200ms {
+                        self.charging = Some(false);
                     }
                     let ac = (data[3] >> 2) & 0x03;
-                    if ac <= 1 {
-                        self.ac_charging = ac == 1;
+                    if ac == 1 {
+                        self.ac_charging = true;
+                    } else if ac == 0 && !self.has_obc_status {
+                        self.ac_charging = false;
                     }
                 }
                 0x25C | 0x0942_5A02 if !data.is_empty() => {
-                    let dc = (data[0] >> 2) & 0x03;
+                    let dc = (data[0] >> 4) & 0x03;
                     if dc <= 1 {
                         self.dc_charging = dc == 1;
                     }
@@ -330,6 +361,9 @@ impl EvTelemetry {
                         self.range_km = Some(raw);
                     }
                     self.dc_charging = ((data[5] >> 6) & 1) == 1;
+                }
+                0x5AE if data.len() >= 2 => {
+                    self.charging = Some(((data[1] >> 5) & 1) == 1);
                 }
                 _ => {}
             }
@@ -372,9 +406,11 @@ pub fn status_value(
         }
         if tel.charging.is_some() || tel.dc_charging || tel.ac_charging {
             let is_chg = tel.is_charging();
+            let is_dc = tel.dc_charging
+                || (tel.charging == Some(true) && tel.has_obc_status && !tel.ac_charging);
             let conn: u64 = if !is_chg {
                 255
-            } else if tel.dc_charging {
+            } else if is_dc {
                 profile.dc_connector as u64
             } else {
                 profile.ac_connector as u64
@@ -529,6 +565,8 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
     let mut ids: Vec<u32> = vec![
         0x0BC2_FA02,
         0x0C83_2001,
+        0x0EC3_B501,
+        0x0EC3_B502,
         0x0AC2_B502,
         0x0882_2501,
         0x0AC2_B501,
@@ -536,7 +574,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
         0x0942_5A02,
     ];
     if is_2d {
-        ids.extend_from_slice(&[0x55D, 0x56A]);
+        ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     } else {
         ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C]);
     }
@@ -766,10 +804,11 @@ pub async fn follow_live(
                                             };
                                         if should_log {
                                             log!(
-                                                "ev: can {} -> soc={:?}% range={:?}km chg={:?} dc={} ac={}",
+                                                "ev: can {} -> soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={})",
                                                 can_iface.trim(),
                                                 tel.soc_pct,
                                                 tel.range_km,
+                                                tel.is_charging(),
                                                 tel.charging,
                                                 tel.dc_charging,
                                                 tel.ac_charging
@@ -1183,8 +1222,8 @@ mod tests {
         assert_eq!(tel.charging, Some(true));
         assert!(tel.ac_charging);
 
-        // 0x25C: dc_charging=1
-        assert!(tel.apply_can_frame(false, false, 0x25C, &[1 << 2]));
+        // 0x25C: dc_charging=1 (bits 5:4 = signal_EV_FstChrgSta)
+        assert!(tel.apply_can_frame(false, false, 0x25C, &[1 << 4]));
         assert!(tel.dc_charging);
 
         // CAN_EFF_FLAG-tagged 11-bit frames from physical Gen5W_L micom SPI can0 are accepted
@@ -1253,10 +1292,69 @@ mod tests {
             assert!(tel.apply_can_frame(is_2d, false, 0x8C83_2501, &[0, 0, 0, 1 << 2, 1]));
             assert_eq!(tel.charging, Some(true));
             assert!(tel.ac_charging);
-            // 0x8942_5A02: dc=1
-            assert!(tel.apply_can_frame(is_2d, false, 0x8942_5A02, &[1 << 2]));
+            // 0x8942_5A02: dc=1 (bits 5:4 = signal_EV_FstChrgSta)
+            assert!(tel.apply_can_frame(is_2d, false, 0x8942_5A02, &[1 << 4]));
             assert!(tel.dc_charging);
         }
+    }
+
+    #[test]
+    fn real_ioniq6_charging_and_unplug_sequence() {
+        let eu = test_profile(false, BATTERY_WH, PLUGS, false);
+        let mut tel = EvTelemetry::default();
+
+        // Physical IONIQ 6 AC charging capture: BMS_01_200MS + OBC_01_200MS + OBC_AcPwrDis
+        assert!(tel.apply_can_frame(false, false, 0x8C83_2001, &[0x0C, 0xD4, 0x19, 0x40, 0x04, 0x00, 0x01, 0x1F]));
+        assert!(tel.apply_can_frame(false, false, 0x8EC3_B501, &[0xA5, 0x54, 0x5E, 0x2A, 0x00, 0x00, 0x00, 0x3D]));
+        assert!(!tel.apply_can_frame(false, false, 0x8EC3_B502, &[0x38, 0x00, 0x00, 0x15, 0x70, 0xD8, 0xC5, 0x01]));
+        assert_eq!(tel.soc_pct, Some(15.5));
+        assert!(tel.is_charging());
+        assert!(tel.ac_charging);
+
+        // Simulated 0x8C83_2501 micom snapshot bounce (all zeros) must NOT clobber active 5 Hz can1 state
+        assert!(!tel.apply_can_frame(false, false, 0x8C83_2501, &[0, 0, 0, 0, 0]));
+        assert!(tel.is_charging());
+        assert!(tel.ac_charging);
+        let v_ac = status_value(&eu, &tel, None, None);
+        assert_eq!(v_ac["charging"], serde_json::json!(true));
+        assert_eq!(v_ac["activeConnector"], serde_json::json!(4));
+
+        // DC fast charging inferred from BMS_01_200MS charging + OBC_01_200MS idle (0x00)
+        assert!(tel.apply_can_frame(false, false, 0x8EC3_B501, &[0x30, 0x9B, 0x95, 0x00, 0x00, 0x00, 0x00, 0x29]));
+        assert!(tel.is_charging());
+        assert!(!tel.ac_charging);
+        let v_dc_inferred = status_value(&eu, &tel, None, None);
+        assert_eq!(v_dc_inferred["charging"], serde_json::json!(true));
+        assert_eq!(v_dc_inferred["activeConnector"], serde_json::json!(1));
+
+        // Explicit DC fast charging via 0x8942_5A02 (bits 5:4)
+        assert!(tel.apply_can_frame(false, false, 0x8942_5A02, &[1 << 4]));
+        assert!(tel.dc_charging);
+
+        // Unplugging / driving: OBC idle + BMS_01_200MS data[4] bit 2 == 0 clears charging + connectors
+        assert!(tel.apply_can_frame(false, false, 0x8C83_2001, &[0x27, 0x72, 0x6E, 0x40, 0x00, 0x04, 0x00, 0x20]));
+        assert!(!tel.is_charging());
+        assert_eq!(tel.charging, Some(false));
+        assert!(!tel.ac_charging && !tel.dc_charging);
+        let v_unplug = status_value(&eu, &tel, None, None);
+        assert_eq!(v_unplug["charging"], serde_json::json!(false));
+        assert_eq!(v_unplug["activeConnector"], serde_json::json!(255));
+        let mut st = VehicleStatus::default();
+        st.merge(&v_dc_inferred);
+        st.merge(&v_unplug);
+        let upd = VehicleStatusUpdate::decode(
+            &st.update(Fuels { electric: true, ..Default::default() }).encode(),
+        )
+        .unwrap();
+        assert_eq!(upd.is_charging, Some(false));
+        assert_eq!(upd.active_connector, None);
+
+        // Classic 2D (Inster) 11-bit 0x5AE CF_Bms_ChgSts (data[1] bit 5)
+        let mut tel_2d = EvTelemetry::default();
+        assert!(tel_2d.apply_can_frame(true, false, 0x5AE, &[0, 1 << 5]));
+        assert_eq!(tel_2d.charging, Some(true));
+        assert!(tel_2d.apply_can_frame(true, false, 0x5AE, &[0, 0]));
+        assert_eq!(tel_2d.charging, Some(false));
     }
 
     #[tokio::test]
@@ -1361,7 +1459,7 @@ mod tests {
             ac_charging: false,
             has_disp_soc: true,
             has_vcu_dte: true,
-            clu_imperial: None,
+            ..Default::default()
         };
         let mut st = VehicleStatus::default();
         st.merge(&status_value(&eu, &tel, None, None));
@@ -1421,7 +1519,7 @@ mod tests {
             low_soc_warn: Some(false),
             has_disp_soc: true,
             has_vcu_dte: true,
-            clu_imperial: None,
+            ..Default::default()
         };
         let v_ac = status_value(&eu, &tel, None, None);
         assert_eq!(v_ac["charging"], serde_json::json!(true));

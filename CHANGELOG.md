@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-21 (`v1.1.2`: Fix continuous 5 Hz `can1` AC/DC EV charging & unplug detection + DC fast-charge bit offset)
+
+- **Physical E-GMP / Inster EV charging & unplug tracking (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — diagnosed from `@Kelyaenn`'s 60 s real-car IONIQ 6 AC-charging capture vs. driving capture and OEM `AppHomeScreen` / `TmsVcrmApp`):**
+  - Track continuous 5 Hz `can1` charging state from `0x0C83_2001` (`BMS_01_200MS` `data[4] & 0x04`) and `0x0EC3_B501` (`OBC_01_200MS` `data[3] & 0x20`) alongside `0x0EC3_B502` (`OBC_AcPwrDis` `0.1 kW` AC charging power on `can0` + `can1`), so mid-session plug-in and unplugging self-update within `200 ms` without relying on non-periodic `0x0C83_2501` event frames (and guarding against early-boot `0x0C83_2501` zero-bounces).
+  - Fixed `0x0942_5A02` / `0x25C` DC fast-charge bit offset from `(data[0] >> 2) & 0x03` (`EV_EvseFltAlrmSta`) to `(data[0] >> 4) & 0x03` (`EV_FstChrgSta`, verified live in `gen5w-vm`), added BMS-charging + OBC-idle DC connector inference (`Combo2` / `Combo1`), and added Classic `2D` (`Inster`) 11-bit `0x5AE` (`CF_Bms_ChgSts`, `data[1] bit 5`) charging detection.
+  - Documented Apple Maps' `Vehicles` card UI behavior (`Maps.app` `VehicleBatteryView` displays `%` and `Last connected` only, while `Navigation.framework`'s `MNEVChargingStateMonitor` and Siri `Intents` consume `is_charging` (`25`) and `active_connector` (`28`) during active EV charging-stop navigation and voice queries).
+
 ## 2026-12-21 (`v1.1.1`: Fix Apple Maps EV Routing `0x1D01` multi-plug rejection, 10 s `0xA101` heartbeat, and 29-bit CAN-FD telemetry on `can0` + `can1`)
 
 - **iAP2 `0x1D01` / `0xA101` wire-encoding & 10 s keepalive fixes (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — diagnosed from `@Kelyaenn`'s IONIQ 6 `iap2bt.log`, `ev_soc=80` A/B test, and screenshots):**

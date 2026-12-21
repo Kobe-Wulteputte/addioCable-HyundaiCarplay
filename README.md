@@ -181,6 +181,7 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 1. If your iPhone was already paired on an older version of addioCable (or if Apple Maps previously added a `(null)` / `0%` vehicle on `v1.1.0`), first remove any old vehicle card in **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle**, then forget the car once in **iPhone Settings -> General -> CarPlay** and pair again so iOS caches your car's EV connectors and charging profile.
 2. Once CarPlay connects, open **Apple Maps** on your iPhone -> tap your **profile picture -> Vehicles -> Connect** and choose your preferred charging networks.
 3. Defaults are automatic (`77.4 kWh` + CCS2/Type 2 on IONIQ 6/5; `49.0 kWh` + CCS2/Type 2 on Inster). To customize battery capacity or North American CCS1 plugs, add `ev_battery_kwh=53.0` or `ev_plugs=Combo1:235000,J1772:10900` to `iap2/extra.conf` on the USB stick before installing (or `/rw_data/om/iap2_extra.conf` on the car).
+4. Note on charging indicators: Apple Maps' **Vehicles** list card on iPhone only displays battery `%` and *Last connected* (Apple's `VehicleBatteryView` has no charging bolt icon even on factory EV Routing vehicles); iOS uses the live charging & connector status during active EV charging-stop navigation (target-charge progress) and Siri battery queries.
 </details>
 
 <details>
