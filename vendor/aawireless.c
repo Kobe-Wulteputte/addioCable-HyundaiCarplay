@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -99,6 +100,8 @@ typedef void (*SetWifiSvcFn)(void *, unsigned char);
 typedef void (*CloseTcpConnFn)(void *, unsigned char);
 typedef int (*GetDevTypeFn)(void *);
 typedef void (*ClearDlmFn)(void *, const CxxString *, unsigned char);
+typedef const CxxString *(*GetConnDevIdFn)(void *);
+typedef void (*RemoveDevFn)(void *, const CxxString *);
 typedef void (*ReqByeByeFn)(void *, int);
 typedef void *(*CxxStrReplaceFn)(CxxString *, size_t, size_t, const char *, size_t);
 typedef void (*CxxDeleteFn)(void *);
@@ -114,6 +117,9 @@ typedef struct {
 	CloseTcpConnFn close_tcp_conn;
 	GetDevTypeFn get_dev_type;
 	ClearDlmFn clear_dlm;
+	GetConnDevIdFn get_conn_dev_id;
+	RemoveDevFn remove_dev_id;
+	RemoveDevFn remove_dev_rfcomm;
 	ReqByeByeFn req_byebye;
 	InvokeMethodFn invoke_method;
 	CxxStrReplaceFn cxx_str_replace;
@@ -272,6 +278,199 @@ static int set_nonblock(int fd)
 	return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+/* ---- Wireless Android Auto Cluster/HUD Turn-by-Turn bridge ----
+ * Stock Gen5W_L AppProjection leaves CAAPCtrlCBBase::callbackNavi* as empty stubs, while
+ * libreceiver-lib.so already decodes NavigationStatusEndpoint (0x8003..0x8005) and dispatches
+ * through NavigationStatusCallback's vtable in liblinux-head-unit.so. We hook those 3 vtable
+ * slots (self-verified against their dlsym addresses) and emit non-blocking datagrams to iap2bt
+ * (/run/iap2bt/aa_nav.sock), which renders Gen3 / Classic2D CAN + ISO-TP frames via hud.rs. */
+typedef void (*NavStatusCbFn)(void *self, int status);
+typedef void (*NavTurnCbFn)(void *self, const CxxString *road, int turn_side, int event,
+			    const CxxString *image, int turn_angle, int turn_number);
+typedef void (*NavDistCbFn)(void *self, int dist_m, int time_s, int disp_e3, int unit);
+
+static NavStatusCbFn g_orig_nav_status = NULL;
+static NavTurnCbFn   g_orig_nav_turn   = NULL;
+static NavDistCbFn   g_orig_nav_dist   = NULL;
+static pthread_mutex_t g_nav_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_nav_fd = -1;
+
+static void aaw_nav_send(const char *msg, size_t len)
+{
+	if (!msg || len == 0) return;
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", AAW_NAV_SOCK);
+
+	pthread_mutex_lock(&g_nav_mu);
+	if (g_nav_fd < 0) {
+		g_nav_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		if (g_nav_fd >= 0) {
+			(void)fsetxattr(g_nav_fd, "security.SMACK64IPIN", "*", 1, 0);
+			(void)fsetxattr(g_nav_fd, "security.SMACK64IPOUT", "@", 1, 0);
+		}
+	}
+	if (g_nav_fd >= 0) {
+		(void)sendto(g_nav_fd, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL,
+			     (const struct sockaddr *)&sa, sizeof(sa));
+	}
+	pthread_mutex_unlock(&g_nav_mu);
+}
+
+static void aaw_nav_status_cb(void *self, int status)
+{
+	char pkt[48];
+	int n = snprintf(pkt, sizeof(pkt), "S\t%d\n", status);
+	if (n > 0) aaw_nav_send(pkt, (size_t)n);
+	cpaac_log_ext("aaw-nav: status=%d", status);
+	NavStatusCbFn orig = __atomic_load_n(&g_orig_nav_status, __ATOMIC_ACQUIRE);
+	if (orig) orig(self, status);
+}
+
+static void aaw_nav_turn_cb(void *self, const CxxString *road, int turn_side, int event,
+			    const CxxString *image, int turn_angle, int turn_number)
+{
+	char clean_road[192];
+	size_t rlen = (road && road->ptr && road->len > 0) ? road->len : 0;
+	if (rlen >= sizeof(clean_road)) rlen = sizeof(clean_road) - 1;
+	for (size_t i = 0; i < rlen; i++) {
+		char c = road->ptr[i];
+		clean_road[i] = (c == '\t' || c == '\r' || c == '\n' || c == '\0') ? ' ' : c;
+	}
+	clean_road[rlen] = '\0';
+
+	char pkt[320];
+	int n = snprintf(pkt, sizeof(pkt), "T\t%d\t%d\t%d\t%d\t%s\n",
+			 turn_side, event, turn_angle, turn_number, clean_road);
+	if (n > 0) {
+		size_t plen = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1;
+		aaw_nav_send(pkt, plen);
+	}
+	cpaac_log_ext("aaw-nav: turn event=%d side=%d angle=%d num=%d road='%s'",
+		      event, turn_side, turn_angle, turn_number, clean_road);
+	NavTurnCbFn orig = __atomic_load_n(&g_orig_nav_turn, __ATOMIC_ACQUIRE);
+	if (orig) orig(self, road, turn_side, event, image, turn_angle, turn_number);
+}
+
+static void aaw_nav_dist_cb(void *self, int dist_m, int time_s, int disp_e3, int unit)
+{
+	char pkt[128];
+	int n = snprintf(pkt, sizeof(pkt), "D\t%d\t%d\t%d\t%d\n",
+			 dist_m, time_s, disp_e3, unit);
+	if (n > 0) aaw_nav_send(pkt, (size_t)n);
+	NavDistCbFn orig = __atomic_load_n(&g_orig_nav_dist, __ATOMIC_ACQUIRE);
+	if (orig) orig(self, dist_m, time_s, disp_e3, unit);
+}
+
+static void install_nav_vtable_hooks(void)
+{
+	static int installed = 0;
+	if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
+
+	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV24NavigationStatusCallback");
+	void *fn_st = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback24navigationStatusCallbackEi");
+	void *fn_tn = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback26navigationNextTurnCallbackERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEiiS7_ii");
+	void *fn_ds = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback34navigationNextTurnDistanceCallbackEiii45NavigationNextTurnDistanceEvent_DistanceUnits");
+	if (!vtv || !fn_st || !fn_tn || !fn_ds) {
+		cpaac_log_ext("aaw-nav: NavigationStatusCallback symbols unavailable (vtv=%p st=%p tn=%p ds=%p)",
+			      (void *)vtv, fn_st, fn_tn, fn_ds);
+		return;
+	}
+	if (vtv[4] != fn_st || vtv[5] != fn_tn || vtv[6] != fn_ds) {
+		cpaac_log_ext("aaw-nav: vtable layout mismatch ([4]=%p [5]=%p [6]=%p) - left stock",
+			      vtv[4], vtv[5], vtv[6]);
+		return;
+	}
+
+	long psize = sysconf(_SC_PAGESIZE);
+	if (psize <= 0) psize = 4096;
+	uintptr_t mask = ~(uintptr_t)(psize - 1);
+	uintptr_t p0 = (uintptr_t)&vtv[4] & mask;
+	uintptr_t p1 = ((uintptr_t)(&vtv[7]) + (uintptr_t)psize - 1) & mask;
+	if (mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+		cpaac_log_ext("aaw-nav: mprotect RW failed (errno=%d)", errno);
+		return;
+	}
+	__atomic_store_n(&g_orig_nav_status, (NavStatusCbFn)fn_st, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_orig_nav_turn,   (NavTurnCbFn)fn_tn,   __ATOMIC_RELEASE);
+	__atomic_store_n(&g_orig_nav_dist,   (NavDistCbFn)fn_ds,   __ATOMIC_RELEASE);
+	vtv[4] = (void *)aaw_nav_status_cb;
+	vtv[5] = (void *)aaw_nav_turn_cb;
+	vtv[6] = (void *)aaw_nav_dist_cb;
+	(void)mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ);
+	__atomic_store_n(&installed, 1, __ATOMIC_RELEASE);
+	cpaac_log_ext("aaw-nav: hooked NavigationStatusCallback vtable for Wireless AA Cluster/HUD TBT");
+}
+
+/* Purge any active/stale TCP :5288 client + server and DeviceListManager entries (both by the
+ * phone's real mDeviceId and by the /dev/pts/N rfcommSocketPath) so isPossibleWirelessStart()
+ * always returns true on the very next reconnect or CP->AA switch-back. */
+static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char *rfcomm_path, int wait_gal_stop)
+{
+	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
+	if (tfd >= 0) {
+		struct sockaddr_storage local, peer;
+		socklen_t llen = sizeof(local), plen = sizeof(peer);
+		int stype = 0;
+		socklen_t slen = sizeof(stype);
+		if (getsockname(tfd, (struct sockaddr *)&local, &llen) == 0 &&
+		    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+		    getsockopt(tfd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+		    stype == SOCK_STREAM &&
+		    getpeername(tfd, (struct sockaddr *)&peer, &plen) == 0) {
+			(void)shutdown(tfd, SHUT_RDWR);
+		}
+	}
+
+	int have_path = (rfcomm_path && rfcomm_path[0] != '\0');
+	CxxString path_cxx;
+	if (have_path) {
+		cxx_str_init(syms, &path_cxx, rfcomm_path);
+		if (syms->close_bt_conn) {
+			syms->close_bt_conn(aa_main, &path_cxx);
+		}
+	}
+
+	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
+	if (dm) {
+		if (wait_gal_stop && syms->get_dev_type) {
+			for (int w = 0; w < 12 && syms->get_dev_type(dm) == 1 /* DEVICE_TYPE_WIFI */; w++) {
+				usleep(20000);
+			}
+		}
+		if (syms->close_tcp_conn && *(void **)((char *)dm + 0x30) != NULL) {
+			syms->close_tcp_conn(dm, 1);
+		}
+		void *dlm = *(void **)((char *)dm + 0x40);
+		char saved_dev_id[128] = "";
+		if (dlm && syms->get_conn_dev_id) {
+			const CxxString *cid = syms->get_conn_dev_id(dlm);
+			if (cid && cid->ptr && cid->len > 0 && cid->len < sizeof(saved_dev_id)) {
+				memcpy(saved_dev_id, cid->ptr, cid->len);
+				saved_dev_id[cid->len] = '\0';
+			}
+		}
+		if (saved_dev_id[0] != '\0') {
+			CxxString id_cxx;
+			cxx_str_init(syms, &id_cxx, saved_dev_id);
+			if (syms->clear_dlm) syms->clear_dlm(dm, &id_cxx, 0);
+			if (dlm && syms->remove_dev_id) syms->remove_dev_id(dlm, &id_cxx);
+			cxx_str_destroy(syms, &id_cxx);
+		} else if (have_path && syms->clear_dlm) {
+			syms->clear_dlm(dm, &path_cxx, 0);
+		}
+		if (dlm && syms->remove_dev_rfcomm && have_path) {
+			syms->remove_dev_rfcomm(dlm, &path_cxx);
+		}
+	}
+
+	if (have_path) {
+		cxx_str_destroy(syms, &path_cxx);
+	}
+	aaw_nav_send("S\t0\n", 4);
+}
+
 static void teardown_pty(const AawSyms *syms, void *aa_main,
 			 int *rfcomm_fd, int *pty_m, char *pty_path, size_t pty_path_cap,
 			 int *was_established, double *handover_deadline_ms,
@@ -281,27 +480,8 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 		close(*rfcomm_fd);
 		*rfcomm_fd = -1;
 	}
-	int have_path = (pty_path && pty_path[0] != '\0');
-	CxxString path_cxx;
-	if (have_path) {
-		cxx_str_init(syms, &path_cxx, pty_path);
-	}
-	if (syms->close_bt_conn && have_path) {
-		syms->close_bt_conn(aa_main, &path_cxx);
-	}
-	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
-	int dtype = (dm && syms->get_dev_type) ? syms->get_dev_type(dm) : 2;
-	if (!*was_established && dtype == 2 /* DEVICE_TYPE_NONE */) {
-		if (dm && syms->close_tcp_conn) {
-			syms->close_tcp_conn(dm, 0);
-		}
-		if (dm && syms->clear_dlm && have_path) {
-			syms->clear_dlm(dm, &path_cxx, 0);
-		}
-	}
-	if (have_path) {
-		cxx_str_destroy(syms, &path_cxx);
-	}
+	int had_est = *was_established;
+	reset_aa_dlm_and_tcp(syms, aa_main, pty_path, had_est);
 	if (*pty_m >= 0) {
 		close(*pty_m);
 		*pty_m = -1;
@@ -321,13 +501,17 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 {
 	int est = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
 	int tracked_fd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
-	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0) {
+	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
+	void *dlm = dm ? *(void **)((char *)dm + 0x40) : NULL;
+	const CxxString *cid = (dlm && syms->get_conn_dev_id) ? syms->get_conn_dev_id(dlm) : NULL;
+	int have_dlm_id = (cid && cid->ptr && cid->len > 0);
+	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0 && !have_dlm_id) {
 		unlink(AAW_ACTIVE_FILE);
 		return 0;
 	}
 
-	cpaac_log_ext("aaw: force_teardown_aa (est=%d was_est=%d pty=%d rfcomm=%d tcp_fd=%d)",
-		      est, *was_established, *pty_m, *rfcomm_fd, tracked_fd);
+	cpaac_log_ext("aaw: force_teardown_aa (est=%d was_est=%d pty=%d rfcomm=%d tcp_fd=%d dlm_id=%d)",
+		      est, *was_established, *pty_m, *rfcomm_fd, tracked_fd, have_dlm_id);
 
 	if (est && syms->req_byebye) {
 		syms->req_byebye(aa_main, 2 /* DEVICE_SWITCH */);
@@ -340,41 +524,9 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		}
 	}
 
-	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
-	if (tfd >= 0) {
-		struct sockaddr_storage local, peer;
-		socklen_t llen = sizeof(local), plen = sizeof(peer);
-		int stype = 0;
-		socklen_t slen = sizeof(stype);
-		if (getsockname(tfd, (struct sockaddr *)&local, &llen) == 0 &&
-		    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-		    getsockopt(tfd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-		    stype == SOCK_STREAM &&
-		    getpeername(tfd, (struct sockaddr *)&peer, &plen) == 0) {
-			(void)shutdown(tfd, SHUT_RDWR);
-		}
-	}
-
-	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
-	if (dm && syms->close_tcp_conn &&
-	    (est || *was_established || (syms->get_dev_type && syms->get_dev_type(dm) != 2))) {
-		syms->close_tcp_conn(dm, 1);
-	}
-
-	char saved_path[128] = "";
-	if (pty_path && pty_path[0] != '\0') {
-		snprintf(saved_path, sizeof(saved_path), "%s", pty_path);
-	}
-
+	*was_established = 1;
 	teardown_pty(syms, aa_main, rfcomm_fd, pty_m, pty_path, pty_path_cap,
 		     was_established, handover_deadline_ms, pty_to_bt, bt_to_pty);
-
-	if (dm && syms->clear_dlm && saved_path[0] != '\0') {
-		CxxString path_cxx;
-		cxx_str_init(syms, &path_cxx, saved_path);
-		syms->clear_dlm(dm, &path_cxx, 0);
-		cxx_str_destroy(syms, &path_cxx);
-	}
 
 	if (syms->is_aap_est) {
 		for (int w = 0; w < 20 && syms->is_aap_est(aa_main) != 0; w++) {
@@ -641,6 +793,9 @@ static void *aaw_thread(void *arg)
 	syms.close_tcp_conn  = (CloseTcpConnFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager18closeTcpConnectionEb");
 	syms.get_dev_type    = (GetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13getDeviceTypeEv");
 	syms.clear_dlm       = (ClearDlmFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager22clearDeviceListManagerERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
+	syms.get_conn_dev_id   = (GetConnDevIdFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager20getConnectedDeviceIdB5cxx11Ev");
+	syms.remove_dev_id     = (RemoveDevFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager28removeDeviceInfoWithDeviceIdERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+	syms.remove_dev_rfcomm = (RemoveDevFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager36removeDeviceInfoWithRfcommSocketPathERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
 	syms.req_byebye      = (ReqByeByeFn)dlsym(RTLD_DEFAULT, "_ZN16CAndroidAutoMain20requestByeByeMessageEi");
 	syms.invoke_method   = (InvokeMethodFn)dlsym(RTLD_DEFAULT, "_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
 	syms.cxx_str_replace = (CxxStrReplaceFn)dlsym(RTLD_DEFAULT, "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm");
@@ -652,6 +807,8 @@ static void *aaw_thread(void *arg)
 			      (void *)syms.cxx_str_replace, (void *)syms.cxx_delete);
 		return NULL;
 	}
+
+	install_nav_vtable_hooks();
 
 	/* Wait up to 30 s for CAndroidAutoMain* to be initialized. */
 	void *aa_main = NULL;
@@ -854,6 +1011,25 @@ static void *aaw_thread(void *arg)
 					if (dm && syms.get_dev_type && syms.is_aap_est) {
 						for (int w = 0; w < 50 && syms.get_dev_type(dm) == 1 && !syms.is_aap_est(aa_main); w++) {
 							usleep(20000);
+						}
+					}
+					/* Ensure no stale mDeviceId / TCP state lingers in DeviceListManager before setWifiConnectionInfo */
+					if (dm) {
+						void *dlm = *(void **)((char *)dm + 0x40);
+						const CxxString *cid = (dlm && syms.get_conn_dev_id) ? syms.get_conn_dev_id(dlm) : NULL;
+						if (cid && cid->ptr && cid->len > 0 && cid->len < 128) {
+							char stale_id[128];
+							memcpy(stale_id, cid->ptr, cid->len);
+							stale_id[cid->len] = '\0';
+							cpaac_log_ext("aaw: clearing stale DeviceListManager connectedDeviceId='%s' before WPP start", stale_id);
+							if (syms.close_tcp_conn && *(void **)((char *)dm + 0x30) != NULL) {
+								syms.close_tcp_conn(dm, 1);
+							}
+							CxxString id_cxx;
+							cxx_str_init(&syms, &id_cxx, stale_id);
+							if (syms.clear_dlm) syms.clear_dlm(dm, &id_cxx, 0);
+							if (syms.remove_dev_id) syms.remove_dev_id(dlm, &id_cxx);
+							cxx_str_destroy(&syms, &id_cxx);
 						}
 					}
 

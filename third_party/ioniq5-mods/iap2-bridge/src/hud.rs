@@ -122,7 +122,8 @@ pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) 
     }
     (Profile::Gen3, "auto: default 3gen")
 }
-const STALE: Duration = Duration::from_secs(30); // no guidance update for this long: blank
+const STALE: Duration = Duration::from_secs(30); // no CarPlay guidance update for this long: blank
+const AA_STALE: Duration = Duration::from_secs(600); // AA omits distance events while stopped at red lights; status/disconnect end immediately
 const ARRIVED_HOLD: Duration = Duration::from_secs(10);
 const MAX_MANEUVERS: usize = 2048;
 const MAX_LANES: usize = 2048;
@@ -523,6 +524,7 @@ pub struct Hud {
     arrived_at: Option<Instant>,
     sent: Frames,
     active: bool,
+    aa_guiding: bool,
     last_refresh: Instant,
     last_fast: Instant,
     last_note: String,
@@ -577,6 +579,7 @@ impl Hud {
             arrived_at: None,
             sent: Frames::default(),
             active: false,
+            aa_guiding: false,
             last_refresh: Instant::now(),
             last_fast: Instant::now(),
             last_note: String::new(),
@@ -594,6 +597,10 @@ impl Hud {
         }
         match u16::from_be_bytes([frame[4], frame[5]]) {
             0x5201 => {
+                if self.aa_guiding {
+                    self.aa_guiding = false;
+                    self.route = Route::default();
+                }
                 if self.profile_auto_fallback {
                     self.profile_auto_fallback = false;
                     let (p, why) = detect_profile("auto", "");
@@ -707,8 +714,9 @@ impl Hud {
         if !self.active {
             return;
         }
-        if self.last_rx.is_some_and(|t| t.elapsed() > STALE) {
-            self.end("no guidance from the phone for 30 s");
+        let stale_limit = if self.aa_guiding { AA_STALE } else { STALE };
+        if self.last_rx.is_some_and(|t| t.elapsed() > stale_limit) {
+            self.end("no guidance from the phone");
         } else if self.arrived_at.is_some_and(|t| t.elapsed() > ARRIVED_HOLD) {
             self.end("arrived");
         } else if self.last_refresh.elapsed() >= REFRESH {
@@ -718,10 +726,241 @@ impl Hud {
         }
     }
 
-    /// The CarPlay session or the phone went away.
+    /// Parse one datagram from `aawireless.c` (`NavigationStatusCallback` vtable hook):
+    ///   `S\t<status>`
+    ///   `T\t<turn_side>\t<event>\t<turn_angle>\t<turn_number>\t<road>`
+    ///   `D\t<dist_m>\t<time_s>\t<disp_e3>\t<unit>`
+    pub fn on_aa_nav_packet(&mut self, pkt: &str) {
+        for raw in pkt.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(6, '\t');
+            match parts.next() {
+                Some("S") => {
+                    if let Some(st) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.on_aa_status(st);
+                    }
+                }
+                Some("T") => {
+                    let (Some(side), Some(ev), Some(ang), Some(num)) = (
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                    ) else {
+                        continue;
+                    };
+                    let road = parts.next().unwrap_or("").trim();
+                    self.on_aa_turn(side, ev, ang, num, road);
+                }
+                Some("D") => {
+                    let (Some(dm), Some(ts), Some(e3), Some(u)) = (
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                        parts.next().and_then(|v| v.parse::<i32>().ok()),
+                    ) else {
+                        continue;
+                    };
+                    self.on_aa_distance(dm, ts, e3, u);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn on_aa_status(&mut self, status: i32) {
+        if self.profile_auto_fallback {
+            self.profile_auto_fallback = false;
+            let (p, why) = detect_profile("auto", "");
+            if p != self.profile {
+                self.profile = p;
+                log!("hud: late profile switch -> {} [{}]", p.name(), why);
+            }
+        }
+        match status {
+            1 => {
+                if !self.aa_guiding {
+                    self.route = Route::default();
+                    self.aa_guiding = true;
+                }
+                self.route.state = Some(1);
+                self.last_rx = Some(Instant::now());
+                self.render(Refresh::No);
+            }
+            _ => {
+                self.aa_guiding = false;
+                self.end("Android Auto ended guidance");
+            }
+        }
+    }
+
+    pub fn on_aa_turn(&mut self, turn_side: i32, event: i32, turn_angle: i32, turn_number: i32, road: &str) {
+        if self.profile_auto_fallback {
+            self.profile_auto_fallback = false;
+            let (p, why) = detect_profile("auto", "");
+            if p != self.profile {
+                self.profile = p;
+                log!("hud: late profile switch -> {} [{}]", p.name(), why);
+            }
+        }
+        if !self.aa_guiding {
+            self.route = Route::default();
+            self.aa_guiding = true;
+        }
+        // NavigationNextTurnEvent::TurnSide: 1 = LEFT, 2 = RIGHT, 3 = UNSPECIFIED
+        // NavigationNextTurnEvent::NextTurnEnum:
+        //   0 UNKNOWN, 1 DEPART, 2 NAME_CHANGE, 3 SLIGHT_TURN, 4 TURN, 5 SHARP_TURN, 6 U_TURN,
+        //   7 ON_RAMP, 8 OFF_RAMP, 9 FORK, 10 MERGE, 11 ROUNDABOUT_ENTER, 12 ROUNDABOUT_EXIT,
+        //   13 ROUNDABOUT_ENTER_AND_EXIT, 14 STRAIGHT, 16 FERRY_BOAT, 17 FERRY_TRAIN, 19 DESTINATION
+        let (mtype, driving_side, exit_angle): (u8, Option<u8>, Option<i16>) = match event {
+            3 => match turn_side {
+                1 => (49, None, None),
+                2 => (50, None, None),
+                _ => (0, None, None),
+            },
+            4 => match turn_side {
+                1 => (1, None, None),
+                2 => (2, None, None),
+                _ => (0, None, None),
+            },
+            5 => match turn_side {
+                1 => (47, None, None),
+                2 => (48, None, None),
+                _ => (0, None, None),
+            },
+            6 => (4, Some(u8::from(turn_side == 2)), None),
+            7 | 10 => match turn_side {
+                1 => (49, None, None),
+                2 => (50, None, None),
+                _ => (0, None, None),
+            },
+            8 => match turn_side {
+                1 => (22, None, None),
+                2 => (23, None, None),
+                _ => (8, None, None),
+            },
+            9 => match turn_side {
+                1 => (13, None, None),
+                2 => (14, None, None),
+                _ => (0, None, None),
+            },
+            11 => (6, Some(u8::from(turn_side == 1)), Some(0)),
+            12 | 13 => {
+                let lht = turn_side == 1;
+                let mt = if (1..=19).contains(&turn_number) {
+                    27 + turn_number as u8
+                } else {
+                    6
+                };
+                let ang = if (0..=360).contains(&turn_angle) {
+                    let rel = if lht { turn_angle - 180 } else { 180 - turn_angle };
+                    Some(rel.clamp(-180, 180) as i16)
+                } else {
+                    Some(0)
+                };
+                (mt, Some(u8::from(lht)), ang)
+            }
+            19 => (12, None, None),
+            _ => (0, None, None),
+        };
+
+        let road_opt = (!road.is_empty()).then(|| road.to_string());
+        let prev = self.route.maneuvers.get(&0);
+        let changed = prev.is_none_or(|p| {
+            p.maneuver_type != Some(mtype)
+                || p.driving_side != driving_side
+                || p.exit_angle != exit_angle
+                || p.after_maneuver_road_name != road_opt
+        });
+
+        self.route.maneuvers.clear();
+        self.route.maneuvers.insert(
+            0,
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(0),
+                description: None,
+                maneuver_type: Some(mtype),
+                after_maneuver_road_name: road_opt,
+                distance_between: None,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side,
+                junction_type: exit_angle.map(|_| 1),
+                junction_element_angles: Vec::new(),
+                exit_angle,
+                linked_lane_guidance: None,
+                exit_info: None,
+            },
+        );
+        self.route.current = vec![0];
+        if changed {
+            self.route.near = self.route.dist_to_maneuver.is_some_and(|d| d <= NEAR_M);
+            log!(
+                "hud(aa): turn event={event} side={turn_side} angle={turn_angle} num={turn_number} -> mtype={mtype} lht={driving_side:?} exit_angle={exit_angle:?} road={road:?}"
+            );
+        }
+        if event == 19 && self.route.dist_to_maneuver == Some(0) {
+            self.route.state = Some(2);
+            self.arrived_at.get_or_insert_with(Instant::now);
+        } else {
+            self.route.state = Some(1);
+            self.arrived_at = None;
+        }
+        self.last_rx = Some(Instant::now());
+        if self.route.dist_to_maneuver.is_some() {
+            self.render(Refresh::No);
+        }
+    }
+
+    pub fn on_aa_distance(&mut self, dist_m: i32, _time_s: i32, disp_e3: i32, unit: i32) {
+        if !self.aa_guiding {
+            self.route = Route::default();
+            self.aa_guiding = true;
+        }
+        let d_m: u32 = if dist_m >= 0 {
+            dist_m as u32
+        } else if disp_e3 > 0 {
+            match unit {
+                1 => (disp_e3 as u32) / 1000,
+                2 | 3 => disp_e3 as u32,
+                4 | 5 => ((disp_e3 as f64) * (M_PER_MILE / 1000.0)).round() as u32,
+                6 => ((disp_e3 as f64) * 0.0003048).round() as u32,
+                7 => ((disp_e3 as f64) * (M_PER_YARD / 1000.0)).round() as u32,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+
+        self.route.dist_to_maneuver = Some(d_m);
+        self.route.dist_to_maneuver_units = (1..=7).contains(&unit).then_some(unit as u8);
+        self.route.near = if self.route.near { d_m <= NEAR_EXIT_M } else { d_m <= NEAR_M };
+
+        let is_dest = self
+            .route
+            .maneuvers
+            .get(&0)
+            .and_then(|m| m.maneuver_type)
+            .is_some_and(|t| t == 12);
+        if is_dest && d_m == 0 {
+            self.route.state = Some(2);
+            self.arrived_at.get_or_insert_with(Instant::now);
+        } else if self.route.state.is_none() || self.route.state == Some(0) {
+            self.route.state = Some(1);
+        }
+        self.last_rx = Some(Instant::now());
+        self.render(Refresh::No);
+    }
+
+    /// The CarPlay/Android Auto session or the phone went away.
     pub fn end(&mut self, why: &str) {
         self.route = Route::default();
         self.arrived_at = None;
+        self.aa_guiding = false;
         if !self.active {
             return;
         }
@@ -858,10 +1097,13 @@ impl Hud {
                 let (u3, t3, w3) = list_entry(next_gap(2), None);
                 f.can.push((0x63E, [(t1 << 4) | u1, (t3 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
-                f.can.push((0x4E8, {
-                    let (nb, val, t) = enc(rem, sub_for(rem, imp, r.dist_remaining_units));
-                    let x = le(val as u32);
-                    [(t << 4) | nb, eh, em, arrow, x[0], x[1], if imp { 0x50 } else { 0x60 }, 0]
+                f.can.push((0x4E8, match r.dist_remaining {
+                    Some(rem_m) => {
+                        let (nb, val, t) = enc(rem_m, sub_for(rem_m, imp, r.dist_remaining_units));
+                        let x = le(val as u32);
+                        [(t << 4) | nb, eh, em, arrow, x[0], x[1], if imp { 0x50 } else { 0x60 }, 0]
+                    }
+                    None => [0xFF, 0xFF, 0xFF, arrow, 0xFF, 0xFF, 0xFF, 0x00],
                 }));
                 f.can.push((0x641, [0xFF, 0xFF, 0xFF, (u2 << 4) | u1, u3, 0xFF, 0xFF, 0xFF]));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination);
@@ -1914,5 +2156,51 @@ mod tests {
         assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x9B, 0x03, 0xF0, 0x00]));
         assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x9B, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
         assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF0, 0x0F, 0xFF, 0xFF, 0xFF]));
+    }
+
+    #[test]
+    fn android_auto_nav_packets_drive_gen3_and_classic_2d_cluster_and_hud() {
+        let own = std::env::temp_dir().join(format!("hud-aa-own-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&own);
+
+        let mut h = hud();
+        h.own = own.to_string_lossy().into_owned();
+
+        // 1. AA active + right turn onto George St in 600 m (metric unit=1)
+        h.on_aa_nav_packet("S\t1\nT\t2\t4\t-1\t-1\tGeorge St\nD\t600\t45\t600000\t1\n");
+        assert!(h.active && own.exists(), "AA guidance must activate HUD and touch own flag");
+        let f = h.frames().expect("AA far frames");
+        assert_eq!(f.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0x58, 0x02, 0xF0, 0]));
+        // No destination distance on AA -> 0x4E8 hides destination (FF FF) instead of showing 0 m
+        assert_eq!(f.can[3], (0x4E8, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]));
+        assert_eq!(f.street, Some(text_street("George St")));
+        assert_eq!(f.list, Some(text_list(&[0x43], "George St")));
+
+        // 2. Approach within 250 m -> near mode 0x0D + arrow 0x0C + 70% bar
+        h.on_aa_nav_packet("D\t250\t18\t250000\t1\n");
+        let f = h.frames().expect("AA near frames");
+        assert_eq!(f.can[0], (0x4CC, [0x0D, 0, 0, 0x0C, 0xFA, 0, 0, 0]));
+        assert_eq!(f.can[2].1[7], 70);
+        assert_eq!(f.can[3], (0x4E8, [0xFF, 0xFF, 0xFF, 0x0C, 0xFF, 0xFF, 0xFF, 0x00]));
+
+        // 3. LHT (Australia / UK: turn_side=1) clockwise roundabout 1st exit left (turn_angle=90, turn_number=1) at 150 m
+        h.on_aa_nav_packet("T\t1\t13\t90\t1\tPacific Hwy\nD\t150\t12\t150000\t1\n");
+        let f = h.frames().expect("AA LHT roundabout");
+        assert_eq!(f.can[0], (0x4CC, [0xC9, 0, 0, 0x24, 0x96, 0, 0, 0]));
+
+        // 4. Imperial distance (unit=4 miles, 1.5 mi = 2414 m) -> nibble 2, 1.5 mi
+        h.on_aa_nav_packet("T\t1\t9\t-1\t-1\tI-95 N\nD\t2414\t90\t1500\t4\n");
+        let f = h.frames().expect("AA imperial fork");
+        assert_eq!(f.can[0], (0x4CC, [0x47, 0, 0, 0xFF, 0x01, 0x00, 0xF2, 0x50]));
+
+        // 5. Classic2D (Inster) profile works identically from AA packets
+        let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h2.on_aa_nav_packet("S\t1\nT\t1\t13\t90\t1\tR132\nD\t250\t20\t250000\t1\n");
+        let f2 = h2.frames().expect("AA Classic2D LHT roundabout");
+        assert_eq!(f2.can[0], (0x115, [0x21, 0, 0, 0x24, 0x00, 0xFA, 0x00, 0x70]));
+
+        // 6. AA status=2 (Inactive) ends guidance and removes own flag
+        h.on_aa_nav_packet("S\t2\n");
+        assert!(!h.active && !own.exists(), "AA status=2 must end guidance and remove own flag");
     }
 }

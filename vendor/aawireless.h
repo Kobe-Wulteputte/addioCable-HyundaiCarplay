@@ -7,6 +7,7 @@
 
 #define CPAAC_CTRL_SOCK  CPAAC_RUNDIR "/cp_ctrl.sock"
 #define AAW_CTRL_SOCK    CPAAC_RUNDIR "/aa_ctrl.sock"
+#define AAW_NAV_SOCK     CPAAC_RUNDIR "/aa_nav.sock"
 
 /* Helpers provided by cpaac.c */
 void cpaac_log_ext(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

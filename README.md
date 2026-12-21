@@ -47,7 +47,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
-| **Dashboard & HUD turn-by-turn directions** | **Working** | Works with **Apple Maps** and **Google Maps**, in **km/m** or **miles/yards** *(Waze does not send cluster directions)* |
+| **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
@@ -277,7 +277,7 @@ scripts/make-release.sh
 | Path | Role |
 |---|---|
 | [install.sh](install.sh) / [uninstall.sh](uninstall.sh) | Guided installer/updater and auto-detecting uninstaller |
-| [vendor/cpaac.c](vendor/cpaac.c) / [vendor/aawireless.c](vendor/aawireless.c) | `libcpaac.so` shim (audio, playout fix, NowPlaying, Android Auto WPP + TCP/VideoSink acceleration, switch teardown) |
+| [vendor/cpaac.c](vendor/cpaac.c) / [vendor/aawireless.c](vendor/aawireless.c) | `libcpaac.so` shim (audio, playout fix, NowPlaying, Android Auto WPP + TCP/VideoSink acceleration, AA Nav TBT hook, switch teardown) |
 | [templates/iap2_bridge.sh.in](templates/iap2_bridge.sh.in) | Head-unit orchestration (`boot`, `bootrun`, `on`, `status`, `off`, 5 GHz VHT80 AP, UI overlays) |
 | [usb-control/payload.sh](usb-control/payload.sh) | Offline USB stick controller (preflight, deploy, rollback, markers) |
 | [build/iap2-bridge/](build/iap2-bridge/) | Host build toolchain (`collect_from_unit.sh`, `mkpatch_mac.py`, `cave.s`, `build_cpaac_zig.sh`, `make_bundle.sh`) |

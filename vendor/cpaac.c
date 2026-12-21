@@ -919,15 +919,20 @@ static void enable_features(const void *request, void **response)
 {
 	char buf[256] = {0}, want[96];
 	int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) return;
-	(void)!read(fd, buf, sizeof buf - 1);
-	close(fd);
+	if (fd >= 0) {
+		(void)!read(fd, buf, sizeof buf - 1);
+		close(fd);
+	}
 	const char *p = strstr(buf, "enabledFeatures=");
-	if (!p) return;
-	p += 16;
-	size_t n = strcspn(p, "\r\n");
-	if (n == 0 || n >= sizeof want) return;
-	memcpy(want, p, n), want[n] = 0;
+	if (p) {
+		p += 16;
+		size_t n = strcspn(p, "\r\n");
+		if (n == 0 || n >= sizeof want) return; /* explicit opt-out (iap2_noenabled / iap2_notunnel) */
+		memcpy(want, p, n), want[n] = 0;
+	} else {
+		/* Default to iAPChannel even if cpaac.ids is momentarily being refreshed at boot */
+		snprintf(want, sizeof want, "iAPChannel");
+	}
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");

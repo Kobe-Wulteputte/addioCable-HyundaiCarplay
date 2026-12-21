@@ -776,13 +776,13 @@ EOF
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
 # the HU's own Bluetooth MAC (VBTConfig.json, as iap2bt reads it). Stick file iap2_noids skips it.
 write_ids(){
-  rm -f "$R/cpaac.ids" "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
   # Opus on the microphone entries at 16/24 kHz only: the car's echo canceller has no 48 kHz tuning
   # (run 32: 48 kHz call, ECNR off, the far end heard itself); stick iap2_opus48 offers 48 kHz too
   for m in $(usb_mounts); do [ -f "$m/iap2_opus48" ] && { : > "$R/cpaac.opus48"; chmod 644 "$R/cpaac.opus48"; chsmack -a '*' "$R/cpaac.opus48" 2>/dev/null; L "Opus 48 kHz offered for calls/Siri ($m/iap2_opus48) - no echo cancelling"; }; done
   # stick iap2_alertpcm: ringtone, alerts and prompts in the car's own PCM instead of Opus (cpaac.c)
   for m in $(usb_mounts); do [ -f "$m/iap2_alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "ringtone/alerts/prompts offered as PCM only ($m/iap2_alertpcm)"; }; done
-  for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
+  for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { rm -f "$R/cpaac.ids"; L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
   dev=$(tr a-f A-F < /sys/class/net/wlan0/address 2>/dev/null)
   bt=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p' | tr a-f A-F)
   # AirPlay receiver version the phone is told: LIVI's 950.7.1 instead of this SDK's 320.17.6 (in /info,
@@ -796,7 +796,9 @@ write_ids(){
   # /info extendedFeatures as LIVI's; stick iap2_noextfeat = none
   EXF=vocoderInfo,enhancedRequestCarUI
   for m in $(usb_mounts); do [ -f "$m/iap2_noextfeat" ] && { EXF=""; L "extendedFeatures: none ($m/iap2_noextfeat)"; }; done
-  printf 'deviceID=%s\nbluetoothID=%s\nsourceVersion=%s\nenabledFeatures=%s\nextendedFeatures=%s\n' "$dev" "$bt" "$SRCV" "$ENF" "$EXF" > "$R/cpaac.ids"; chmod 644 "$R/cpaac.ids"; chsmack -a '*' "$R/cpaac.ids" 2>/dev/null
+  printf 'deviceID=%s\nbluetoothID=%s\nsourceVersion=%s\nenabledFeatures=%s\nextendedFeatures=%s\n' "$dev" "$bt" "$SRCV" "$ENF" "$EXF" > "$R/cpaac.ids.tmp"
+  chmod 644 "$R/cpaac.ids.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.ids.tmp" 2>/dev/null
+  mv -f "$R/cpaac.ids.tmp" "$R/cpaac.ids"
   L "receiver IDs for /info: deviceID=${dev:-?} bluetoothID=${bt:-?} sourceVersion=${SRCV:-stock} enabledFeatures=${ENF:-none} extendedFeatures=${EXF:-none}"
 }
 audio_down(){   # back to stock (only restarts AppProjection if the shim was bound)
@@ -950,7 +952,6 @@ hudshim_off_reason(){
   for m in $(usb_mounts); do [ -f "$m/iap2_nohudshim" ] && { echo "$m/iap2_nohudshim"; return; }; done
 }
 hudshim_wanted(){
-  [ "$(wireless_mode)" = aa ] && return 1
   [ -n "$(hudshim_off_reason)" ] && return 1
   return 0
 }
@@ -1000,7 +1001,6 @@ hudshim_early(){
   [ -n "${HUDSHIM_SHA:-}" ] || { L "hudshim early: this build has no libhudshim - nothing to do"; return 0; }
   [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || { L "hudshim early: autostart off - left stock"; return 0; }
   [ -f "$OM/iap2/nohudshim" ] && { L "hudshim early: off ($OM/iap2/nohudshim)"; return 0; }
-  [ "$(wireless_mode)" = aa ] && { L "hudshim early: wireless mode is aa-only - left stock"; return 0; }
   [ -f "$OM/iap2/wiredboot" ] && { L "hudshim early: wiredboot - left stock"; return 0; }
   p=$(mm_pid)
   [ -z "$p" ] || { L "hudshim early: micommanager_userspace already running (pid $p) - too late, left stock"; return 0; }

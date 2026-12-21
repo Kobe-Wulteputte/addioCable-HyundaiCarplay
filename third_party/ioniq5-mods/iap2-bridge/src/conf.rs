@@ -104,6 +104,8 @@ pub struct Conf {
     pub aa_ctrl_sock: String,
     /// Control socket to tear down an active CarPlay :7000 session cleanly
     pub cp_ctrl_sock: String,
+    /// Unix datagram socket receiving Android Auto NavigationStatus events from aawireless.c
+    pub aa_nav_sock: String,
     /// Persistent MAC -> protocol cache (`ios` / `android`)
     pub phone_cache_file: String,
 }
@@ -153,6 +155,7 @@ impl std::fmt::Debug for Conf {
             .field("aa_active_file", &self.aa_active_file)
             .field("aa_ctrl_sock", &self.aa_ctrl_sock)
             .field("cp_ctrl_sock", &self.cp_ctrl_sock)
+            .field("aa_nav_sock", &self.aa_nav_sock)
             .field("phone_cache_file", &self.phone_cache_file)
             .finish()
     }
@@ -266,6 +269,7 @@ impl Conf {
             aa_active_file: get("aa_active_file", "/run/iap2bt/aa.active"),
             aa_ctrl_sock: get("aa_ctrl_sock", "/run/iap2bt/aa_ctrl.sock"),
             cp_ctrl_sock: get("cp_ctrl_sock", "/run/iap2bt/cp_ctrl.sock"),
+            aa_nav_sock: get("aa_nav_sock", "/run/iap2bt/aa_nav.sock"),
             phone_cache_file: get("phone_cache_file", "/rw_data/om/iap2/phones.cache"),
         })
     }
@@ -373,6 +377,7 @@ mod tests {
         assert_eq!(c.aa_active_file, "/run/iap2bt/aa.active");
         assert_eq!(c.aa_ctrl_sock, "/run/iap2bt/aa_ctrl.sock");
         assert_eq!(c.cp_ctrl_sock, "/run/iap2bt/cp_ctrl.sock");
+        assert_eq!(c.aa_nav_sock, "/run/iap2bt/aa_nav.sock");
         assert_eq!(c.phone_cache_file, "/rw_data/om/iap2/phones.cache");
 
         // Android Auto mode
