@@ -1,10 +1,8 @@
 #!/bin/sh
 # Build libcpaac.so (with ALSA write hooks disabled and iAP2 socket log cap 2000).
 #
-# Inputs (collected by build/iap2-bridge/collect_from_unit.sh):
-#   build/iap2-bridge/unit/libCarPlayAppFramework.so
-#   build/iap2-bridge/unitlibs/
-# plus the vendored opus source and zig.
+# Works with zero proprietary car files using Zig's built-in glibc 2.25 stubs + vendored opus-1.6.1.
+# Optionally uses build/iap2-bridge/unit/ and unitlibs/ if present locally.
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 B=${BRIDGE_BUILD:-$D/../build/iap2-bridge}
@@ -15,7 +13,6 @@ LIBS=${LIBS:-$B/unitlibs}
 OUT=${OUT:-/tmp/cpaac-sock}
 
 [ -s "$SRC_DIR/cpaac.c" ] || { echo "missing $SRC_DIR/cpaac.c" >&2; exit 1; }
-[ -s "$FW" ] || { echo "missing $FW" >&2; exit 1; }
 [ -d "$OPUS" ] || { echo "missing opus dir $OPUS" >&2; exit 1; }
 [ -s "$B/build_cpaac_zig.sh" ] || { echo "missing $B/build_cpaac_zig.sh" >&2; exit 1; }
 

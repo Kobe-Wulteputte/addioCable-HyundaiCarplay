@@ -34,9 +34,35 @@ fi
 FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CPAAC_REAL), set below
 DLT=/usr/lib/libdlt.so.2.17.0; HUDSHIMLOG=$R/hud-shim.log
 SSID=Ioniq5-CarPlay; PSK=change-me-carplay
-# Auto-name the AP SSID on Hyundai Inster (VBTConfig.json Default Device Name = "Inster")
+# Auto-name the AP SSID per vehicle model (VBTConfig.json Default Device Name)
 _vbt_name=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p')
-case "$_vbt_name" in *[Ii]nster*) SSID=Inster-CarPlay ;; esac
+case "$_vbt_name" in
+  *[Ii]nster*) SSID=Inster-CarPlay ;;
+  *[Ii][Oo][Nn][Ii][Qq]*5*) SSID=IONIQ5-CarPlay ;;
+esac
+# Pre-built public releases ship PSK=__AUTO_PER_CAR_PSK__ so no two cars share a Wi-Fi password:
+# generate and persist a unique 96-bit random WPA2 passphrase per car in /rw_data/om/iap2/ap.psk.
+PSK_STORE=$OM/iap2/ap.psk
+if [ "$PSK" = "__AUTO_PER_CAR_PSK__" ] || [ -z "$PSK" ]; then
+  PSK=""
+  [ -s "$PSK_STORE" ] && PSK=$(tr -d '\r\n ' < "$PSK_STORE" 2>/dev/null)
+  case "${#PSK}" in
+    [89]|[1-5][0-9]|6[0-3]) ;;
+    *)
+      mkdir -p "$OM/iap2" 2>/dev/null
+      PSK=$(od -An -N12 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n\t')
+      case "${#PSK}" in
+        24) ;;
+        *) PSK="ac$(cat /proc/sys/kernel/random/uuid /proc/uptime 2>/dev/null | tr -dc 'a-f0-9' | cut -c1-22)" ;;
+      esac
+      if printf '%s\n' "$PSK" > "$PSK_STORE.tmp" 2>/dev/null; then
+        chmod 600 "$PSK_STORE.tmp" 2>/dev/null
+        chsmack -a '_' "$PSK_STORE.tmp" 2>/dev/null || true
+        mv -f "$PSK_STORE.tmp" "$PSK_STORE" 2>/dev/null
+      fi
+      ;;
+  esac
+fi
 PATH=/usr/sbin:/sbin:/usr/bin:/bin:$PATH; export PATH
 mkdir -p "$OM" "$B" 2>/dev/null
 
@@ -481,9 +507,15 @@ ap_creds(){
     [ -n "$AP_PSK" ] && AP_SRC="/etc/owner script variable"
   fi
   [ -n "$AP_PSK" ] || { AP_PSK=ChangeMe-OwnerPSK; AP_SRC="GUESS (owner default) - put psk=... in iap2_ap.txt on the stick if wrong"; }
+  if [ "$AP_PSK" = "__AUTO_PER_CAR_PSK__" ]; then
+    AP_PSK=$PSK; AP_SRC="$PSK_STORE (per-car generated)"
+  fi
   if [ -z "$AP_SSID" ]; then
     AP_SSID=IONIQ5-OWNER
-    case "$_vbt_name:$AP_SSID" in *[Ii]nster*:IONIQ*-CarPlay|*[Ii]nster*:Ioniq*-CarPlay) AP_SSID=Inster-CarPlay ;; esac
+    case "$_vbt_name:$AP_SSID" in
+      *[Ii]nster*:IONIQ*-CarPlay|*[Ii]nster*:Ioniq*-CarPlay) AP_SSID=Inster-CarPlay ;;
+      *[Ii][Oo][Nn][Ii][Qq]*5*:IONIQ6-CarPlay) AP_SSID=IONIQ5-CarPlay ;;
+    esac
   fi
   L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
 }

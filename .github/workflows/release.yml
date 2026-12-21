@@ -1,0 +1,117 @@
+name: Build & Publish USB Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release_tag:
+        description: 'Optional tag to publish as a GitHub Release (e.g. v1.0.0). Leave empty to only build workflow artifacts.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-usb-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM / binutils & Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld binutils python3 xz-utils
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install Rust (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
+
+      - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
+        run: |
+          ./build/iap2-bridge/build_iap2bt.sh
+          ./scripts/build-socketonly-shim.sh
+          PUBLIC_RELEASE=1 CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
+          ./scripts/make-release.sh --zips-dir dist/zips
+
+      - name: Verify zero-secret & SHA256SUMS integrity inside generated USB zips
+        run: |
+          set -euo pipefail
+          for z in \
+            dist/zips/addioCable-USB-Install.zip \
+            dist/zips/addioCable-USB-Install-CarPlay-Only.zip \
+            dist/zips/addioCable-USB-Install-AndroidAuto-Only.zip; do
+            T=$(mktemp -d)
+            python3 -m zipfile -e "$z" "$T"
+            test -f "$T/payload.sh"
+            test -f "$T/deploy"
+            test -f "$T/iap2/iap2bt"
+            test -f "$T/iap2/libcpaac.so"
+            test -f "$T/iap2/libhudshim.so"
+            test -f "$T/iap2/iap2_bridge.sh"
+            grep -q '^SSID=IONIQ6-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$T/iap2/iap2_bridge.sh"
+            ( cd "$T" && sha256sum -c SHA256SUMS >/dev/null )
+            rm -rf "$T"
+          done
+          TU=$(mktemp -d)
+          python3 -m zipfile -e dist/zips/addioCable-USB-Uninstall.zip "$TU"
+          test -f "$TU/payload.sh"
+          test -f "$TU/uninstall"
+          rm -rf "$TU"
+          ( cd dist/zips && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+      - name: Upload USB zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: addioCable-USB-Packages
+          path: |
+            dist/zips/addioCable-USB-Install.zip
+            dist/zips/addioCable-USB-Install-CarPlay-Only.zip
+            dist/zips/addioCable-USB-Install-AndroidAuto-Only.zip
+            dist/zips/addioCable-USB-Uninstall.zip
+            dist/zips/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ inputs.create_release_tag != '' && inputs.create_release_tag || github.ref_name }}
+        run: |
+          cat <<'NOTES' > /tmp/release-notes.md
+          ## Ready-to-Use USB Stick Packages (No Building · No Terminal Required)
+
+          Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit (**IONIQ 6**, **IONIQ 5**, **Inster**).
+
+          ### Which file should I download?
+          - **`addioCable-USB-Install.zip`** *(Recommended for most people)* — Enables **Both Wireless Apple CarPlay & Wireless Android Auto** (also updates any existing installation in-place).
+          - **`addioCable-USB-Install-CarPlay-Only.zip`** — Wireless Apple CarPlay only.
+          - **`addioCable-USB-Install-AndroidAuto-Only.zip`** — Wireless Android Auto only.
+          - **`addioCable-USB-Uninstall.zip`** — Completely removes addioCable and returns your car 100% to factory stock.
+
+          ### 3-Step Install / Update
+          1. Download **`addioCable-USB-Install.zip`**, unzip it, and copy **all files inside** directly onto the top folder of your FAT32/exFAT jailbreak USB stick *(click **Replace** if asked about `payload.sh`; make sure `payload.sh`, `iap2`, `scripts`, and `deploy` sit directly on the USB drive, not inside a subfolder)*.
+          2. Start your car (**READY** mode, parked), wait for the screen to finish booting, and plug in the USB stick.
+          3. Wait **15–30 seconds** for the screen to reboot automatically, **unplug the USB stick** while the Hyundai logo restarts, and pair your phone once over Bluetooth!
+
+          *(Zero proprietary Hyundai/LG files are included in these packages; each car generates its own private random 5 GHz Wi-Fi password on first boot.)*
+          NOTES
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" dist/zips/*.zip dist/zips/SHA256SUMS.txt --clobber
+          else
+            gh release create "$REL_TAG" dist/zips/*.zip dist/zips/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "addioCable $REL_TAG — Ready-to-Install USB Packages" \
+              --notes-file /tmp/release-notes.md
+          fi

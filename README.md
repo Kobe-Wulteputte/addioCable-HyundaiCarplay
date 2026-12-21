@@ -55,61 +55,33 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 
 ---
 
-## How to Install
+## How to Install (No Building · No Terminal Needed)
 
-You do **not** leave the USB stick plugged into your car. You only plug it in once (~20 seconds) to install, then unplug it and put it in your glovebox.
+Works on **Windows, Mac, Linux, Chromebook, Android, or iPhone**. You do **not** leave the USB stick plugged into your car — you only plug it in once (~20 seconds) to install, then unplug it and put it in your glovebox.
 
-### Before You Start (One-Time Only)
+### Step 1 — Download the Ready-to-Use USB Zip
 
-You need a **Mac or Linux computer** (for the initial build), your **jailbreak USB stick**, and these free tools installed once:
+Go to [**Releases (Latest)**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) and download **one** file:
 
-- **macOS:**
-  ```sh
-  brew install zig llvm rustup python3
-  rustup default stable
-  rustup target add x86_64-unknown-linux-musl
-  ```
-- **Linux (Debian / Ubuntu):**
-  Install `zig`, `llvm`/`clang`, `python3`, and `rustup` (from [rustup.rs](https://rustup.rs)), then run:
-  ```sh
-  rustup target add x86_64-unknown-linux-musl
-  ```
+- **`addioCable-USB-Install.zip`** *(Recommended for most people — enables **Both** Wireless CarPlay & Wireless Android Auto)*
+- *Or pick `addioCable-USB-Install-CarPlay-Only.zip` / `addioCable-USB-Install-AndroidAuto-Only.zip` if you only want one.*
 
-### Step 1 — Download addioCable
+### Step 2 — Copy Onto Your Jailbreak USB Stick
 
-```sh
-git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
-cd addioCable-HyundaiCarplay
-```
+1. Plug your FAT32/exFAT jailbreak USB stick into your computer (or phone).
+2. Unzip the `.zip` file and **copy all files inside directly onto the main (top) folder of your USB stick**:
+   - Click **Replace** if asked whether to replace `payload.sh`.
+   - Make sure `payload.sh`, `iap2`, `scripts`, and `deploy` sit directly on the USB drive (for example `E:\payload.sh`), **not** inside a subfolder!
+3. Safely **eject** the USB stick.
 
-### Step 2 — Run the Guided Installer
-
-Plug your jailbreak USB stick into your computer and run **one command**:
-
-```sh
-./install.sh
-```
-
-Here is what `./install.sh` will walk you through automatically:
-1. **Pick your USB stick** (auto-detected).
-2. **Choose your wireless mode:**
-   - `1)` Apple CarPlay only
-   - `2)` Android Auto only
-   - `3)` **Both Apple CarPlay & Android Auto** *(recommended)*
-3. **First time only — copy 4 files from your car over SSH:**
-   Because Hyundai/LG system files are copyrighted and cannot be hosted on GitHub, `./install.sh` asks for your car's Wi-Fi IP address and copies them from your own car once. *(You **never** need to do this step again for future updates!)*
-4. **Build & copy to your USB stick:** Builds everything (~30 seconds), copies it onto your USB stick, and verifies every file automatically.
-
-When it says **`USB stick is ready!`**, safely eject the USB stick.
-
-### Step 3 — Plug Into Your Car (Takes ~20 Seconds)
+### Step 3 — Plug Into Your Car (~20 Seconds)
 
 > [!NOTE]
 > Always do this **parked** with the car in **READY** mode (not just Accessory, so your 12 V battery doesn't drain).
 
 1. Turn the car **ON** and wait until the home screen finishes loading.
 2. Plug the USB stick into the car's **front USB data port**.
-3. Wait **15–30 seconds** — the installer checks your car, installs addioCable, and **reboots the screen automatically**.
+3. Wait **15–30 seconds** — the installer checks your car, generates a unique private 5 GHz Wi-Fi password for your car, installs addioCable, and **reboots the screen automatically**.
 4. **Unplug the USB stick** while the screen is restarting (Hyundai logo).
 
 ### Step 4 — Pair Your Phone Once
@@ -122,51 +94,52 @@ When it says **`USB stick is ready!`**, safely eject the USB stick.
 > **Have two phones in the car?**
 > Open **Settings -> Device Connections -> Phone Connection** on the car screen and tap the **projection icon** next to whichever phone you want to switch to (works between iPhone and Android too!).
 
+<details>
+<summary><strong>Alternative: Build & install from source (Mac / Linux CLI)</strong></summary>
+
+Zero car files or SSH are needed to build from source either:
+```sh
+git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
+cd addioCable-HyundaiCarplay
+./install.sh
+```
+*(Requires `zig`, `llvm`, `rustup` with target `x86_64-unknown-linux-musl`, and `python3`.)*
+
+</details>
+
 ---
 
 ## How to Update Later
 
-**You do NOT need to uninstall first, re-pair Bluetooth, or copy files from your car again.**
+**You do NOT need to uninstall first or re-pair Bluetooth.**
 
-Just plug your USB stick into your computer and run:
+1. Download the newest **`addioCable-USB-Install.zip`** from [**Releases**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) and copy its contents onto your USB stick (click **Replace** when asked).
+2. Plug the USB stick into your parked car (car ON, screen loaded), wait ~20 seconds for the automatic screen reboot, and unplug the stick.
 
-```sh
-cd addioCable-HyundaiCarplay
-git pull
-./install.sh
-```
-
-Then plug the USB stick into your parked car, wait for the automatic screen reboot, and unplug it. Your paired phones and Wi-Fi password stay intact.
+Your paired phones, chosen wireless mode, and per-car Wi-Fi password stay intact. *(If using Git on Mac/Linux: `git pull && ./install.sh`.)*
 
 ---
 
 ## How to Uninstall (Back to 100% Factory)
 
-addioCable **never modifies your car's factory firmware partitions**. You can remove it completely anytime in ~20 seconds using **whichever method is easiest for you**:
+addioCable **never modifies your car's factory firmware partitions**. Pick **whichever method is easiest**:
 
-### Option A — No Terminal Required *(Works on Windows, Mac, Linux, or even a phone!)*
+### Option A — Download the 1-Step Uninstall Zip *(Easiest — Windows, Mac, Linux, or Phone)*
 
-1. Plug your addioCable USB stick into any computer (or phone with a USB adapter).
-2. Create a blank, empty text file named **`uninstall.txt`** (or **`uninstall`**) directly on the main folder of the USB stick (next to `payload.sh`).
-   - *On Windows:* Right-click inside the USB drive -> **New -> Text Document** -> name it `uninstall.txt` -> press Enter.
-3. Eject the USB stick, plug it into your parked car (car ON, screen loaded), wait **10–20 seconds** for the screen to reboot automatically, and unplug the stick.
+1. Download **`addioCable-USB-Uninstall.zip`** from [**Releases**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest).
+2. Unzip and copy its files (`payload.sh` and `uninstall`) directly onto the top folder of your USB stick (click **Replace** if asked).
+3. Plug the USB stick into your parked car (car ON, screen loaded), wait **10–20 seconds** for the screen to reboot automatically, and unplug the stick.
 
-Your car reboots **100% stock** and writes `UNINSTALLED.txt` on the USB stick to confirm.
+Your car reboots **100% back to factory stock** and writes `UNINSTALLED.txt` on the USB stick to confirm.
 
-### Option B — One Command *(macOS / Linux)*
+### Option B — Create an Empty `uninstall.txt` File *(No Download Needed)*
 
-```sh
-./uninstall.sh
-```
+If you already have your addioCable USB stick, just create a blank file named **`uninstall.txt`** on the top folder of the USB stick and plug it into the car.
 
-It auto-detects your USB stick, arms the uninstall, and tells you when to eject. Plug the stick into your car, wait for the automatic reboot, and unplug it.
+### Option C — Command Line or SSH
 
-### Option C — Over SSH *(No USB Stick Needed)*
-
-If you have SSH access to the car:
-```sh
-sh /rw_data/om/iap2/iap2_bridge.sh uninstall
-```
+- **Mac / Linux script:** Run `./uninstall.sh` and plug the USB stick into the car.
+- **Over SSH (no USB stick needed):** Run `sh /rw_data/om/iap2/iap2_bridge.sh uninstall` on the head unit.
 
 ### Want to Temporarily Pause It Without Uninstalling? *(e.g. to use Home Wi-Fi / SSH)*
 
@@ -202,9 +175,9 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 </details>
 
 <details>
-<summary><strong>Why can't I just download a ready-to-use zip file without copying files from my car?</strong></summary>
+<summary><strong>Does the downloadable zip contain any proprietary Hyundai/LG files or shared Wi-Fi passwords?</strong></summary>
 
-Building the bridge requires 4 small system files from Hyundai/LG's firmware (`vbtd-51`, `libCarPlayAppFramework.so`, `libc.so.6`, `libdlt.so.2.17.0`). Those files are proprietary to Hyundai/LG and cannot legally be redistributed on GitHub, so `./install.sh` copies them directly from your own car once and keeps them locally on your computer (never uploaded anywhere).
+**No — zero!** All pre-built binaries in the zip are compiled strictly from open-source code (`GPL-3.0-or-later`) against clean-room glibc 2.25 stubs, and patch your car's own stock files in memory/tmp at runtime. Each car also generates its own unique 96-bit random WPA2 Wi-Fi password from `/dev/urandom` on first boot (`/rw_data/om/iap2/ap.psk`), so no two cars ever share a Wi-Fi password.
 </details>
 
 <details>

@@ -150,53 +150,13 @@ bundle_needs_build() {
 	         "$D/build/iap2-bridge/mkpatch_mac.py" "$b/iap2bt" "$b/libcpaac.so"; do
 		[ -s "$s" ] && [ "$s" -nt "$b/iap2_bridge.sh" ] && return 0
 	done
-	if [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridge/unitlibs/libdl.so.2" ]; then
+	if [ -s "$D/build/iap2-bridge/out/libhudshim.so" ] || [ -s "$iap/hudshim/hudshim.c" ]; then
 		[ -s "$b/libhudshim.so" ] || return 0
 		for s in "$iap/hudshim/hudshim.c" "$D/build/iap2-bridge/build_hudshim_zig.sh"; do
 			[ -s "$s" ] && [ "$s" -nt "$b/libhudshim.so" ] && return 0
 		done
 	fi
 	return 1
-}
-
-ensure_unit_files() {
-	local bd="$D/build/iap2-bridge"
-	if [ -s "$bd/vbtd51-stock" ] && [ -s "$bd/unit/libCarPlayAppFramework.so" ] && [ -s "$bd/unitlibs/libc.so.6" ]; then
-		return 0
-	fi
-	echo ""
-	echo "=== First-Time Setup: Copy 4 System Files From Your Car ==="
-	echo "Because Hyundai/LG system files cannot be shared on GitHub, we need to copy"
-	echo "them once from your own head unit over SSH (you never have to do this again"
-	echo "for future updates)."
-	echo ""
-	if [ ! -t 0 ]; then
-		echo "Run this once while connected to your car over SSH, then re-run ./install.sh:" >&2
-		echo "  HOST=sinon@<CAR_IP> PORT=2222 build/iap2-bridge/collect_from_unit.sh" >&2
-		exit 1
-	fi
-	printf "Is your car currently on your home Wi-Fi with SSH enabled? [Y/n] "
-	read -r has_ssh
-	case "${has_ssh:-y}" in
-		[nN]|[nN][oO])
-			echo ""
-			echo "No problem! When your car is on Wi-Fi with SSH ready, run:"
-			echo "  HOST=sinon@<CAR_IP> PORT=2222 build/iap2-bridge/collect_from_unit.sh"
-			echo "Then run ./install.sh again. See docs/INSTALL.md for step-by-step help."
-			exit 1
-			;;
-	esac
-	printf "Car IP address (e.g. 192.168.1.50): "
-	read -r car_ip
-	[ -n "$car_ip" ] || { echo "No IP entered — cancelled."; exit 1; }
-	printf "SSH username [sinon]: "
-	read -r ssh_user
-	ssh_user=${ssh_user:-sinon}
-	printf "SSH port [2222]: "
-	read -r ssh_port
-	ssh_port=${ssh_port:-2222}
-	echo "Copying required stock files from ${ssh_user}@${car_ip}:${ssh_port}..."
-	HOST="${ssh_user}@${car_ip}" PORT="$ssh_port" "$bd/collect_from_unit.sh"
 }
 
 check_build_tools() {
@@ -209,20 +169,22 @@ check_build_tools() {
 	if [ "${#missing[@]}" -gt 0 ]; then
 		echo "error: missing required build tool(s): ${missing[*]}" >&2
 		echo "" >&2
-		echo "Install them once:" >&2
+		echo "Tip: You don't need to build from source! Download the ready-to-use USB zip" >&2
+		echo "straight from GitHub Releases (addioCable-USB-Install.zip) and unzip onto your USB stick:" >&2
+		echo "  https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest" >&2
+		echo "" >&2
+		echo "Or to build from source, install once:" >&2
 		echo "  macOS (Homebrew): brew install zig llvm rustup python3 && rustup target add x86_64-unknown-linux-musl" >&2
-		echo "  Linux (Debian/Ubuntu): install zig, llvm/clang, python3, and rustup + target x86_64-unknown-linux-musl" >&2
-		echo "See docs/INSTALL.md for full copy-paste instructions." >&2
+		echo "  Linux: install zig, llvm/clang, python3, and rustup + target x86_64-unknown-linux-musl" >&2
 		exit 1
 	fi
 }
 
 build_bundle_if_needed() {
 	bundle_needs_build || return 0
-	ensure_unit_files
 	check_build_tools
 	echo ""
-	echo "=== Building latest addioCable software (takes ~20-40 seconds) ==="
+	echo "=== Building latest addioCable software (takes ~20-40 seconds, zero car files needed) ==="
 	export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${HOME}/.cargo/bin:${PATH}"
 	echo "[1/3] Building wireless bridge (iap2bt)..."
 	"$D/build/iap2-bridge/build_iap2bt.sh"

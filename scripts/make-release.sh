@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
-# make-release.sh - assemble the USB-stick release (install.sh + usb/ + docs).
-# usage: make-release.sh [--out DIR] [--no-archive]
+# make-release.sh - assemble the USB-stick release (install.sh + usb/ + docs)
+# AND ready-to-unzip zero-build USB stick packages (addioCable-USB-*.zip).
+#
+# Usage: make-release.sh [--out DIR] [--zips-dir DIR] [--no-archive] [--no-zips]
 set -euo pipefail
 D=$(cd "$(dirname "$0")/.." && pwd)
-OUT=""; ARCHIVE=1
+OUT=""; ZIPS_DIR=""; ARCHIVE=1; MAKE_ZIPS=1
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--out) OUT=${2:?}; shift 2 ;;
-		--no-archive) ARCHIVE=0; shift ;;
-		*) echo "usage: $0 [--out DIR] [--no-archive]"; exit 2 ;;
+		--zips-dir) ZIPS_DIR=${2:?}; shift 2 ;;
+		--no-archive) ARCHIVE=0; MAKE_ZIPS=0; shift ;;
+		--no-zips) MAKE_ZIPS=0; shift ;;
+		*) echo "usage: $0 [--out DIR] [--zips-dir DIR] [--no-archive] [--no-zips]"; exit 2 ;;
 	esac
 done
 V=$(cd "$D" && git describe --tags --always --dirty 2>/dev/null || date +%Y-%m-%d)
 [ -n "$OUT" ] || OUT="$D/dist/addioCable-HyundaiCarplay-$V"
+[ -n "$ZIPS_DIR" ] || ZIPS_DIR="$(dirname "$OUT")"
 B="$D/build/iap2-bridge/bundle"
 SVC="$D/build/iap2-bridge/out/om-iap2-boot.service"
 for f in iap2bt iap2_bridge.sh; do
-	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (docs/REPRODUCE.md)" >&2; exit 1; }
+	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (build/iap2-bridge/make_bundle.sh)" >&2; exit 1; }
 done
 [ -s "$SVC" ] || { echo "missing $SVC" >&2; exit 1; }
 
@@ -32,10 +37,10 @@ if [ -s "$B/libcpaac.so" ]; then
 			break
 		fi
 	done
-elif [ "${ALLOW_VIDEO_ONLY:-0}" != "1" ] && [ -s "$D/build/iap2-bridge/unit/libCarPlayAppFramework.so" ]; then
+elif [ "${ALLOW_VIDEO_ONLY:-0}" != "1" ]; then
 	stale_reasons+=("libcpaac.so is missing from bundle (set ALLOW_VIDEO_ONLY=1 if intentional)")
 fi
-if [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridge/unitlibs/libdl.so.2" ]; then
+if [ -s "$IAP_SHARE/hudshim/hudshim.c" ]; then
 	if [ ! -s "$B/libhudshim.so" ]; then
 		stale_reasons+=("libhudshim.so is missing from bundle")
 	else
@@ -46,13 +51,6 @@ if [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridg
 			fi
 		done
 	fi
-elif [ -s "$B/libhudshim.so" ]; then
-	for s in "$IAP_SHARE/hudshim/hudshim.c" "$D/build/iap2-bridge/build_hudshim_zig.sh"; do
-		if [ -s "$s" ] && [ "$s" -nt "$B/libhudshim.so" ]; then
-			stale_reasons+=("libhudshim.so is older than $(basename "$s")")
-			break
-		fi
-	done
 fi
 for s in "$D/templates/iap2_bridge.sh.in" "$D/build/iap2-bridge/gen_iap2_bridge.py" \
          "$D/build/iap2-bridge/make_bundle.sh" "$D/build/iap2-bridge/cave.s" \
@@ -72,6 +70,7 @@ Rebuild the bundle before running make-release.sh:
 EOF
 	exit 1
 fi
+
 mkdir -p "$OUT/usb/iap2" "$OUT/usb/scripts" "$OUT/docs"
 install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/payload.sh"
 install -m 755 "$B/iap2bt" "$OUT/usb/iap2/iap2bt"
@@ -92,6 +91,7 @@ install -m 755 "$D/uninstall.sh" "$OUT/uninstall.sh"
 for f in docs/INSTALL.md docs/SUPPORTED.md AGENTS.md README.md LICENSE NOTICE.md; do
 	if [ -s "$D/$f" ]; then install -m 644 "$D/$f" "$OUT/$f"; else echo "warn: missing $D/$f"; fi
 done
+
 sha256_run() {
 	if command -v shasum >/dev/null 2>&1; then
 		shasum -a 256 "$@"
@@ -109,4 +109,140 @@ echo "release: $OUT"
 if [ "$ARCHIVE" = 1 ]; then
 	( cd "$(dirname "$OUT")" && tar -czf "$(basename "$OUT").tar.gz" "$(basename "$OUT")" )
 	echo "archive: $OUT.tar.gz"
+fi
+
+# ---- Ready-to-unzip zero-build USB stick packages (no local AP.txt secret!) ----------------
+if [ "$MAKE_ZIPS" = 1 ]; then
+	mkdir -p "$ZIPS_DIR"
+	PUBTMP=$(mktemp -d)
+	trap 'rm -rf "$PUBTMP"' EXIT
+
+	cp -R "$OUT/usb" "$PUBTMP/usb"
+
+	# Always regenerate iap2_bridge.sh with PSK=__AUTO_PER_CAR_PSK__ so public zips NEVER contain
+	# a builder's personal AP.txt Wi-Fi password; each car generates its own /rw_data/om/iap2/ap.psk.
+	BD="$D/build/iap2-bridge"
+	P260128="$BD/vbtd_patch.inc"; [ -s "$BD/out/vbtd_patch.inc" ] && P260128="$BD/out/vbtd_patch.inc"
+	P260820="$BD/vbtd_patch_260820.inc"; [ -s "$BD/out/vbtd_patch_260820.inc" ] && P260820="$BD/out/vbtd_patch_260820.inc"
+	PATCH_260820_INC="$P260820" python3 -I "$BD/gen_iap2_bridge.py" \
+		"$D/templates/iap2_bridge.sh.in" "$P260128" "$BD/out/cpaac.inc" \
+		"$PUBTMP/usb/iap2/iap2_bridge.sh" "IONIQ6-CarPlay" "__AUTO_PER_CAR_PSK__" "$BD/out/hudshim.inc" >/dev/null
+	chmod 755 "$PUBTMP/usb/iap2/iap2_bridge.sh"
+	bash -n "$PUBTMP/usb/iap2/iap2_bridge.sh"
+	grep -q '^SSID=IONIQ6-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$PUBTMP/usb/iap2/iap2_bridge.sh" || {
+		echo "error: public zip iap2_bridge.sh missing __AUTO_PER_CAR_PSK__" >&2; exit 1
+	}
+	if [ -s "$BD/AP.txt" ]; then
+		_local_psk=$(tr -d '\r\n' < "$BD/AP.txt")
+		if [ -n "$_local_psk" ] && grep -qF "$_local_psk" "$PUBTMP/usb/iap2/iap2_bridge.sh"; then
+			echo "SECURITY ERROR: local AP.txt PSK leaked into public zip iap2_bridge.sh!" >&2
+			exit 1
+		fi
+	fi
+
+	# Recompute and verify SHA256SUMS for the clean public usb/ tree
+	( cd "$PUBTMP/usb" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+	( cd "$PUBTMP/usb" && sha256_run -c SHA256SUMS >/dev/null )
+
+	python3 - "$PUBTMP/usb" "$ZIPS_DIR" "$D" "$V" <<'PYEOF'
+import os, stat, sys, zipfile
+
+usb_dir, zips_dir, repo_dir, ver = sys.argv[1:5]
+
+INSTALL_README = f"""addioCable ({ver}) — Ready-to-Use USB Stick Package
+=====================================================
+Wireless Apple CarPlay & Wireless Android Auto for rooted Hyundai/Kia Gen5W_L (260128 or 260820)
+
+HOW TO INSTALL OR UPDATE (NO COMPUTER TOOLS NEEDED):
+  1. Copy ALL files and folders from this zip directly onto the main (top) folder
+     of your FAT32/exFAT jailbreak USB stick.
+     - If asked whether to replace 'payload.sh', click Replace.
+     - Make sure 'payload.sh', 'iap2', 'scripts', and 'deploy' sit directly on the
+       USB drive (for example E:\\payload.sh), NOT hidden inside a subfolder!
+  2. In your car (parked, car ON in READY mode, screen finished loading):
+     Plug the USB stick into the front USB data port.
+  3. Wait 15-30 seconds:
+     - If your car software isn't supported, it changes NOTHING and writes why in INSTALL.log.
+     - If supported, it installs automatically and reboots the screen.
+  4. Unplug the USB stick while the screen restarts (Hyundai logo).
+  5. Pair your iPhone and/or Android phone once via Bluetooth — Wireless CarPlay /
+     Wireless Android Auto starts automatically! (Each car generates its own private
+     random 5 GHz Wi-Fi password automatically.)
+
+HOW TO UNINSTALL LATER (100% BACK TO FACTORY):
+  - Download 'addioCable-USB-Uninstall.zip', copy its files onto your USB stick, and
+    plug it into the car (OR just create an empty file named 'uninstall.txt' on your
+    USB stick and plug it into the car).
+
+Source code & full documentation (GPL-3.0-or-later):
+  https://github.com/LocalPaperAI/addioCable-HyundaiCarplay
+"""
+
+UNINSTALL_README = f"""addioCable ({ver}) — 1-Step Factory Uninstall USB Package
+===========================================================
+
+HOW TO UNINSTALL (BACK TO 100% FACTORY STOCK):
+  1. Copy ALL files from this zip ('payload.sh' and 'uninstall') directly onto the
+     main (top) folder of your FAT32/exFAT USB stick (click Replace if asked).
+  2. Turn your car ON (parked) and wait for the screen to finish loading.
+  3. Plug the USB stick into the car's front USB data port.
+  4. Wait 10-20 seconds — the screen will reboot automatically.
+  5. Unplug the USB stick while the screen restarts.
+
+Done! addioCable is completely removed and UNINSTALLED.txt is written on the stick.
+
+Source code & documentation:
+  https://github.com/LocalPaperAI/addioCable-HyundaiCarplay
+"""
+
+def add_file(zf, arcname, src_path, exec_bit=False):
+    st = os.stat(src_path)
+    zi = zipfile.ZipInfo.from_file(src_path, arcname)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    mode = 0o755 if (exec_bit or (st.st_mode & stat.S_IXUSR)) else 0o644
+    zi.external_attr = (stat.S_IFREG | mode) << 16
+    with open(src_path, "rb") as f:
+        zf.writestr(zi, f.read(), compress_type=zipfile.ZIP_DEFLATED)
+
+def add_text(zf, arcname, text):
+    zi = zipfile.ZipInfo(arcname, (2026, 12, 21, 12, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = (stat.S_IFREG | 0o644) << 16
+    zf.writestr(zi, text.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+
+def build_install_zip(filename, mode_marker=None):
+    out_path = os.path.join(zips_dir, filename)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        add_text(zf, "README-FIRST.txt", INSTALL_README)
+        for root, dirs, files in os.walk(usb_dir):
+            dirs.sort()
+            for fn in sorted(files):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, usb_dir).replace(os.sep, "/")
+                add_file(zf, rel, full)
+        # Non-empty 2-byte markers avoid 0-byte cluster quirks on FAT32/exFAT drivers
+        add_text(zf, "deploy", "1\n")
+        if mode_marker:
+            add_text(zf, mode_marker, "1\n")
+        for doc in ("LICENSE", "NOTICE.md"):
+            p = os.path.join(repo_dir, doc)
+            if os.path.isfile(p):
+                add_file(zf, doc, p)
+    print(f"usb-zip: {out_path} ({os.path.getsize(out_path)} B)")
+
+build_install_zip("addioCable-USB-Install.zip", mode_marker=None)
+build_install_zip("addioCable-USB-Install-CarPlay-Only.zip", mode_marker="mode-carplay")
+build_install_zip("addioCable-USB-Install-AndroidAuto-Only.zip", mode_marker="mode-aa")
+
+uninst_path = os.path.join(zips_dir, "addioCable-USB-Uninstall.zip")
+with zipfile.ZipFile(uninst_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    add_text(zf, "README-FIRST.txt", UNINSTALL_README)
+    add_file(zf, "payload.sh", os.path.join(usb_dir, "payload.sh"), exec_bit=True)
+    add_text(zf, "uninstall", "1\n")
+    for doc in ("LICENSE", "NOTICE.md"):
+        p = os.path.join(repo_dir, doc)
+        if os.path.isfile(p):
+            add_file(zf, doc, p)
+print(f"usb-zip: {uninst_path} ({os.path.getsize(uninst_path)} B)")
+PYEOF
 fi
