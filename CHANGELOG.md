@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-21 (Hyundai Inster: TBT list card above 400 m)
+
+- **2D TBT list (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported by `@Keevy`):** above 400 m the Inster
+  cluster swaps the junction arrow for its upcoming-turns list card. The `2d` profile never sent that list, so the
+  cluster showed its animated "loading" bars until the turn was within 400 m. `Profile::Classic2D` now sends the 2D
+  TBT list the way the Inster's own `AppNavi` does (`sendClusterTBTListInfo_Linux` / `sendClusterTBTListTPInfo_Linux`,
+  layout as road-tested in `cohaolain/ndg`): `0x507` + `0x3CA` (item 1 = the current maneuver's distance, items 2/3 =
+  the next maneuvers when the phone gives their distance) and the `F2` names (far icons + road) on TP `0x49B`, blanked
+  first with `F2 00 00`. Rerouting sends the empty list (all `FF`); guidance end clears `0x507`/`0x3CA` and the names.
+  `Profile::Gen3` (IONIQ 5/6) is unchanged. Unit-tested; **not yet verified on the car**.
+
 ## 2026-12-20 (Hyundai Inster `Classic2D` far-mode & roundabout TBT fix, stale-bundle guard, PSK redaction)
 
 - **Hyundai Inster (`Profile::Classic2D`) cluster TBT fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `hudshim/hudshim.c` — reported with drive log by `@Keevy`, cross-checked against `cohaolain/ndg` 2D `AppNavi` RE):**
