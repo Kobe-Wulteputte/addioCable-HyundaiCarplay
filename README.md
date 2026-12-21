@@ -48,7 +48,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
-| **Apple Maps EV Routing** | **Working (new)** | Automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from `can0` (77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
+| **Apple Maps EV Routing** | **Working (new)** | Automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from SocketCAN (`can0`/`can1`; 77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
@@ -173,6 +173,14 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 <summary><strong>Can I switch between CarPlay-only, Android Auto-only, or Both later?</strong></summary>
 
 **Yes!** Either run `./install.sh --carplay`, `./install.sh --aa`, or `./install.sh --both`, **or** without a terminal just create an empty file named `mode-carplay`, `mode-aa`, or `mode-both` at the top level of your USB stick and plug it into the car (it updates the setting and reboots).
+</details>
+
+<details>
+<summary><strong>How do I set up Apple Maps EV Routing (charging stops & arrival battery %)?</strong></summary>
+
+1. If your iPhone was already paired on an older version of addioCable (or if Apple Maps previously added a `(null)` / `0%` vehicle on `v1.1.0`), first remove any old vehicle card in **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle**, then forget the car once in **iPhone Settings -> General -> CarPlay** and pair again so iOS caches your car's EV connectors and charging profile.
+2. Once CarPlay connects, open **Apple Maps** on your iPhone -> tap your **profile picture -> Vehicles -> Connect** and choose your preferred charging networks.
+3. Defaults are automatic (`77.4 kWh` + CCS2/Type 2 on IONIQ 6/5; `49.0 kWh` + CCS2/Type 2 on Inster). To customize battery capacity or North American CCS1 plugs, add `ev_battery_kwh=53.0` or `ev_plugs=Combo1:235000,J1772:10900` to `iap2/extra.conf` on the USB stick before installing (or `/rw_data/om/iap2_extra.conf` on the car).
 </details>
 
 <details>
@@ -310,7 +318,7 @@ scripts/make-release.sh
 
 Built on `ioniq5-mods` by **cloudpapi** and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**):
 - **Hyundai Inster `2D` cluster CAN layout:** informed by [cohaolain/ndg](https://github.com/cohaolain/ndg), road-tested on Inster by **Keevy**
-- **Early zero-restart `libhudshim.so` compass filter, `> 1 km` cluster TBT traces, and `Gen3`/`2d` cluster profile diagnosis & fixes:** **[Kelyaenn](https://github.com/kelyaenn)**
+- **Early zero-restart `libhudshim.so` compass filter, `> 1 km` cluster TBT traces, `Gen3`/`2d` profile diagnosis, and IONIQ 6 EV routing & CAN-FD captures:** **[Kelyaenn](https://github.com/kelyaenn)**
 - **Imperial miles/yards Gen3 cluster TBT support (verified on IONIQ 5):** **[Will Wilson (@thewillwilson)](https://github.com/thewillwilson)**
 - **Linux host build support & Wireless Android Auto / multi-device feedback:** **[Lucy (@GooseyTheLucy)](https://github.com/GooseyTheLucy)**
 

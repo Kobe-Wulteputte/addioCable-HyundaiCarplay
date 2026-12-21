@@ -1,14 +1,15 @@
 # EV routing over CarPlay (charging stops, battery on arrival)
 
-**Status: Implemented in `iap2bt` (`src/ev.rs`, `src/conf.rs`, `src/main.rs`) — host & live Gen5W_L VM verified (2026-12-21); pending physical road-trip confirmation.**
+**Status: Implemented in `iap2bt` (`src/ev.rs`, `src/conf.rs`, `src/main.rs`) — host & live Gen5W_L VM verified (`v1.1.1`, 2026-12-21, verified against real IONIQ 6 raw `can0`+`can1` captures and `0x1D01`/`0xA101` wire logs); pending physical road-trip confirmation.**
 
-- **Live SocketCAN telemetry (`can0`, zero eMMC flash wear):** `iap2bt` opens a non-blocking `AF_CAN` `CAN_RAW` socket (`CAN_RAW_FD_FRAMES` + kernel `rx_sff` `0xC000_07FF` filter) on `can0` (`ev_can_iface=can0`, `off` to disable):
-  - **E-GMP `Gen3` (`IONIQ 6`, `IONIQ 5`, `EV6`, `EV9`, `GV60`):** `0x2FC` byte 7 (`xEV_SocDis`, 0.5% steps), `0x2B7` bits `0..10` (`VCU_DteBaseVal`, 11-bit km), `0x2B6` bits `34..36` (`VCU_LowSocAlertSta`), `0x326` (`CHRG_ChrgSta` + `CHRG_StndChrgSta` AC), and `0x25C` (`EV_FstChrgSta` DC).
-  - **Classic `2D` (`Hyundai Inster` / `Casper`):** `0x55D` byte 6 (`CR_Bms_DisplaySoc`, 0.5% steps) and `0x56A` (`CR_Vcu_DistEmpty_km` 10-bit km + `CF_Bms_FstCha` DC).
+- **Live SocketCAN telemetry (`can0` + `can1`, zero eMMC flash wear):** `iap2bt` opens a non-blocking `AF_CAN` `CAN_RAW` socket (`ev_can_iface=any`, `can_ifindex=0`, `CAN_RAW_FD_FRAMES` + OEM-matching `CAN_RAW_FILTER` masks `0x1FFF_FFFF` / `0x0000_07FF`, `off` to disable) and calls `com.lge.car.micom /Can SetGreenCarInitialRequest([1])` on bind for an immediate parked snapshot:
+  - **29-bit CAN-FD sub-frames & `Gen3` 11-bit (`IONIQ 6`, `IONIQ 5`, `EV6`, `EV9`, `GV60`, `Inster` CAN-FD):** `0x0BC2_FA02` / `0x2FC` byte 7 (`xEV_SocDis`, 0.5% steps), `0x0C83_2001` byte 7 (5 Hz `can1` `BMS_01_200MS` 0.5% immediate fallback prior to `0x0BC2_FA02`), `0x0AC2_B502` / `0x2B7` bits `0..10` (`VCU_DteBaseVal`, 11-bit DTE), `0x0882_2501` / `0x226` (`CLU_DTEVal` 10-bit fallback + `CLU_TripUnitSta` auto km/miles), `0x0AC2_B501` / `0x2B6` (`VCU_LowSocAlertSta`), `0x0C83_2501` / `0x326` (`CHRG_ChrgSta` + `CHRG_StndChrgSta` AC), and `0x0942_5A02` / `0x25C` (`EV_FstChrgSta` DC).
+  - **Classic `2D` 11-bit (`Hyundai Inster` / `Casper` fallback):** `0x55D` byte 6 (`CR_Bms_DisplaySoc`, 0.5% steps) and `0x56A` (`CR_Vcu_DistEmpty_km` 10-bit km + `CF_Bms_FstCha` DC).
+- **iAP2 wire-encoding layer (`EvChannel`):** Rewrites `0x1D01 IdentificationInformation` so multi-connector `[rep enum]` fields (`engine_types`, `supported_charging_connectors`) emit repeated 1-byte TLVs instead of a concatenated multi-byte list (preventing iOS `0x1D03` rejection of `VehicleInformationComponent`), enables `range_warning_electric` (`15`), withholds `0xA101` until a live/cached SoC exists (never sending a bogus `0%`), sorts all `0xA101` parameters strictly in ascending ID order (`3..30`), and re-sends `0xA101` every `10 s` while subscribed (`0xA100`..`0xA102`).
 - **Pack & regional plug configuration (`iap2/extra.conf`, optional):**
   - Auto-defaults to `77.4 kWh` + `Combo2:235000,Mennekes:10900` on E-GMP `Gen3`, and `49.0 kWh` + `Combo2:85000,Mennekes:10900` on Hyundai Inster `2D`, scaling `0xA101` parameter `26` (`charging_model_json`) proportionally to match `max_battery_charge_wh` (`23`).
   - Optional overrides: `ev_battery_kwh=53.0` (or `42.0`, `58.0`, `84.0`), `ev_plugs=Combo1:235000,J1772:10900` (North America CCS1), `ev=0` (disable).
-- **iPhone setup:** After updating, if your iPhone was already paired before EV Routing had live charge, open **Apple Maps -> your profile picture -> Vehicles -> Connect to `<Car>`** (or forget & re-pair CarPlay once if iOS cached the old vehicle card).
+- **iPhone setup:** After updating, delete any stale/`(null)` vehicle card in **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle**, forget the car once in **iPhone Settings -> General -> CarPlay**, and re-pair so iOS caches the vehicle's EV identity and charging connectors; then open **Apple Maps -> profile picture -> Vehicles -> Connect**.
 
 ## What the reference does (Android Gen5W / NEMESIS, Ultimate Wireless Projection)
 

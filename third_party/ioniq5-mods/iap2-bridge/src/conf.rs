@@ -44,6 +44,7 @@ pub struct Conf {
     pub channel: u32,
     pub wifi_iface: String,
     pub name: String,
+    pub name_pinned: bool,
     pub bt_mac: [u8; 6],
     pub bt_mac_source: String,
     pub fifo: String,
@@ -92,7 +93,7 @@ pub struct Conf {
     pub ev_range: Option<u16>,
     /// the charge from the car (0x2FC), written by the bridge script's DLT keeper
     pub ev_soc_file: String,
-    /// SocketCAN interface for live EV telemetry (default "can0"; "", "none", or "off" disables)
+    /// SocketCAN interface for live EV telemetry (default "any" across all CAN buses; "can0"/"can1" for one bus; "", "none", or "off" disables)
     pub ev_can_iface: String,
     /// optional battery capacity override in kWh (10..=250); None auto-selects by vehicle profile
     pub ev_battery_kwh: Option<f64>,
@@ -125,6 +126,7 @@ impl std::fmt::Debug for Conf {
             .field("channel", &self.channel)
             .field("wifi_iface", &self.wifi_iface)
             .field("name", &self.name)
+            .field("name_pinned", &self.name_pinned)
             .field("bt_mac", &self.bt_mac)
             .field("bt_mac_source", &self.bt_mac_source)
             .field("fifo", &self.fifo)
@@ -194,10 +196,17 @@ impl Conf {
         .into_iter()
         .find_map(|(m, src)| Some((parse_mac(&m?)?, src.to_string())))
         .unwrap_or(([0; 6], "NONE - identification will carry a zero Bluetooth address".to_string()));
+        let ssid = get("ssid", "Ioniq5-CarPlay");
+        let name_pinned = kv.get("name").is_some_and(|s| !s.trim().is_empty());
         let name = kv
             .get("name")
             .cloned()
-            .or_else(|| json_str(&vbt, "Default Device Name"))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                json_str(&vbt, "Default Device Name")
+                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Soul"))
+            })
+            .or_else(|| infer_name_from_ssid(&ssid))
             .unwrap_or_else(|| "Ioniq 5".to_string());
 
         let mode = WirelessMode::parse(&get("mode", "carplay"))?;
@@ -220,11 +229,12 @@ impl Conf {
 
         Ok(Conf {
             mode,
-            ssid: get("ssid", "Ioniq5-CarPlay"),
+            ssid,
             passphrase: get("passphrase", "change-me-carplay"),
             channel: get("channel", "6").parse().map_err(|_| "bad channel")?,
             wifi_iface: get("wifi_iface", "wlan0"),
             name,
+            name_pinned,
             bt_mac,
             bt_mac_source,
             fifo: get("fifo", "/run/iap2bt/rx"),
@@ -270,7 +280,7 @@ impl Conf {
                 s => Some(s.parse().map_err(|_| "bad ev_range")?),
             },
             ev_soc_file: get("ev_soc_file", "/rw_data/om/ev-soc"),
-            ev_can_iface: get("ev_can_iface", "can0"),
+            ev_can_iface: get("ev_can_iface", "any"),
             ev_battery_kwh: match get("ev_battery_kwh", "").trim() {
                 "" => None,
                 s => Some(
@@ -302,6 +312,31 @@ fn json_str(json: &str, key: &str) -> Option<String> {
     let rest = &rest[rest.find(':')? + 1..];
     let rest = &rest[rest.find('"')? + 1..];
     Some(rest[..rest.find('"')?].to_string())
+}
+
+pub fn infer_name_from_ssid(ssid: &str) -> Option<String> {
+    let s = ssid.to_ascii_lowercase();
+    if s.contains("ioniq6") || s.contains("ioniq 6") || s.contains("ioniq-6") {
+        Some("Ioniq 6".to_string())
+    } else if s.contains("ioniq5") || s.contains("ioniq 5") || s.contains("ioniq-5") {
+        Some("Ioniq 5".to_string())
+    } else if s.contains("inster") {
+        Some("Inster".to_string())
+    } else if s.contains("ev6") {
+        Some("EV6".to_string())
+    } else if s.contains("ev9") {
+        Some("EV9".to_string())
+    } else if s.contains("gv60") {
+        Some("GV60".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn vbt_device_name() -> Option<String> {
+    let vbt = std::fs::read_to_string(VBT_CONFIG).ok()?;
+    json_str(&vbt, "Default Device Name")
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Soul"))
 }
 
 /// The adapter address BSA logs at start-up (`[bsa_dm.c:...] BdAddr 02:00:00:00:00:7F`), skipping
@@ -367,7 +402,7 @@ mod tests {
                 && c.ev_soc.is_none()
                 && c.ev_range.is_none()
                 && c.ev_soc_file == "/rw_data/om/ev-soc"
-                && c.ev_can_iface == "can0"
+                && c.ev_can_iface == "any"
                 && c.ev_battery_kwh.is_none()
                 && c.ev_plugs.is_none()
         );
@@ -445,5 +480,24 @@ mod tests {
 
         // Invalid mode
         assert!(load("mode=invalid\n").is_err());
+    }
+
+    #[test]
+    fn infer_name_from_ssid_and_soul_filter() {
+        assert_eq!(super::infer_name_from_ssid("IONIQ6-CarPlay"), Some("Ioniq 6".into()));
+        assert_eq!(super::infer_name_from_ssid("Ioniq5-CarPlay"), Some("Ioniq 5".into()));
+        assert_eq!(super::infer_name_from_ssid("Inster-CarPlay"), Some("Inster".into()));
+        assert_eq!(super::infer_name_from_ssid("EV6-CarPlay"), Some("EV6".into()));
+        assert_eq!(super::infer_name_from_ssid("EV9-CarPlay"), Some("EV9".into()));
+        assert_eq!(super::infer_name_from_ssid("GV60-CarPlay"), Some("GV60".into()));
+        assert_eq!(super::infer_name_from_ssid("Generic-AP"), None);
+
+        // With no VBTConfig.json on host and no `name=`, infer from ssid
+        let c = load("ssid=IONIQ6-CarPlay\n").unwrap();
+        assert!(!c.name_pinned);
+        assert_eq!(c.name, "Ioniq 6");
+        let c2 = load("ssid=IONIQ6-CarPlay\nname=My Car\n").unwrap();
+        assert!(c2.name_pinned);
+        assert_eq!(c2.name, "My Car");
     }
 }

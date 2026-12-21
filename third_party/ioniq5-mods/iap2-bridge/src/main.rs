@@ -1050,7 +1050,9 @@ async fn run(c: conf::Conf) {
                 (None, None) => format!("awaiting live CAN ({})", c.ev_can_iface),
             }
         );
-        vehicle.push_status(&st);
+        if c.ev_soc.or(live).is_some() {
+            vehicle.push_status(&st);
+        }
         tokio::spawn(ev::follow_live(
             vehicle.clone(),
             ev_profile.clone(),
@@ -1221,7 +1223,7 @@ async fn run(c: conf::Conf) {
             }
         });
         tokio::spawn(tx_pump(rd, chan_rx.clone(), c.tx_fifo.clone()));
-        let (auth, id, cp, ev_tx, end_tx, vfeed, ev_models) = (
+        let (auth, mut id, cp, ev_tx, end_tx, vfeed, ev_models) = (
             auth.clone(),
             id.clone(),
             cp.clone(),
@@ -1230,6 +1232,14 @@ async fn run(c: conf::Conf) {
             feed(c.ev),
             ev_models.clone(),
         );
+        if !c.name_pinned {
+            if let Some(fresh) = conf::vbt_device_name() {
+                if id.name != fresh {
+                    log!("identity: refreshed vehicle name from VBTConfig.json: {:?} -> {:?}", id.name, fresh);
+                    id.name = fresh;
+                }
+            }
+        }
         // at boot the shim may write the receiver key only after our first lookup
         let mut cp = cp;
         if cp.public_key.is_empty() {
@@ -1265,7 +1275,7 @@ async fn run(c: conf::Conf) {
             if cp.device_id.is_none() {
                 cp.device_id = iface_mac_colon(&wifi_if_name);
             }
-            run_accessory(ev::EvChannel(channel, ev_models), auth, id, cp, ev_tx, vfeed).await;
+            run_accessory(ev::EvChannel::new(channel, ev_models), auth, id, cp, ev_tx, vfeed).await;
             let _ = end_tx.send(sid);
         });
         Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now() }
@@ -1640,9 +1650,22 @@ async fn run(c: conf::Conf) {
                             }
                         }
                     });
-                    let (auth, id, cp, tev_tx, vfeed, ev_models) = (auth.clone(), id.clone(), cp.clone(), tev_tx.clone(), feed(c.ev), ev_models.clone());
+                    let (auth, mut id, mut cp, tev_tx, vfeed, ev_models) = (auth.clone(), id.clone(), cp.clone(), tev_tx.clone(), feed(c.ev), ev_models.clone());
+                    if !c.name_pinned {
+                        if let Some(fresh) = conf::vbt_device_name() {
+                            if id.name != fresh {
+                                log!("identity: refreshed vehicle name from VBTConfig.json: {:?} -> {:?}", id.name, fresh);
+                                id.name = fresh;
+                            }
+                        }
+                    }
+                    if cp.public_key.is_empty() {
+                        if let Some(pk) = shim_public_key(&c.shim_identity) {
+                            cp.public_key = pk;
+                        }
+                    }
                     tokio::spawn(async move {
-                        run_accessory(ev::EvChannel(channel, ev_models), auth, id, cp, tev_tx, vfeed).await;
+                        run_accessory(ev::EvChannel::new(channel, ev_models), auth, id, cp, tev_tx, vfeed).await;
                         log!("tunnel: iAP2 session T{tun_n} ended");
                     });
                     tun = Some(wr);
