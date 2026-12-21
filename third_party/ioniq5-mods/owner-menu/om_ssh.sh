@@ -7,7 +7,7 @@
 # output to /rw_data/om/dropbear.log so any remaining failure is visible on the Logs menu page.
 #
 # One Wi-Fi radio (wlan0). If another access point is already on air - the wireless CarPlay bridge's
-# (Ioniq5-CarPlay, 10.42.0.1) - SSH just listens on it: join that network and ssh root@<its HU IP>.
+# (Hyundai-CarPlay, 10.42.0.1) - SSH just listens on it: join that network and ssh root@<its HU IP>.
 # Only with no AP on air does this bring up its own (ioniq5-owner, 192.168.44.1), and stop only ever
 # takes down an AP this script started. Around CarPlay on/off (om_svc /carplay) `release` hands the
 # radio to the bridge (dropbear keeps running) and `reclaim` brings our AP back if SSH is still on.

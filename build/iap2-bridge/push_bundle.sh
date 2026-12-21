@@ -6,7 +6,8 @@ set -eu
 HOST=${HOST:?usage: HOST=<ssh-user>@<unit> PORT=2222 $0}; PORT=${PORT:-2222}
 B=$(cd "$(dirname "$0")" && pwd)/bundle
 SSH="ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 $HOST"
-SSID=$(grep -o 'IONIQ6-CarPlay' "$B/iap2_bridge.sh" | head -1)
+SSID=$(sed -n 's/^SSID=\([^;]*\);.*/\1/p' "$B/iap2_bridge.sh" | head -n 1)
+[ -n "$SSID" ] || { echo "could not read SSID from $B/iap2_bridge.sh" >&2; exit 1; }
 PSK=$(cat "$(dirname "$0")/AP.txt")
 $SSH 'mkdir -p /rw_data/om/iap2'
 $SSH 'cat > /rw_data/om/iap2/iap2bt' < "$B/iap2bt"

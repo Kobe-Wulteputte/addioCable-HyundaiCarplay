@@ -36,7 +36,7 @@ gcc -O0 -o "$W/harness" "$T/harness.c" "$W/cave_test.s" -lpthread || { echo "har
 echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" > "$W/session.env"
 cat > "$W/bridge.conf" <<EOF
 bt_mac=02:00:00:00:00:7F
-ssid=Ioniq5-CarPlay
+ssid=Hyundai-CarPlay
 passphrase=change-me-carplay
 fifo=$W/rx
 tx_fifo=$W/tx

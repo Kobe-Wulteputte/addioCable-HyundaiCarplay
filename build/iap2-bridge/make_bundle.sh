@@ -12,7 +12,7 @@ SHARE=${SHARE:-$D/../../third_party/ioniq5-mods/iap2-bridge}
 TPL=${TPL:-$D/../../templates/iap2_bridge.sh.in}
 B=${BUNDLE_OUT:-$D/bundle}
 STOCK=$D/vbtd51-stock
-SSID=${SSID:-IONIQ6-CarPlay}
+SSID=${SSID:-Hyundai-CarPlay}
 PSK_FILE=$D/AP.txt
 
 sha256_file() {

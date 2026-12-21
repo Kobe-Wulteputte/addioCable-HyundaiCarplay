@@ -25,7 +25,7 @@ if { : > "$B/.wt.$$"; } 2>/dev/null && rm -f "$B/.wt.$$" 2>/dev/null; then :; el
 BLOG=$OM/iap2bt.log; CONF=$B/iap2bt.conf; VBTCAP=$OM/vbt-capture.log; DLTCAP=$OM/iap2-dlt.log; DLTLIVE=$OM/iap2-dlt-live.log
 VBTD=/app/bin/vbtd-51
 FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CPAAC_REAL), set below
-SSID=Ioniq5-CarPlay; PSK=change-me-carplay
+SSID=Hyundai-CarPlay; PSK=change-me-carplay
 PATH=/usr/sbin:/sbin:/usr/bin:/bin:$PATH; export PATH
 mkdir -p "$OM" "$B" 2>/dev/null
 
@@ -323,7 +323,7 @@ ap_creds(){
     [ -n "$AP_PSK" ] && AP_SRC="/etc/owner script variable"
   fi
   [ -n "$AP_PSK" ] || { AP_PSK=ChangeMe-OwnerPSK; AP_SRC="GUESS (owner default) - put psk=... in iap2_ap.txt on the stick if wrong"; }
-  [ -n "$AP_SSID" ] || AP_SSID=IONIQ5-OWNER
+  [ -n "$AP_SSID" ] || AP_SSID=Hyundai-CarPlay
   L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
 }
 

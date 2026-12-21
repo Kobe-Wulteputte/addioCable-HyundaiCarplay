@@ -33,12 +33,14 @@ elif [ -f /tmp/vbtd ]; then
 fi
 FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CPAAC_REAL), set below
 DLT=/usr/lib/libdlt.so.2.17.0; HUDSHIMLOG=$R/hud-shim.log
-SSID=Ioniq5-CarPlay; PSK=change-me-carplay
+SSID=Hyundai-CarPlay; PSK=change-me-carplay
 # Auto-name the AP SSID per vehicle model (VBTConfig.json Default Device Name)
 _vbt_name=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p')
 case "$_vbt_name" in
   *[Ii]nster*) SSID=Inster-CarPlay ;;
   *[Ii][Oo][Nn][Ii][Qq]*5*) SSID=IONIQ5-CarPlay ;;
+  *[Ii][Oo][Nn][Ii][Qq]*6*) SSID=IONIQ6-CarPlay ;;
+  *[Ee][Vv]6*) SSID=EV6-CarPlay ;;
 esac
 # Pre-built public releases ship PSK=__AUTO_PER_CAR_PSK__ so no two cars share a Wi-Fi password:
 # generate and persist a unique 96-bit random WPA2 passphrase per car in /rw_data/om/iap2/ap.psk.
@@ -511,10 +513,12 @@ ap_creds(){
     AP_PSK=$PSK; AP_SRC="$PSK_STORE (per-car generated)"
   fi
   if [ -z "$AP_SSID" ]; then
-    AP_SSID=IONIQ5-OWNER
-    case "$_vbt_name:$AP_SSID" in
-      *[Ii]nster*:IONIQ*-CarPlay|*[Ii]nster*:Ioniq*-CarPlay) AP_SSID=Inster-CarPlay ;;
-      *[Ii][Oo][Nn][Ii][Qq]*5*:IONIQ6-CarPlay) AP_SSID=IONIQ5-CarPlay ;;
+    AP_SSID=Hyundai-CarPlay
+    case "$_vbt_name" in
+      *[Ii]nster*) AP_SSID=Inster-CarPlay ;;
+      *[Ii][Oo][Nn][Ii][Qq]*5*) AP_SSID=IONIQ5-CarPlay ;;
+      *[Ii][Oo][Nn][Ii][Qq]*6*) AP_SSID=IONIQ6-CarPlay ;;
+      *[Ee][Vv]6*) AP_SSID=EV6-CarPlay ;;
     esac
   fi
   L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
@@ -1518,9 +1522,9 @@ connect_early=20"
   fi
   PORTS=7000; BR=""
   case "$_vbt_name" in
-    *[Ii]nster*)
+    *[Ii]nster*|*[Ii][Oo][Nn][Ii][Qq]*5*|*[Ii][Oo][Nn][Ii][Qq]*6*|*[Ee][Vv]6*)
       for _cf in "$BOOTC" "$BOOTAP"; do
-        [ -s "$_cf" ] && sed -i 's/IONIQ6-CarPlay/Inster-CarPlay/g; s/Ioniq5-CarPlay/Inster-CarPlay/g' "$_cf" 2>/dev/null
+        [ -s "$_cf" ] && sed -i "s/IONIQ6-CarPlay/$SSID/g; s/IONIQ5-CarPlay/$SSID/g; s/Ioniq5-CarPlay/$SSID/g; s/Ioniq6-CarPlay/$SSID/g; s/Inster-CarPlay/$SSID/g; s/EV6-CarPlay/$SSID/g; s/Hyundai-CarPlay/$SSID/g" "$_cf" 2>/dev/null
       done
       ;;
   esac

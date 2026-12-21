@@ -225,7 +225,7 @@ flowchart LR
   subgraph HU["Head Unit (Linux Gen5W_L)"]
     vbtd["patched vbtd<br/>(/tmp/vbtd)"]
     iap2bt["iap2bt (LIVI + WPP)<br/>MFi + HUD + Switcher :7099"]
-    wlan["wlan0 · 5 GHz VHT80 AP<br/>IONIQ6-CarPlay / Inster-CarPlay"]
+    wlan["wlan0 · 5 GHz VHT80 AP<br/>IONIQ5/6-CarPlay · Inster/EV6-CarPlay"]
     app["AppProjection<br/>(stock AirPlay + AA receiver)"]
     shim["libcpaac.so<br/>(bind-mounted shim)"]
     alsa["DeviceALSA<br/>plug:main_mixer"]
