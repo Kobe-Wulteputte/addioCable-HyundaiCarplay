@@ -209,5 +209,5 @@ See [usb-control/README.md](usb-control/README.md) for full details.
 
 </details>
 
-Built on `ioniq5-mods` and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**); Hyundai Inster `2D` cluster CAN layout informed by [cohaolain/ndg](https://github.com/cohaolain/ndg) (tested on Inster by **Keevy**); zero-restart early `libhudshim.so` cluster filter (`om-hudshim-early.service`) and IONIQ 6 `> 1 km` TBT drive diagnostics contributed by **[Kelyaenn](https://github.com/kelyaenn)**. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Built on `ioniq5-mods` by **cloudpapi** and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**); Hyundai Inster `2D` cluster CAN layout informed by [cohaolain/ndg](https://github.com/cohaolain/ndg) (tested on Inster by **Keevy**); zero-restart early `libhudshim.so` cluster filter (`om-hudshim-early.service`) and IONIQ 6 `> 1 km` TBT drive diagnostics contributed by **[Kelyaenn](https://github.com/kelyaenn)**. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 Proprietary Hyundai/LG binaries, secrets (`AP.txt`), and unit logs are strictly excluded and never committed.
