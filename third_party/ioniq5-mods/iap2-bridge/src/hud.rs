@@ -87,16 +87,48 @@ impl Profile {
     }
 }
 
-/// Auto-detect cluster profile from explicit config, VBTConfig vehicle name, or live /proc cmdlines.
-pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) {
+fn detect_profile_from_cmdlines<I>(
+    setting: &str,
+    car_name: &str,
+    cmdlines: I,
+) -> (Profile, &'static str)
+where
+    I: IntoIterator<Item = Vec<String>>,
+{
     match setting.trim().to_ascii_lowercase().as_str() {
-        "2d" | "classic" | "inster" | "pe02" => return (Profile::Classic2D, "config"),
-        "3gen" | "egmp" | "ioniq5" | "ioniq6" => return (Profile::Gen3, "config"),
+        "2d" | "classic" | "inster" | "casper" | "pe02" => return (Profile::Classic2D, "config"),
+        "3gen" | "gen3" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" => {
+            return (Profile::Gen3, "config");
+        }
         _ => {}
     }
-    if car_name.to_ascii_lowercase().contains("inster") {
+    let name_lc = car_name.to_ascii_lowercase();
+    if name_lc.contains("inster") || name_lc.contains("casper") {
         return (Profile::Classic2D, "auto: VBTConfig name");
     }
+    if name_lc.contains("ioniq")
+        || name_lc.contains("ev6")
+        || name_lc.contains("ev9")
+        || name_lc.contains("gv60")
+    {
+        return (Profile::Gen3, "auto: VBTConfig name");
+    }
+    for args in cmdlines {
+        let Some(exe) = args.first() else { continue };
+        if (exe.ends_with("/AppNavi")
+            || exe.ends_with("/AppProjection")
+            || exe.ends_with("/AppHomeScreen"))
+            && args.iter().any(|a| a == "-vv:85" || a == "-pvv:0x55")
+        {
+            return (Profile::Classic2D, "auto: -vv:85");
+        }
+    }
+    (Profile::Gen3, "auto: default 3gen")
+}
+
+/// Auto-detect cluster profile from explicit config, VBTConfig vehicle name, or live /proc cmdlines.
+pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) {
+    let mut cmdlines: Vec<Vec<String>> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for e in entries.flatten() {
             let fname = e.file_name();
@@ -104,23 +136,18 @@ pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) 
                 continue;
             }
             let Ok(raw) = std::fs::read(e.path().join("cmdline")) else { continue };
-            let args: Vec<&str> = raw
+            let args: Vec<String> = raw
                 .split(|&b| b == 0)
                 .filter_map(|s| std::str::from_utf8(s).ok())
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .collect();
-            let Some(exe) = args.first() else { continue };
-            if exe.ends_with("/CANService") && args.last().copied() == Some("4") {
-                return (Profile::Classic2D, "auto: CANService CAN_TYPE=4");
-            }
-            if (exe.ends_with("/AppNavi") || exe.ends_with("/AppProjection") || exe.ends_with("/AppHomeScreen"))
-                && args.iter().any(|&a| a == "-vv:85" || a == "-pvv:0x55")
-            {
-                return (Profile::Classic2D, "auto: -vv:85");
+            if !args.is_empty() {
+                cmdlines.push(args);
             }
         }
     }
-    (Profile::Gen3, "auto: default 3gen")
+    detect_profile_from_cmdlines(setting, car_name, cmdlines)
 }
 const STALE: Duration = Duration::from_secs(30); // no CarPlay guidance update for this long: blank
 const AA_STALE: Duration = Duration::from_secs(600); // AA omits distance events while stopped at red lights; status/disconnect end immediately
@@ -518,6 +545,7 @@ pub struct Hud {
     out_drops: u64,
     pub profile: Profile,
     profile_auto_fallback: bool,
+    car_name: String,
     route: Route,
     tz_min: i32,
     last_rx: Option<Instant>,
@@ -552,6 +580,7 @@ impl Hud {
         let (profile, why) = detect_profile(profile_setting, car_name);
         let mut h = Self::new_with_profile(tty, profile, why);
         h.profile_auto_fallback = why == "auto: default 3gen";
+        h.car_name = car_name.to_string();
         h
     }
 
@@ -573,6 +602,7 @@ impl Hud {
             out_drops: 0,
             profile,
             profile_auto_fallback: false,
+            car_name: String::new(),
             route: Route::default(),
             tz_min: 0,
             last_rx: None,
@@ -603,7 +633,7 @@ impl Hud {
                 }
                 if self.profile_auto_fallback {
                     self.profile_auto_fallback = false;
-                    let (p, why) = detect_profile("auto", "");
+                    let (p, why) = detect_profile("auto", &self.car_name);
                     if p != self.profile {
                         self.profile = p;
                         log!("hud: late profile switch -> {} [{}]", p.name(), why);
@@ -774,7 +804,7 @@ impl Hud {
     pub fn on_aa_status(&mut self, status: i32) {
         if self.profile_auto_fallback {
             self.profile_auto_fallback = false;
-            let (p, why) = detect_profile("auto", "");
+            let (p, why) = detect_profile("auto", &self.car_name);
             if p != self.profile {
                 self.profile = p;
                 log!("hud: late profile switch -> {} [{}]", p.name(), why);
@@ -800,7 +830,7 @@ impl Hud {
     pub fn on_aa_turn(&mut self, turn_side: i32, event: i32, turn_angle: i32, turn_number: i32, road: &str) {
         if self.profile_auto_fallback {
             self.profile_auto_fallback = false;
-            let (p, why) = detect_profile("auto", "");
+            let (p, why) = detect_profile("auto", &self.car_name);
             if p != self.profile {
                 self.profile = p;
                 log!("hud: late profile switch -> {} [{}]", p.name(), why);
@@ -2202,5 +2232,77 @@ mod tests {
         // 6. AA status=2 (Inactive) ends guidance and removes own flag
         h.on_aa_nav_packet("S\t2\n");
         assert!(!h.active && !own.exists(), "AA status=2 must end guidance and remove own flag");
+    }
+
+    #[test]
+    fn ioniq6_canservice_4_stays_gen3_and_inster_vv85_selects_2d() {
+        let cmd = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let canservice_4 = vec![cmd(&["/app/bin/CANService", "-v", "4"])];
+
+        // 1. CANService with trailing "4" (CAN_TYPE=4 = CAN-FD) must NEVER select Classic2D,
+        //    even when car_name is empty or generic.
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "", canservice_4.clone()),
+            (Profile::Gen3, "auto: default 3gen")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Hyundai", canservice_4.clone()),
+            (Profile::Gen3, "auto: default 3gen")
+        );
+
+        // On an IONIQ 6 / IONIQ 5 / EV6, VBTConfig name selects Gen3 immediately with no fallback.
+        for name in ["IONIQ 6", "Ioniq 5", "EV6", "EV9", "GV60"] {
+            assert_eq!(
+                detect_profile_from_cmdlines("auto", name, canservice_4.clone()),
+                (Profile::Gen3, "auto: VBTConfig name"),
+                "car_name={name}"
+            );
+            let h = Hud::new_for_car("", "auto", name);
+            assert_eq!(h.profile, Profile::Gen3);
+            assert!(!h.profile_auto_fallback, "car_name={name} must not set profile_auto_fallback");
+        }
+
+        // Even if profile_auto_fallback is true (e.g. generic/empty car_name) and a 0x5201 or AA
+        // nav update triggers the lazy re-check, it stays Gen3 and emits 0x4CC (not 0x115).
+        let mut h = Hud::new_for_car("", "auto", "");
+        assert_eq!(h.profile, Profile::Gen3);
+        assert!(h.profile_auto_fallback);
+        for (_, frame) in &demo_route()[..5] {
+            h.on_frame(frame);
+        }
+        assert_eq!(h.profile, Profile::Gen3);
+        assert!(!h.profile_auto_fallback);
+        let f = h.frames().expect("Gen3 frames after 0x5201");
+        assert_eq!(f.can[0].0, 0x4CC);
+        assert!(f.can.iter().all(|(id, _)| *id != 0x115));
+
+        // 2. Inster / Casper via VBTConfig name or -vv:85 / -pvv:0x55 selects Classic2D.
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Inster", Vec::<Vec<String>>::new()),
+            (Profile::Classic2D, "auto: VBTConfig name")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Casper Electric", Vec::<Vec<String>>::new()),
+            (Profile::Classic2D, "auto: VBTConfig name")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "",
+                vec![
+                    cmd(&["/app/bin/CANService", "-v", "4"]),
+                    cmd(&["/app/bin/AppNavi", "-vv:85"]),
+                ],
+            ),
+            (Profile::Classic2D, "auto: -vv:85")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "",
+                vec![cmd(&["/app/bin/AppHomeScreen", "-pvv:0x55"])],
+            ),
+            (Profile::Classic2D, "auto: -vv:85")
+        );
     }
 }

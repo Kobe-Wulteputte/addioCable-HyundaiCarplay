@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-21 (`v1.0.2`: Fix Gen3 IONIQ 6/5/EV6 cluster/HUD TBT misdetected as Inster `2d`)
+
+- **Cluster/HUD TBT profile auto-detection fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed by `@Kelyaenn` with logs, reported by `@GooseyTheLucy` and `@Kelyaenn`):**
+  - Fixed a regression introduced by the late first-guidance `/proc` profile re-check (`864426b`) where `CANService` trailing argument `"4"` (`CAN_TYPE=4` = CAN-FD, shared by E-GMP `Gen3` vehicles and Inster alike) caused `hud.rs` to switch `IONIQ 6` / `IONIQ 5` / `EV6` from `Profile::Gen3` (`0x4CC` / `0x4E8` / `0x6E7`) to `Profile::Classic2D` (`0x115` / `0x49B`), resulting in no Turn-by-Turn on the cluster or HUD.
+  - Removed the bogus `CANService ... 4` check, matched E-GMP `VBTConfig.json` vehicle names (`IONIQ`, `EV6`, `EV9`, `GV60`) explicitly to `Profile::Gen3` without arming `profile_auto_fallback`, preserved `car_name` across late re-checks, and kept `Profile::Classic2D` strictly for `Inster`/`Casper` names or `-vv:85` / `-pvv:0x55` vehicle-variant flags.
+
 ## 2026-12-21 (Multi-device projection switching, 5 GHz VHT80 & 60 FPS Wireless Android Auto, popup `<b>` fix, Linux host build)
 
 - **Multi-device wireless projection switching (`src/main.rs`, `src/aa.rs`, `src/vbtd.rs`, `vendor/aawireless.c`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in` — reported by `@GooseyTheLucy`, live Gen5W_L VM verified under enforcing Smack):**
