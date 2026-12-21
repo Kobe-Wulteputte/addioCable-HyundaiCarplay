@@ -98,7 +98,7 @@ bad=$("$OBJDUMP" -T "$OUT/libcpaac.so" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | a
 [ -z "$bad" ] || { echo "symbol versions newer than glibc 2.25: $bad" >&2; exit 1; }
 "$READELF" -dW "$OUT/libcpaac.so" | grep -qF "Shared library: [$FW_SONAME]" || { echo "$FW_SONAME not NEEDED" >&2; exit 1; }
 
-SIZE=$(stat -f %z "$OUT/libcpaac.so" 2>/dev/null || stat -c %s "$OUT/libcpaac.so")
+SIZE=$(wc -c < "$OUT/libcpaac.so" | tr -d ' ')
 SHA=$(shasum -a 256 "$OUT/libcpaac.so" | cut -d' ' -f1)
 FWSHA=$(shasum -a 256 "$FW" | cut -d' ' -f1)
 echo "built $OUT/libcpaac.so ($SIZE B, sha ${SHA:0:16})"
