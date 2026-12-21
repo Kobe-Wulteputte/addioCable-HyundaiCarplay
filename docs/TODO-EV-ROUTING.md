@@ -1,7 +1,14 @@
-# TODO — EV routing over CarPlay (charging stops, battery on arrival)
+# EV routing over CarPlay (charging stops, battery on arrival)
 
-**Status: TODO, not implemented.** This is a consumer of the vehicle map
-(`docs/TODO-VEHICLE-MAPPING.md`), not a prerequisite for the wireless-CarPlay activation.
+**Status: Implemented in `iap2bt` (`src/ev.rs`, `src/conf.rs`, `src/main.rs`) — host & live Gen5W_L VM verified (2026-12-21); pending physical road-trip confirmation.**
+
+- **Live SocketCAN telemetry (`can0`, zero eMMC flash wear):** `iap2bt` opens a non-blocking `AF_CAN` `CAN_RAW` socket (`CAN_RAW_FD_FRAMES` + kernel `rx_sff` `0xC000_07FF` filter) on `can0` (`ev_can_iface=can0`, `off` to disable):
+  - **E-GMP `Gen3` (`IONIQ 6`, `IONIQ 5`, `EV6`, `EV9`, `GV60`):** `0x2FC` byte 7 (`xEV_SocDis`, 0.5% steps), `0x2B7` bits `0..10` (`VCU_DteBaseVal`, 11-bit km), `0x2B6` bits `34..36` (`VCU_LowSocAlertSta`), `0x326` (`CHRG_ChrgSta` + `CHRG_StndChrgSta` AC), and `0x25C` (`EV_FstChrgSta` DC).
+  - **Classic `2D` (`Hyundai Inster` / `Casper`):** `0x55D` byte 6 (`CR_Bms_DisplaySoc`, 0.5% steps) and `0x56A` (`CR_Vcu_DistEmpty_km` 10-bit km + `CF_Bms_FstCha` DC).
+- **Pack & regional plug configuration (`iap2/extra.conf`, optional):**
+  - Auto-defaults to `77.4 kWh` + `Combo2:235000,Mennekes:10900` on E-GMP `Gen3`, and `49.0 kWh` + `Combo2:85000,Mennekes:10900` on Hyundai Inster `2D`, scaling `0xA101` parameter `26` (`charging_model_json`) proportionally to match `max_battery_charge_wh` (`23`).
+  - Optional overrides: `ev_battery_kwh=53.0` (or `42.0`, `58.0`, `84.0`), `ev_plugs=Combo1:235000,J1772:10900` (North America CCS1), `ev=0` (disable).
+- **iPhone setup:** After updating, if your iPhone was already paired before EV Routing had live charge, open **Apple Maps -> your profile picture -> Vehicles -> Connect to `<Car>`** (or forget & re-pair CarPlay once if iOS cached the old vehicle card).
 
 ## What the reference does (Android Gen5W / NEMESIS, Ultimate Wireless Projection)
 

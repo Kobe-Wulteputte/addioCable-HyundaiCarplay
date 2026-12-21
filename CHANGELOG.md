@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-21 (`v1.1.0`: Live SocketCAN Apple Maps EV Routing)
+
+- **Zero-flash-wear live SocketCAN Apple Maps EV Routing (`third_party/ioniq5-mods/iap2-bridge/src/{ev.rs,conf.rs,main.rs}` — host & live Gen5W_L VM verified under enforcing Smack):**
+  - Replaced the legacy DLT-file scraper (`ev_soc_file`, which stayed empty when `dlt_keeper` was disabled by default to prevent eMMC wear) with a direct non-blocking Linux `AF_CAN` (`CAN_RAW` + `CAN_RAW_FD_FRAMES` + kernel `rx_sff` `CAN_RAW_FILTER` `0xC000_07FF`) listener on `can0`.
+  - Decoded exact OEM `AppHomeScreen` EV signals for both **E-GMP `Gen3`** (`0x2FC` BMS 0.5% SoC, `0x2B7` 11-bit VCU DTE km with `hud_units=imperial` miles->km support, `0x2B6` low-SoC alert, `0x326` AC/charge state, `0x25C` DC fast-charge state) and **Hyundai Inster `Classic2D`** (`0x55D` BMS 0.5% SoC, `0x56A` 10-bit VCU DTE km + DC fast-charge flag), streaming `0xA101 VehicleStatusUpdate` (`batteryWh`, `batteryPercentE3`, `range`, `rangeMaxElectric`, `rangeWarning`, `is_charging`, `activeConnector`, plus field `26` charging curve & field `27` consumption model) over both Bluetooth and the in-session Wi-Fi iAP2 tunnel.
+  - Added auto-profile defaults (`77.4 kWh` / `Combo2:235000,Mennekes:10900` on E-GMP `Gen3`; `49.0 kWh` / `Combo2:85000,Mennekes:10900` on Inster `2D`), dynamic `charging_model_json` axis scaling for custom battery packs (`ev_battery_kwh`) and regional connectors (`ev_plugs`, e.g. North America `Combo1:235000,J1772:10900`), tmpfs `/run/iap2bt/ev-soc` live caching, and eMMC-safe `>= 5%` persistence.
+
 ## 2026-12-21 (`v1.0.2`: Fix Gen3 IONIQ 6/5/EV6 cluster/HUD TBT misdetected as Inster `2d`)
 
 - **Cluster/HUD TBT profile auto-detection fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed by `@Kelyaenn` with logs, reported by `@GooseyTheLucy` and `@Kelyaenn`):**

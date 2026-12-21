@@ -128,13 +128,13 @@ fn ap_on_air() -> Option<OnAir> {
     })
 }
 
-fn identity(c: &conf::Conf) -> Identity {
+fn identity(c: &conf::Conf, ev_profile: &ev::EvProfile) -> Identity {
     Identity {
         name: c.name.clone(),
         ssid: c.ssid.clone(),
         bt_mac: c.bt_mac,
         fuels: Fuels { electric: true, ..Default::default() },
-        plugs: if c.ev { Plugs::parse(ev::PLUGS) } else { Plugs::default() },
+        plugs: if c.ev { Plugs::parse(&ev_profile.plugs) } else { Plugs::default() },
         theme: None,
     }
 }
@@ -1014,7 +1014,12 @@ async fn run(c: conf::Conf) {
         SharedCoprocessor::new(Box::new(NoCoprocessor))
     };
 
-    let id = identity(&c);
+    let (hud_prof, _) = hud::detect_profile(&c.hud_profile, &c.name);
+    let is_2d = hud_prof == hud::Profile::Classic2D;
+    let ev_profile = ev::EvProfile::from_conf(&c, is_2d);
+    let ev_models = ev::EvModels::for_profile(&ev_profile);
+
+    let id = identity(&c, &ev_profile);
     log!("identity: name={:?} bt_mac={} (from {}) ssid={:?}", id.name, hex(&id.bt_mac, 6),
          c.bt_mac_source, id.ssid);
     if id.bt_mac == [0; 6] {
@@ -1023,18 +1028,37 @@ async fn run(c: conf::Conf) {
     // Apple Maps EV routing: what the phone gets when it asks for the vehicle status (ev.rs)
     let vehicle = Arc::new(Vehicle::default());
     if c.ev {
-        // a fixed charge from the config, else the car's last one and then every change of it
-        let live = c.ev_soc.is_none().then(|| ev::read_soc(&c.ev_soc_file)).flatten();
-        let st = ev::status(c.ev_soc.or(live), c.ev_range);
-        log!("ev: EV routing on - plugs {}, charge {}, status {st}", ev::PLUGS, match (c.ev_soc, live) {
-            (Some(_), _) => "fixed from the config".to_string(),
-            (None, Some(_)) => format!("last seen on the bus ({})", c.ev_soc_file),
-            (None, None) => format!("not yet seen ({} empty)", c.ev_soc_file),
-        });
-        vehicle.push_status(&serde_json::from_str(&st).expect("ev status json"));
-        if c.ev_soc.is_none() {
-            tokio::spawn(ev::follow(vehicle.clone(), c.ev_soc_file.clone(), live));
-        }
+        // a fixed charge from the config, else the car's last cached/saved one, then live CAN
+        let live = c
+            .ev_soc
+            .is_none()
+            .then(|| ev::read_soc("/run/iap2bt/ev-soc").or_else(|| ev::read_soc(&c.ev_soc_file)))
+            .flatten();
+        let init_tel = ev::EvTelemetry {
+            soc_pct: live,
+            ..Default::default()
+        };
+        let st = ev::status_value(&ev_profile, &init_tel, c.ev_soc, c.ev_range);
+        log!(
+            "ev: EV routing on - battery {} Wh, plugs {}, can {}, charge {}, status {st}",
+            ev_profile.battery_wh,
+            ev_profile.plugs,
+            c.ev_can_iface,
+            match (c.ev_soc, live) {
+                (Some(_), _) => "fixed from the config".to_string(),
+                (None, Some(_)) => format!("cached/saved ({})", c.ev_soc_file),
+                (None, None) => format!("awaiting live CAN ({})", c.ev_can_iface),
+            }
+        );
+        vehicle.push_status(&st);
+        tokio::spawn(ev::follow_live(
+            vehicle.clone(),
+            ev_profile.clone(),
+            c.ev_can_iface.clone(),
+            c.ev_soc_file.clone(),
+            c.ev_soc,
+            c.ev_range,
+        ));
     } else {
         log!("ev: EV routing off (ev=0)");
     }
@@ -1197,8 +1221,15 @@ async fn run(c: conf::Conf) {
             }
         });
         tokio::spawn(tx_pump(rd, chan_rx.clone(), c.tx_fifo.clone()));
-        let (auth, id, cp, ev_tx, end_tx, vfeed) =
-            (auth.clone(), id.clone(), cp.clone(), ev_tx.clone(), end_tx.clone(), feed(c.ev));
+        let (auth, id, cp, ev_tx, end_tx, vfeed, ev_models) = (
+            auth.clone(),
+            id.clone(),
+            cp.clone(),
+            ev_tx.clone(),
+            end_tx.clone(),
+            feed(c.ev),
+            ev_models.clone(),
+        );
         // at boot the shim may write the receiver key only after our first lookup
         let mut cp = cp;
         if cp.public_key.is_empty() {
@@ -1234,7 +1265,7 @@ async fn run(c: conf::Conf) {
             if cp.device_id.is_none() {
                 cp.device_id = iface_mac_colon(&wifi_if_name);
             }
-            run_accessory(ev::EvChannel(channel), auth, id, cp, ev_tx, vfeed).await;
+            run_accessory(ev::EvChannel(channel, ev_models), auth, id, cp, ev_tx, vfeed).await;
             let _ = end_tx.send(sid);
         });
         Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now() }
@@ -1609,9 +1640,9 @@ async fn run(c: conf::Conf) {
                             }
                         }
                     });
-                    let (auth, id, cp, tev_tx, vfeed) = (auth.clone(), id.clone(), cp.clone(), tev_tx.clone(), feed(c.ev));
+                    let (auth, id, cp, tev_tx, vfeed, ev_models) = (auth.clone(), id.clone(), cp.clone(), tev_tx.clone(), feed(c.ev), ev_models.clone());
                     tokio::spawn(async move {
-                        run_accessory(ev::EvChannel(channel), auth, id, cp, tev_tx, vfeed).await;
+                        run_accessory(ev::EvChannel(channel, ev_models), auth, id, cp, tev_tx, vfeed).await;
                         log!("tunnel: iAP2 session T{tun_n} ended");
                     });
                     tun = Some(wr);

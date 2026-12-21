@@ -10,22 +10,20 @@
 //! 77.4 kWh profile, with the EU plugs (CCS2 + Type 2) instead of CCS1 + J1772.
 //!
 //! LIVI's VehicleStatusUpdate has no 26/27, so `EvChannel` appends them to every 0xA101 on its
-//! way out. The charge is the car's own: BMS_02 0x2FC xEV_SocDis (byte 7, 0.5 % steps; matched the
-//! cluster 55 -> 54 % on the 2026-11-30 drive), which the bridge script's DLT keeper writes to
-//! `ev_soc_file` as it sees it; `follow` passes every change on, and LIVI sends a 0xA101 for it
-//! while the phone is subscribed. A fixed `ev_soc` (and `ev_range`) in the config replaces it.
-//! The range is the charge at the model's 0.18 Wh/m (no range signal found on the HU's bus yet).
+//! way out. Live telemetry is read directly from SocketCAN (`can0` by default) with zero eMMC
+//! flash wear (cached in `/run/iap2bt/ev-soc`, persisted to `ev_soc_file` only on first valid fix
+//! or >= 5% step), falling back to `ev_soc_file` when SocketCAN is disabled or unavailable.
 
 use std::future::Future;
-
-use iap2_csm::put_param;
-use livi_helper_stack::{ChannelError, ControlChannel};
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use livi_helper_stack::vehicle::Vehicle;
+use iap2_csm::messages::identification::ChargingConnectorType;
+use iap2_csm::put_param;
+use livi_helper_stack::vehicle::{Plugs, Vehicle};
+use livi_helper_stack::{ChannelError, ControlChannel};
 
+use crate::conf::Conf;
 use crate::log;
 
 pub const BATTERY_WH: u32 = 77_400;
@@ -38,15 +36,320 @@ const CHARGING: &str = r#"{"model_id":12582922,"vehicle_parameters":{"vehicle_en
 const CONSUMPTION: &str = r#"{"model_id":12582921,"vehicle_parameters":{"vehicle_auxiliary_power_w":400.0,"vehicle_consumption_values_wh_per_m":[0.2254000186920166,0.18230000734329224,0.19320000410079957,0.21390001773834227,0.1721000075340271,0.1721000075340271,0.18310000896453857,0.2052000045776367,0.2266000032424927,0.25840001106262206],"vehicle_altitude_gain_consumption_wh_per_m":6.42,"vehicle_altitude_loss_consumption_wh_per_m":4.33}}"#;
 /// range from the charge when the config gives none: 77.4 kWh at the model's 0.18 Wh/m
 const WH_PER_KM: u32 = 180;
+const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
+
+const BASE_ENERGY_AXIS_WH: [u64; 11] = [
+    0, 20_000, 38_700, 41_022, 61_920, 62_694, 65_790, 69_660, 73_530, 75_852, 77_400,
+];
+const BASE_CHARGE_AXIS_W: [u64; 11] = [
+    230_000, 235_000, 228_000, 160_000, 160_000, 70_000, 48_500, 33_500, 25_500, 17_000, 12_000,
+];
+const BASE_ENERGY_W_PER_H: [u64; 21] = [
+    0, 3_650, 7_350, 11_300, 15_100, 18_700, 22_600, 26_350, 30_150, 34_050, 37_850, 41_600, 45_400,
+    49_400, 53_050, 57_150, 60_950, 64_950, 68_750, 72_750, 77_050,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvProfile {
+    pub battery_wh: u32,
+    pub plugs: String,
+    pub wh_per_km: u32,
+    pub is_2d: bool,
+    pub imperial_dte: bool,
+    pub dc_connector: u8,
+    pub ac_connector: u8,
+    pub peak_dc_w: u32,
+}
+
+fn connector_code(t: ChargingConnectorType) -> u8 {
+    match t {
+        ChargingConnectorType::Ccs1 => 0,
+        ChargingConnectorType::Ccs2 => 1,
+        ChargingConnectorType::J1772 => 2,
+        ChargingConnectorType::Chademo => 3,
+        ChargingConnectorType::Mennekes => 4,
+        ChargingConnectorType::GbtDc => 5,
+        ChargingConnectorType::GbtAc => 6,
+        ChargingConnectorType::NacsDc => 7,
+        ChargingConnectorType::NacsAc => 8,
+    }
+}
+
+impl EvProfile {
+    pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
+        let battery_wh = c
+            .ev_battery_kwh
+            .map(|k| (k * 1000.0).round() as u32)
+            .unwrap_or(if is_2d { 49_000 } else { BATTERY_WH });
+        let plugs = c.ev_plugs.clone().unwrap_or_else(|| {
+            if is_2d {
+                "Combo2:85000,Mennekes:10900".to_string()
+            } else {
+                PLUGS.to_string()
+            }
+        });
+        let wh_per_km = if is_2d { 150 } else { WH_PER_KM };
+        let imperial_dte = c.hud_units.eq_ignore_ascii_case("imperial");
+
+        let parsed = Plugs::parse(&plugs);
+        let mut dc_connector: Option<u8> = None;
+        let mut ac_connector: Option<u8> = None;
+        let mut peak_dc_w: Option<u32> = None;
+
+        for t in parsed.types() {
+            match t {
+                ChargingConnectorType::Ccs1
+                | ChargingConnectorType::Ccs2
+                | ChargingConnectorType::Chademo
+                | ChargingConnectorType::GbtDc
+                | ChargingConnectorType::NacsDc => {
+                    if dc_connector.is_none() {
+                        dc_connector = Some(connector_code(t));
+                        if let Some(w) = parsed.watts(t).filter(|&w| w > 0) {
+                            peak_dc_w = Some(w);
+                        }
+                    }
+                }
+                ChargingConnectorType::J1772
+                | ChargingConnectorType::Mennekes
+                | ChargingConnectorType::GbtAc
+                | ChargingConnectorType::NacsAc => {
+                    if ac_connector.is_none() {
+                        ac_connector = Some(connector_code(t));
+                    }
+                }
+            }
+        }
+
+        Self {
+            battery_wh,
+            plugs,
+            wh_per_km,
+            is_2d,
+            imperial_dte,
+            dc_connector: dc_connector.unwrap_or(1),
+            ac_connector: ac_connector.unwrap_or(4),
+            peak_dc_w: peak_dc_w.unwrap_or(if is_2d { 85_000 } else { 235_000 }),
+        }
+    }
+}
+
+pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
+    if battery_wh == BATTERY_WH && peak_dc_w == 235_000 {
+        return CHARGING.to_string();
+    }
+    let b_wh = battery_wh as u64;
+    let p_dc = peak_dc_w as u64;
+    let mut energy_axis: Vec<u32> = BASE_ENERGY_AXIS_WH
+        .iter()
+        .map(|&v| ((v * b_wh + (BATTERY_WH as u64 / 2)) / BATTERY_WH as u64) as u32)
+        .collect();
+    if let Some(last) = energy_axis.last_mut() {
+        *last = battery_wh;
+    }
+    let charge_axis: Vec<u32> = BASE_CHARGE_AXIS_W
+        .iter()
+        .map(|&v| ((v * p_dc + 117_500) / 235_000) as u32)
+        .collect();
+    let w_per_h: Vec<u32> = BASE_ENERGY_W_PER_H
+        .iter()
+        .map(|&v| ((v * b_wh + (BATTERY_WH as u64 / 2)) / BATTERY_WH as u64) as u32)
+        .collect();
+
+    let fmt_arr = |vals: &[u32]| -> String {
+        vals.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    };
+    format!(
+        r#"{{"model_id":12582922,"vehicle_parameters":{{"vehicle_energy_axis_wh":[{}],"vehicle_charge_axis_w":[{}],"energy_w_per_h":[{}],"efficiency_factor":0.95}}}}"#,
+        fmt_arr(&energy_axis),
+        fmt_arr(&charge_axis),
+        fmt_arr(&w_per_h),
+    )
+}
+
+#[derive(Clone)]
+pub struct EvModels {
+    charging: Arc<[u8]>,
+    consumption: Arc<[u8]>,
+}
+
+impl EvModels {
+    pub fn for_profile(p: &EvProfile) -> Self {
+        let mut chg = charging_model_json(p.battery_wh, p.peak_dc_w).into_bytes();
+        chg.push(0);
+        let mut con = CONSUMPTION.as_bytes().to_vec();
+        con.push(0);
+        Self {
+            charging: Arc::from(chg),
+            consumption: Arc::from(con),
+        }
+    }
+}
+
+impl Default for EvModels {
+    fn default() -> Self {
+        let mut chg = CHARGING.as_bytes().to_vec();
+        chg.push(0);
+        let mut con = CONSUMPTION.as_bytes().to_vec();
+        con.push(0);
+        Self {
+            charging: Arc::from(chg),
+            consumption: Arc::from(con),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EvTelemetry {
+    pub soc_pct: Option<f64>,
+    pub range_km: Option<u16>,
+    pub low_soc_warn: Option<bool>,
+    pub charging: Option<bool>,
+    pub dc_charging: bool,
+    pub ac_charging: bool,
+}
+
+impl EvTelemetry {
+    pub fn is_charging(&self) -> bool {
+        self.charging.unwrap_or(false) || self.dc_charging || self.ac_charging
+    }
+
+    pub fn apply_can_frame(
+        &mut self,
+        is_2d: bool,
+        imperial_dte: bool,
+        raw_can_id: u32,
+        data: &[u8],
+    ) -> bool {
+        if raw_can_id & 0xE000_0000 != 0 {
+            return false;
+        }
+        let id = raw_can_id & 0x7FF;
+        let before = self.clone();
+
+        if !is_2d {
+            match id {
+                0x2FC if data.len() >= 8 => {
+                    if data[7] <= 200 {
+                        self.soc_pct = Some(data[7] as f64 * 0.5);
+                    }
+                }
+                0x2B7 if data.len() >= 2 => {
+                    let raw = u16::from_le_bytes([data[0], data[1] & 0x07]);
+                    if (1..=2046).contains(&raw) {
+                        let km = if imperial_dte {
+                            ((raw as u32 * 1609 + 500) / 1000) as u16
+                        } else {
+                            raw
+                        };
+                        self.range_km = Some(km);
+                    }
+                }
+                0x2B6 if data.len() >= 5 => {
+                    let v = (data[4] >> 2) & 0x07;
+                    if v != 7 {
+                        self.low_soc_warn = Some(v != 0);
+                    }
+                }
+                0x326 if data.len() >= 5 => {
+                    let chg = data[4] & 0x03;
+                    if chg <= 1 {
+                        self.charging = Some(chg == 1);
+                    }
+                    let ac = (data[3] >> 2) & 0x03;
+                    if ac <= 1 {
+                        self.ac_charging = ac == 1;
+                    }
+                }
+                0x25C if !data.is_empty() => {
+                    let dc = (data[0] >> 2) & 0x03;
+                    if dc <= 1 {
+                        self.dc_charging = dc == 1;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match id {
+                0x55D if data.len() >= 7 => {
+                    if data[6] <= 200 {
+                        self.soc_pct = Some(data[6] as f64 * 0.5);
+                    }
+                }
+                0x56A if data.len() >= 8 => {
+                    let raw = (((data[6] & 0x03) as u16) << 8) | (data[7] as u16);
+                    if (1..=1022).contains(&raw) {
+                        self.range_km = Some(raw);
+                    }
+                    self.dc_charging = ((data[5] >> 6) & 1) == 1;
+                }
+                _ => {}
+            }
+        }
+
+        *self != before
+    }
+}
+
+pub fn status_value(
+    profile: &EvProfile,
+    tel: &EvTelemetry,
+    fixed_soc: Option<f64>,
+    fixed_range: Option<u16>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("batteryMinWh".into(), serde_json::json!(0));
+    map.insert("batteryMaxWh".into(), serde_json::json!(profile.battery_wh));
+
+    let soc = fixed_soc.or(tel.soc_pct).filter(|p| (0.0..=100.0).contains(p));
+    if let Some(soc) = soc {
+        let e3 = (soc * 1000.0).round() as u32;
+        let wh = (profile.battery_wh as u64 * e3 as u64 / 100_000) as u32;
+        let range = fixed_range
+            .or(tel.range_km)
+            .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
+        let warn = tel.low_soc_warn.unwrap_or(e3 <= 20_000);
+        map.insert("batteryWh".into(), serde_json::json!(wh));
+        map.insert("batteryPercentE3".into(), serde_json::json!(e3));
+        map.insert("range".into(), serde_json::json!(range));
+        map.insert("rangeWarning".into(), serde_json::json!(warn));
+        if e3 > 0 {
+            let full = if e3 >= 10_000 {
+                (range as u64 * 100_000 / e3 as u64).min(1999) as u16
+            } else {
+                (profile.battery_wh / profile.wh_per_km.max(1)).min(1999) as u16
+            };
+            map.insert("rangeMaxElectric".into(), serde_json::json!(full));
+        }
+        if tel.charging.is_some() || tel.dc_charging || tel.ac_charging {
+            let is_chg = tel.is_charging();
+            let conn: u64 = if !is_chg {
+                255
+            } else if tel.dc_charging {
+                profile.dc_connector as u64
+            } else {
+                profile.ac_connector as u64
+            };
+            map.insert("charging".into(), serde_json::json!(is_chg));
+            map.insert("activeConnector".into(), serde_json::json!(conn));
+        }
+    }
+
+    serde_json::Value::Object(map)
+}
 
 /// the status for LIVI's `Vehicle::push_status`: battery size always, charge and range with a charge
+#[allow(dead_code)]
 pub fn status(soc: Option<f64>, range_km: Option<u16>) -> String {
     let mut s = format!(r#"{{"batteryMinWh":0,"batteryMaxWh":{BATTERY_WH}"#);
     if let Some(soc) = soc.filter(|p| (0.0..=100.0).contains(p)) {
         let e3 = (soc * 1000.0).round() as u32;
         let wh = (BATTERY_WH as u64 * e3 as u64 / 100_000) as u32;
         let range = range_km.unwrap_or((wh / WH_PER_KM) as u16);
-        s += &format!(r#","batteryWh":{wh},"batteryPercentE3":{e3},"range":{range},"rangeWarning":{}"#, e3 <= 20_000);
+        s += &format!(
+            r#","batteryWh":{wh},"batteryPercentE3":{e3},"range":{range},"rangeWarning":{}"#,
+            e3 <= 20_000
+        );
         if e3 > 0 {
             let full = (range as u64 * 100_000 / e3 as u64).min(1999);
             s += &format!(r#","rangeMaxElectric":{full}"#);
@@ -55,14 +358,32 @@ pub fn status(soc: Option<f64>, range_km: Option<u16>) -> String {
     s + "}"
 }
 
-/// the charge the DLT keeper last saw on the bus ("55.5"), if the file holds one
+/// the charge the DLT keeper or SocketCAN listener last saw on the bus ("55.5"), if the file holds one
 pub fn read_soc(path: &str) -> Option<f64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok().filter(|p| (0.0..=100.0).contains(p))
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|p| (0.0..=100.0).contains(p))
+}
+
+pub fn parse_raw_can_packet(pkt: &[u8]) -> Option<(u32, &[u8])> {
+    if pkt.len() < 16 {
+        return None;
+    }
+    let can_id = u32::from_ne_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
+    let len = pkt[4] as usize;
+    if len > 64 || 8 + len > pkt.len() {
+        return None;
+    }
+    Some((can_id, &pkt[8..8 + len]))
 }
 
 const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 
 /// passes every change of the charge in `path` on to the phone's status updates
+#[allow(dead_code)]
 pub async fn follow(vehicle: Arc<Vehicle>, path: String, mut last: Option<f64>) {
     loop {
         tokio::time::sleep(FOLLOW_EVERY).await;
@@ -76,29 +397,374 @@ pub async fn follow(vehicle: Arc<Vehicle>, path: String, mut last: Option<f64>) 
     }
 }
 
-/// a 0xA101 with the charging and consumption models appended; other frames unchanged
-pub fn with_models(mut frame: Vec<u8>) -> Vec<u8> {
-    if frame.len() < 6 || frame[..2] != [0x40, 0x40] || u16::from_be_bytes([frame[4], frame[5]]) != STATUS_UPDATE {
+#[cfg(target_os = "linux")]
+fn write_soc_atomic(path: &str, soc: f64) {
+    let tmp = format!("{path}.new");
+    if std::fs::write(&tmp, format!("{soc:.1}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct CanSocket(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for CanSocket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsRawFd for CanSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct CanFilter {
+    can_id: u32,
+    can_mask: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddrCan {
+    can_family: u16,
+    can_ifindex: libc::c_int,
+    rx_id: u32,
+    tx_id: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
+    const AF_CAN: libc::c_int = 29;
+    const CAN_RAW: libc::c_int = 1;
+    const SOL_CAN_RAW: libc::c_int = 101;
+    const CAN_RAW_FILTER: libc::c_int = 1;
+    const CAN_RAW_FD_FRAMES: libc::c_int = 5;
+
+    let c_iface = std::ffi::CString::new(iface).map_err(|_| "invalid iface name".to_string())?;
+    let ifindex = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
+    if ifindex == 0 {
+        return Err(format!("if_nametoindex({iface}) failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let fd = unsafe {
+        libc::socket(AF_CAN, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, CAN_RAW)
+    };
+    if fd < 0 {
+        return Err(format!("socket(AF_CAN) failed: {}", std::io::Error::last_os_error()));
+    }
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let sock = CanSocket(unsafe { OwnedFd::from_raw_fd(fd) });
+
+    let enable_fd: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            sock.as_raw_fd(),
+            SOL_CAN_RAW,
+            CAN_RAW_FD_FRAMES,
+            (&enable_fd as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let ids: &[u32] = if is_2d {
+        &[0x55D, 0x56A]
+    } else {
+        &[0x2FC, 0x2B7, 0x2B6, 0x326, 0x25C]
+    };
+    // Standard 11-bit data frames: match SFF ID and require EFF=0, RTR=0.
+    // Note: never set CAN_ERR_FLAG (0x2000_0000) in can_mask — Linux net/can/af_can.c routes
+    // masks with CAN_ERR_FLAG into rx_err (bus error frames only) instead of rx_sff!
+    let filters: Vec<CanFilter> = ids
+        .iter()
+        .map(|&id| CanFilter {
+            can_id: id,
+            can_mask: 0xC000_07FF,
+        })
+        .collect();
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            SOL_CAN_RAW,
+            CAN_RAW_FILTER,
+            filters.as_ptr().cast(),
+            (filters.len() * std::mem::size_of::<CanFilter>()) as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(format!("setsockopt(CAN_RAW_FILTER) failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let addr = SockAddrCan {
+        can_family: AF_CAN as u16,
+        can_ifindex: ifindex as libc::c_int,
+        rx_id: 0,
+        tx_id: 0,
+    };
+    let rc = unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&addr as *const SockAddrCan).cast(),
+            std::mem::size_of::<SockAddrCan>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(format!("bind({iface}) failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(sock)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn follow_live(
+    vehicle: Arc<Vehicle>,
+    profile: EvProfile,
+    can_iface: String,
+    soc_file: String,
+    fixed_soc: Option<f64>,
+    fixed_range: Option<u16>,
+) {
+    use std::os::fd::AsRawFd;
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::Instant;
+
+    let can_enabled = {
+        let s = can_iface.trim();
+        !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+    };
+
+    let mut tel = EvTelemetry::default();
+    let mut last_file_soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
+    let mut last_persisted_soc: Option<f64> = read_soc(&soc_file);
+    let mut logged_open_err = false;
+
+    loop {
+        if can_enabled {
+            match open_can_socket(can_iface.trim(), profile.is_2d) {
+                Ok(sock) => {
+                    logged_open_err = false;
+                    log!(
+                        "ev: live SocketCAN listening on {} (profile={})",
+                        can_iface.trim(),
+                        if profile.is_2d { "2d" } else { "3gen" }
+                    );
+                    match unsafe { AsyncFd::register(sock) } {
+                        Ok(async_fd) => {
+                            let mut dirty = false;
+                            let mut last_push: Option<Instant> = None;
+                            let mut had_soc = tel.soc_pct.is_some();
+                            let mut last_logged_soc: Option<f64> = None;
+                            let mut last_logged_chg: Option<bool> = None;
+                            let mut buf = [0u8; 72];
+
+                            loop {
+                                let push_deadline = if dirty {
+                                    let base = last_push.unwrap_or_else(Instant::now);
+                                    Some(base + FOLLOW_EVERY)
+                                } else {
+                                    None
+                                };
+
+                                let mut do_push = false;
+                                let mut sock_closed = false;
+
+                                tokio::select! {
+                                    ready = async_fd.readable() => {
+                                        match ready {
+                                            Ok(mut guard) => {
+                                                let mut urgent = false;
+                                                loop {
+                                                    let n = unsafe {
+                                                        libc::read(
+                                                            async_fd.get_ref().as_raw_fd(),
+                                                            buf.as_mut_ptr().cast(),
+                                                            buf.len(),
+                                                        )
+                                                    };
+                                                    if n < 0 {
+                                                        let err = std::io::Error::last_os_error();
+                                                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                                                            guard.clear_ready();
+                                                            break;
+                                                        }
+                                                        log!("ev: can {} read error: {err}", can_iface.trim());
+                                                        sock_closed = true;
+                                                        break;
+                                                    }
+                                                    if n == 0 {
+                                                        sock_closed = true;
+                                                        break;
+                                                    }
+                                                    if let Some((can_id, data)) = parse_raw_can_packet(&buf[..n as usize]) {
+                                                        let prev_chg = tel.is_charging();
+                                                        let prev_warn = tel.low_soc_warn;
+                                                        if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) {
+                                                            dirty = true;
+                                                            if (!had_soc && tel.soc_pct.is_some())
+                                                                || prev_chg != tel.is_charging()
+                                                                || prev_warn != tel.low_soc_warn
+                                                            {
+                                                                urgent = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if urgent {
+                                                    do_push = true;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                log!("ev: can {} poll error: {e}", can_iface.trim());
+                                                sock_closed = true;
+                                            }
+                                        }
+                                    }
+                                    _ = async {
+                                        if let Some(dl) = push_deadline {
+                                            tokio::time::sleep_until(dl).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        do_push = true;
+                                    }
+                                }
+
+                                if do_push && dirty {
+                                    let val = status_value(&profile, &tel, fixed_soc, fixed_range);
+                                    vehicle.push_status(&val);
+                                    dirty = false;
+                                    last_push = Some(Instant::now());
+                                    if tel.soc_pct.is_some() {
+                                        had_soc = true;
+                                    }
+                                    if let Some(soc) = tel.soc_pct {
+                                        write_soc_atomic(TMP_SOC_FILE, soc);
+                                        let should_persist = match last_persisted_soc {
+                                            None => true,
+                                            Some(prev) => (soc - prev).abs() >= 5.0,
+                                        };
+                                        if should_persist && !soc_file.is_empty() {
+                                            write_soc_atomic(&soc_file, soc);
+                                            last_persisted_soc = Some(soc);
+                                        }
+                                    }
+                                    let cur_chg = Some(tel.is_charging());
+                                    let should_log = last_logged_soc.is_none()
+                                        || cur_chg != last_logged_chg
+                                        || match (tel.soc_pct, last_logged_soc) {
+                                            (Some(s), Some(p)) => (s - p).abs() >= 1.0,
+                                            _ => false,
+                                        };
+                                    if should_log {
+                                        log!(
+                                            "ev: can {} -> soc={:?}% range={:?}km chg={:?} dc={} ac={}",
+                                            can_iface.trim(),
+                                            tel.soc_pct,
+                                            tel.range_km,
+                                            tel.charging,
+                                            tel.dc_charging,
+                                            tel.ac_charging
+                                        );
+                                        last_logged_soc = tel.soc_pct;
+                                        last_logged_chg = cur_chg;
+                                    }
+                                }
+
+                                if sock_closed {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log!("ev: AsyncFd({}) failed: {e}", can_iface.trim());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !logged_open_err {
+                        log!("ev: SocketCAN {} unavailable ({e}) - polling file fallback", can_iface.trim());
+                        logged_open_err = true;
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(FOLLOW_EVERY).await;
+        if fixed_soc.is_none() {
+            let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
+            if soc.is_some() && soc != last_file_soc {
+                tel.soc_pct = soc;
+                let val = status_value(&profile, &tel, fixed_soc, fixed_range);
+                log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
+                vehicle.push_status(&val);
+                last_file_soc = soc;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn follow_live(
+    vehicle: Arc<Vehicle>,
+    profile: EvProfile,
+    _can_iface: String,
+    soc_file: String,
+    fixed_soc: Option<f64>,
+    fixed_range: Option<u16>,
+) {
+    let mut tel = EvTelemetry::default();
+    let mut last = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
+    loop {
+        tokio::time::sleep(FOLLOW_EVERY).await;
+        if fixed_soc.is_none() {
+            let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
+            if soc.is_some() && soc != last {
+                tel.soc_pct = soc;
+                let val = status_value(&profile, &tel, fixed_soc, fixed_range);
+                log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
+                vehicle.push_status(&val);
+                last = soc;
+            }
+        }
+    }
+}
+
+pub fn with_models_for(models: &EvModels, mut frame: Vec<u8>) -> Vec<u8> {
+    if frame.len() < 6
+        || frame[..2] != [0x40, 0x40]
+        || u16::from_be_bytes([frame[4], frame[5]]) != STATUS_UPDATE
+    {
         return frame;
     }
-    for (id, json) in [(CHARGING_MODEL, CHARGING), (CONSUMPTION_MODEL, CONSUMPTION)] {
-        let mut text = json.as_bytes().to_vec();
-        text.push(0);
-        put_param(&mut frame, id, &text);
-    }
+    put_param(&mut frame, CHARGING_MODEL, &models.charging);
+    put_param(&mut frame, CONSUMPTION_MODEL, &models.consumption);
     let len = frame.len() as u16;
     frame[2..4].copy_from_slice(&len.to_be_bytes());
     frame
 }
 
+/// a 0xA101 with the charging and consumption models appended; other frames unchanged
+#[allow(dead_code)]
+pub fn with_models(frame: Vec<u8>) -> Vec<u8> {
+    with_models_for(&EvModels::default(), frame)
+}
+
 /// LIVI's control channel with the EV models added to the status updates
-pub struct EvChannel<C>(pub C);
+pub struct EvChannel<C>(pub C, pub EvModels);
 
 impl<C: ControlChannel + Send> ControlChannel for EvChannel<C> {
     fn send(&mut self, frame: Vec<u8>) -> impl Future<Output = Result<(), ChannelError>> + Send {
-        let frame = with_models(frame);
+        let frame = with_models_for(&self.1, frame);
         if frame.len() >= 6 && u16::from_be_bytes([frame[4], frame[5]]) == STATUS_UPDATE {
-            log!("ev: vehicle status -> phone ({} bytes, with the charging + consumption models)", frame.len());
+            log!(
+                "ev: vehicle status -> phone ({} bytes, with the charging + consumption models)",
+                frame.len()
+            );
         }
         self.0.send(frame)
     }
@@ -123,6 +789,51 @@ mod tests {
             p = &p[n..];
         }
         out
+    }
+
+    fn test_profile(is_2d: bool, battery_wh: u32, plugs: &str, imperial_dte: bool) -> EvProfile {
+        let parsed = Plugs::parse(plugs);
+        let mut dc_connector = 1;
+        let mut ac_connector = 4;
+        let mut peak_dc_w = if is_2d { 85_000 } else { 235_000 };
+        let mut got_dc = false;
+        let mut got_ac = false;
+        for t in parsed.types() {
+            match t {
+                ChargingConnectorType::Ccs1
+                | ChargingConnectorType::Ccs2
+                | ChargingConnectorType::Chademo
+                | ChargingConnectorType::GbtDc
+                | ChargingConnectorType::NacsDc => {
+                    if !got_dc {
+                        dc_connector = connector_code(t);
+                        if let Some(w) = parsed.watts(t).filter(|&w| w > 0) {
+                            peak_dc_w = w;
+                        }
+                        got_dc = true;
+                    }
+                }
+                ChargingConnectorType::J1772
+                | ChargingConnectorType::Mennekes
+                | ChargingConnectorType::GbtAc
+                | ChargingConnectorType::NacsAc => {
+                    if !got_ac {
+                        ac_connector = connector_code(t);
+                        got_ac = true;
+                    }
+                }
+            }
+        }
+        EvProfile {
+            battery_wh,
+            plugs: plugs.to_string(),
+            wh_per_km: if is_2d { 150 } else { 180 },
+            is_2d,
+            imperial_dte,
+            dc_connector,
+            ac_connector,
+            peak_dc_w,
+        }
     }
 
     #[test]
@@ -171,6 +882,176 @@ mod tests {
     fn other_frames_pass_unchanged() {
         let f = vec![0x40, 0x40, 0, 6, 0xA1, 0x00];
         assert_eq!(with_models(f.clone()), f);
+    }
+
+    #[test]
+    fn gen3_can_decoding_and_sentinels() {
+        let mut tel = EvTelemetry::default();
+        // 0x2FC: byte 7 = 111 -> 55.5%
+        assert!(tel.apply_can_frame(false, false, 0x2FC, &[0, 0, 0, 0, 0, 0, 0, 111]));
+        assert_eq!(tel.soc_pct, Some(55.5));
+        // Sentinel 0xFF rejected
+        assert!(!tel.apply_can_frame(false, false, 0x2FC, &[0, 0, 0, 0, 0, 0, 0, 0xFF]));
+        assert_eq!(tel.soc_pct, Some(55.5));
+
+        // 0x2B7: metric 312 km
+        let km_bytes = 312u16.to_le_bytes();
+        assert!(tel.apply_can_frame(false, false, 0x2B7, &[km_bytes[0], km_bytes[1]]));
+        assert_eq!(tel.range_km, Some(312));
+        // 0x2B7: imperial 200 mi -> 322 km
+        let mi_bytes = 200u16.to_le_bytes();
+        assert!(tel.apply_can_frame(false, true, 0x2B7, &[mi_bytes[0], mi_bytes[1]]));
+        assert_eq!(tel.range_km, Some(322));
+        // 0x2B7: sentinels 0 and 0x7FF rejected
+        assert!(!tel.apply_can_frame(false, false, 0x2B7, &[0x00, 0x00]));
+        assert!(!tel.apply_can_frame(false, false, 0x2B7, &[0xFF, 0x07]));
+        assert_eq!(tel.range_km, Some(322));
+
+        // 0x2B6: low SoC warning bitfield (data[4] >> 2) & 0x07
+        assert!(tel.apply_can_frame(false, false, 0x2B6, &[0, 0, 0, 0, 1 << 2]));
+        assert_eq!(tel.low_soc_warn, Some(true));
+        // Sentinel 7 ignored
+        assert!(!tel.apply_can_frame(false, false, 0x2B6, &[0, 0, 0, 0, 7 << 2]));
+        assert_eq!(tel.low_soc_warn, Some(true));
+
+        // 0x326: charging=1, ac_charging=1
+        assert!(tel.apply_can_frame(false, false, 0x326, &[0, 0, 0, 1 << 2, 1]));
+        assert_eq!(tel.charging, Some(true));
+        assert!(tel.ac_charging);
+
+        // 0x25C: dc_charging=1
+        assert!(tel.apply_can_frame(false, false, 0x25C, &[1 << 2]));
+        assert!(tel.dc_charging);
+
+        // Extended/RTR/ERR frames ignored
+        assert!(!tel.apply_can_frame(false, false, 0x8000_02FC, &[0, 0, 0, 0, 0, 0, 0, 100]));
+        assert_eq!(tel.soc_pct, Some(55.5));
+    }
+
+    #[test]
+    fn classic_2d_can_decoding_and_profile_isolation() {
+        let mut tel_2d = EvTelemetry::default();
+        // 3Gen frame ignored on 2D
+        assert!(!tel_2d.apply_can_frame(true, false, 0x2FC, &[0, 0, 0, 0, 0, 0, 0, 100]));
+        assert_eq!(tel_2d.soc_pct, None);
+
+        // 2D 0x55D: byte 6 = 160 -> 80.0%
+        assert!(tel_2d.apply_can_frame(true, false, 0x55D, &[0, 0, 0, 0, 0, 0, 160]));
+        assert_eq!(tel_2d.soc_pct, Some(80.0));
+
+        // 2D 0x56A: range 280 km (0x0118 -> byte6=0x01, byte7=0x18), dc_charging=1 (byte5 bit 6)
+        assert!(tel_2d.apply_can_frame(true, false, 0x56A, &[0, 0, 0, 0, 0, 1 << 6, 0x01, 0x18]));
+        assert_eq!(tel_2d.range_km, Some(280));
+        assert!(tel_2d.dc_charging);
+
+        // 2D frame ignored on 3Gen
+        let mut tel_3g = EvTelemetry::default();
+        assert!(!tel_3g.apply_can_frame(false, false, 0x55D, &[0, 0, 0, 0, 0, 0, 160]));
+        assert_eq!(tel_3g.soc_pct, None);
+    }
+
+    #[test]
+    fn active_charging_and_unplug_clears_connector() {
+        let eu = test_profile(false, BATTERY_WH, PLUGS, false);
+        let us = test_profile(false, BATTERY_WH, "Combo1:235000,J1772:10900", true);
+        assert_eq!((eu.dc_connector, eu.ac_connector), (1, 4));
+        assert_eq!((us.dc_connector, us.ac_connector), (0, 2));
+
+        let mut tel = EvTelemetry {
+            soc_pct: Some(60.0),
+            range_km: Some(260),
+            charging: Some(true),
+            ac_charging: true,
+            dc_charging: false,
+            low_soc_warn: Some(false),
+        };
+        let v_ac = status_value(&eu, &tel, None, None);
+        assert_eq!(v_ac["charging"], serde_json::json!(true));
+        assert_eq!(v_ac["activeConnector"], serde_json::json!(4));
+
+        tel.dc_charging = true;
+        let v_dc_eu = status_value(&eu, &tel, None, None);
+        assert_eq!(v_dc_eu["activeConnector"], serde_json::json!(1));
+        let v_dc_us = status_value(&us, &tel, None, None);
+        assert_eq!(v_dc_us["activeConnector"], serde_json::json!(0));
+
+        // Merge into LIVI VehicleStatus, then unplug and verify active_connector clears to None
+        let mut st = VehicleStatus::default();
+        st.merge(&v_dc_eu);
+        let upd1 = VehicleStatusUpdate::decode(
+            &st.update(Fuels { electric: true, ..Default::default() }).encode(),
+        )
+        .unwrap();
+        assert_eq!(upd1.is_charging, Some(true));
+        assert_eq!(upd1.active_connector, Some(ChargingConnectorType::Ccs2));
+
+        tel.charging = Some(false);
+        tel.ac_charging = false;
+        tel.dc_charging = false;
+        let v_unplug = status_value(&eu, &tel, None, None);
+        assert_eq!(v_unplug["charging"], serde_json::json!(false));
+        assert_eq!(v_unplug["activeConnector"], serde_json::json!(255));
+        st.merge(&v_unplug);
+        let upd2 = VehicleStatusUpdate::decode(
+            &st.update(Fuels { electric: true, ..Default::default() }).encode(),
+        )
+        .unwrap();
+        assert_eq!(upd2.is_charging, Some(false));
+        assert_eq!(upd2.active_connector, None);
+    }
+
+    #[test]
+    fn charging_model_scaling_and_exact_preservation() {
+        assert_eq!(charging_model_json(BATTERY_WH, 235_000), CHARGING);
+
+        let inster_json = charging_model_json(49_000, 85_000);
+        let v: serde_json::Value = serde_json::from_str(&inster_json).unwrap();
+        assert_eq!(v["model_id"], 12582922);
+        assert_eq!(v["vehicle_parameters"]["efficiency_factor"], 0.95);
+        let e_axis = v["vehicle_parameters"]["vehicle_energy_axis_wh"].as_array().unwrap();
+        assert_eq!(e_axis.len(), 11);
+        assert_eq!(e_axis[0], 0);
+        assert_eq!(e_axis[10], 49_000);
+        let c_axis = v["vehicle_parameters"]["vehicle_charge_axis_w"].as_array().unwrap();
+        assert_eq!(c_axis.len(), 11);
+        assert_eq!(c_axis[1], 85_000);
+        let wph = v["vehicle_parameters"]["energy_w_per_h"].as_array().unwrap();
+        assert_eq!(wph.len(), 21);
+
+        let sr_json = charging_model_json(53_000, 175_000);
+        let v2: serde_json::Value = serde_json::from_str(&sr_json).unwrap();
+        assert_eq!(v2["vehicle_parameters"]["vehicle_energy_axis_wh"][10], 53_000);
+        assert_eq!(v2["vehicle_parameters"]["vehicle_charge_axis_w"][1], 175_000);
+    }
+
+    #[test]
+    fn parse_raw_can_packet_classic_and_fd() {
+        // 16-byte classic can_frame
+        let mut classic = [0u8; 16];
+        classic[..4].copy_from_slice(&0x2FCu32.to_ne_bytes());
+        classic[4] = 8;
+        classic[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 111]);
+        let (id, data) = parse_raw_can_packet(&classic).unwrap();
+        assert_eq!(id, 0x2FC);
+        assert_eq!(data, &[1, 2, 3, 4, 5, 6, 7, 111]);
+
+        // 72-byte canfd_frame with 16 bytes of payload
+        let mut fd = [0u8; 72];
+        fd[..4].copy_from_slice(&0x326u32.to_ne_bytes());
+        fd[4] = 16;
+        fd[8 + 3] = 0x04;
+        fd[8 + 4] = 0x01;
+        let (id, data) = parse_raw_can_packet(&fd).unwrap();
+        assert_eq!(id, 0x326);
+        assert_eq!(data.len(), 16);
+        assert_eq!(data[3], 0x04);
+        assert_eq!(data[4], 0x01);
+
+        // Too short or invalid len
+        assert!(parse_raw_can_packet(&[0u8; 15]).is_none());
+        let mut bad = [0u8; 16];
+        bad[4] = 12; // 8 + 12 > 16
+        assert!(parse_raw_can_packet(&bad).is_none());
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

@@ -92,6 +92,12 @@ pub struct Conf {
     pub ev_range: Option<u16>,
     /// the charge from the car (0x2FC), written by the bridge script's DLT keeper
     pub ev_soc_file: String,
+    /// SocketCAN interface for live EV telemetry (default "can0"; "", "none", or "off" disables)
+    pub ev_can_iface: String,
+    /// optional battery capacity override in kWh (10..=250); None auto-selects by vehicle profile
+    pub ev_battery_kwh: Option<f64>,
+    /// optional LIVI Plugs::parse override (e.g. "Combo1:235000,J1772:10900")
+    pub ev_plugs: Option<String>,
     /// Android Auto Wireless Phone ConnectSPP UUID
     pub aa_phone_uuid: String,
     /// Unix socket to aawireless.c WPP RFCOMM bridge inside AppProjection
@@ -144,11 +150,15 @@ impl std::fmt::Debug for Conf {
             .field("shim_identity", &self.shim_identity)
             .field("hud_tty", &self.hud_tty)
             .field("hud_profile", &self.hud_profile)
+            .field("hud_units", &self.hud_units)
             .field("hud_own", &self.hud_own)
             .field("ev", &self.ev)
             .field("ev_soc", &self.ev_soc)
             .field("ev_range", &self.ev_range)
             .field("ev_soc_file", &self.ev_soc_file)
+            .field("ev_can_iface", &self.ev_can_iface)
+            .field("ev_battery_kwh", &self.ev_battery_kwh)
+            .field("ev_plugs", &self.ev_plugs)
             .field("aa_phone_uuid", &self.aa_phone_uuid)
             .field("aa_sock", &self.aa_sock)
             .field("aa_ready_file", &self.aa_ready_file)
@@ -260,6 +270,17 @@ impl Conf {
                 s => Some(s.parse().map_err(|_| "bad ev_range")?),
             },
             ev_soc_file: get("ev_soc_file", "/rw_data/om/ev-soc"),
+            ev_can_iface: get("ev_can_iface", "can0"),
+            ev_battery_kwh: match get("ev_battery_kwh", "").trim() {
+                "" => None,
+                s => Some(
+                    s.parse()
+                        .ok()
+                        .filter(|k| (10.0..=250.0).contains(k))
+                        .ok_or("bad ev_battery_kwh")?,
+                ),
+            },
+            ev_plugs: kv.get("ev_plugs").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             link_max_packet: get("link_max_packet", "1024").parse().map_err(|_| "bad link_max_packet")?,
             link_rto_ms: get("link_rto_ms", "3000").parse().map_err(|_| "bad link_rto_ms")?,
             link_retries: get("link_retries", "10").parse().map_err(|_| "bad link_retries")?,
@@ -341,10 +362,29 @@ mod tests {
     #[test]
     fn ev_settings_parse() {
         let c = load("").unwrap();
-        assert!(c.ev && c.ev_soc.is_none() && c.ev_range.is_none() && c.ev_soc_file == "/rw_data/om/ev-soc");
-        let c = load("ev=0\nev_soc=56\nev_range=250\n").unwrap();
+        assert!(
+            c.ev
+                && c.ev_soc.is_none()
+                && c.ev_range.is_none()
+                && c.ev_soc_file == "/rw_data/om/ev-soc"
+                && c.ev_can_iface == "can0"
+                && c.ev_battery_kwh.is_none()
+                && c.ev_plugs.is_none()
+        );
+        let c = load(
+            "ev=0\nev_soc=56\nev_range=250\nev_can_iface=off\nev_battery_kwh=49.0\nev_plugs=Combo1:235000,J1772:10900\n",
+        )
+        .unwrap();
         assert!(!c.ev && c.ev_soc == Some(56.0) && c.ev_range == Some(250));
+        assert_eq!(c.ev_can_iface, "off");
+        assert_eq!(c.ev_battery_kwh, Some(49.0));
+        assert_eq!(c.ev_plugs.as_deref(), Some("Combo1:235000,J1772:10900"));
         assert!(load("ev_soc=101\n").is_err());
+        assert!(load("ev_battery_kwh=9.9\n").is_err());
+        assert!(load("ev_battery_kwh=250.1\n").is_err());
+        assert!(load("ev_battery_kwh=abc\n").is_err());
+        let c = load("ev_battery_kwh= \nev_plugs=  \n").unwrap();
+        assert!(c.ev_battery_kwh.is_none() && c.ev_plugs.is_none());
     }
 
     #[test]

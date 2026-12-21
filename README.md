@@ -48,6 +48,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
+| **Apple Maps EV Routing** | **Working (new)** | Automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from `can0` (77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
