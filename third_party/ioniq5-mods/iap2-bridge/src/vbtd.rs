@@ -182,18 +182,31 @@ fn parse(xml: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     (ifaces, children)
 }
 
-pub async fn call_i32<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> Result<i32, String>
+pub async fn call_i32_timeout<B>(
+    conn: &Connection,
+    o: &Obj,
+    method: &str,
+    body: &B,
+    timeout: Duration,
+) -> Result<i32, String>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     let reply = tokio::time::timeout(
-        Duration::from_millis(1500),
+        timeout,
         conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, body),
     )
     .await
     .map_err(|_| format!("D-Bus {method} timed out"))?
     .map_err(|e| e.to_string())?;
     reply.body().deserialize::<i32>().map_err(|e| e.to_string())
+}
+
+pub async fn call_i32<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> Result<i32, String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    call_i32_timeout(conn, o, method, body, Duration::from_millis(1500)).await
 }
 
 pub async fn attr(conn: &Connection, o: &Obj, method: &str) -> Option<String> {
@@ -217,6 +230,30 @@ pub async fn attr_bool(conn: &Connection, o: &Obj, method: &str) -> Option<bool>
     .ok()?
     .ok()?;
     reply.body().deserialize::<bool>().ok()
+}
+
+/// A string-array attribute getter (CommonAPI `getXAttribute`, out type "as"), e.g. `getUUIDsAttribute`.
+pub async fn attr_vec(conn: &Connection, o: &Obj, method: &str) -> Option<Vec<String>> {
+    let reply = tokio::time::timeout(
+        DBUS_RPC_TIMEOUT,
+        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<Vec<String>>().ok()
+}
+
+/// A u16 attribute getter (CommonAPI `getXAttribute`, out type "q"), e.g. `getVendorIdAttribute`.
+pub async fn attr_u16(conn: &Connection, o: &Obj, method: &str) -> Option<u16> {
+    let reply = tokio::time::timeout(
+        DBUS_RPC_TIMEOUT,
+        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u16>().ok()
 }
 
 #[cfg(test)]

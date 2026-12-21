@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-21 (Multi-device projection switching, 5 GHz VHT80 & 60 FPS Wireless Android Auto, popup `<b>` fix, Linux host build)
+
+- **Multi-device wireless projection switching (`src/main.rs`, `src/aa.rs`, `src/vbtd.rs`, `vendor/aawireless.c`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in` — reported by `@GooseyTheLucy`, live Gen5W_L VM verified under enforcing Smack):**
+  - Fixed kernel Smack blocking `BluetoothHMI` (`App::bluetooth`) -> `iap2bt` (`_`) loopback requests by setting `SMACK64IPIN="*"` / `SMACK64IPOUT="@"` and `Access-Control-Allow-Origin: *` on `127.0.0.1:7099` (started immediately at `iap2bt` boot) and running `bt_ui_bind` + `popup_bind` in both `boot` and `on)`.
+  - Added Smack-`*` session teardown control sockets `/run/iap2bt/aa_ctrl.sock` (`requestByeByeMessage(DEVICE_SWITCH)` + `:5288` socket shutdown + `closeTcpConnection(1)` + `clearWifiConnectionInfo`) and `/run/iap2bt/cp_ctrl.sock` (closing wireless `:7000` AirPlay RTSP sockets while leaving wired USB CarPlay untouched) so switching cleanly hands over between `CarPlay <-> Android Auto`, `CarPlay <-> CarPlay`, and `Android Auto <-> Android Auto`.
+  - Added `BtReconnectWatch::set_preferred` (30 s switch lock), automatic `com.lge.bluetooth.device.Connect` when tapping a paired phone whose Bluetooth ACL/HFP is disconnected, instant iOS/Android classification from `vbtd` attributes (`UUIDs`, `EirUuid128`, `Modalias`, Apple `VendorId` `0x004C`/`0x05AC`), 6 s explicit `ConnectSPP` D-Bus timeout, and same-turn alternate-protocol fallback in `both` mode.
+  - Hardened `bt_ui_bind` across `eco3.0`, `new2.0`, and `genesis` (`z: 2`, `preIMG_btn_bt_popup_138` on `genesis`, `switching` highlight feedback) and added `textFormat: Text.StyledText` to `SystemPopup` `typeB.qml` so OEM wireless strings render bold **`an approved USB cable`** instead of raw `<b>` tags.
+- **High-throughput 60 FPS Wireless Android Auto & fast startup (`vendor/aawireless.c`, `templates/iap2_bridge.sh.in`, `src/conf.rs`, `src/main.rs`):**
+  - Unlocked Linux's 6 MB `tcp_rmem` autotuner on `:5288` by interposing `liblinux-head-unit.so`'s hardcoded 16 KB `SO_RCVBUF` lock, applied `TCP_NODELAY`, `TCP_QUICKACK`, `SO_PRIORITY=5` (802.11e WMM `AC_VI` video queue), and `IP_TOS=0x88` on both listener and accepted `:5288` sockets, and raised kernel `rmem_max`/`wmem_max` to 4 MB.
+  - Interposed `LinuxVideoSinkBase::addSupportedConfigurations` in `libAAPMediaFramework.so` to raise `max_unacked` from `3` to `8` frames so 60 FPS H.264 streaming no longer stalls on Wi-Fi `MediaAck` RTT.
+  - Enabled 5 GHz 802.11ac 80 MHz (`VHT80` / `HT40`, 433 Mbps PHY) on `wpa_supplicant` `mode=2` AP via `p2p_go_ht40=1` + `p2p_go_vht=1` (opt-out `no_vht`), expanded 5 GHz regulatory fallback across `DK GB US AU`, enabled `wl chanim_mode 0` by default (opt-out `chanim_on`), enabled `connect_after_bt=1` (1 s car-initiated `ConnectSPP`) by default, and pre-staged `aa.env` from cached `boot-ap.conf`.
+- **Linux host build support (`build/iap2-bridge/build_iap2bt.sh`, `build/iap2-bridge/build_cpaac_zig.sh`, `.gitignore` — contributed by `@GooseyTheLucy` in PR #5).**
+
 ## 2026-12-21 (Wireless Android Auto & Dual-Mode `carplay` / `aa` / `both` support — VM-verified)
 
 - **USB setup selector & offline mode switching (`install.sh`, `usb-control/payload.sh`, `templates/iap2_bridge.sh.in`):**

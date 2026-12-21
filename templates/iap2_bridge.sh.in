@@ -269,9 +269,14 @@ conf_24(){
 #   owner - the owner config as is (ap_scan=2) + country line
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
+no_vht_wanted(){ [ -f "$OM/iap2/no_vht" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done; return 1; }
 conf_5(){
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
-    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' "$(conf_24)" |
+    if ! no_vht_wanted; then
+      echo "p2p_go_ht40=1"
+      echo "p2p_go_vht=1"
+    fi
+    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
       AWK_F="$1" AWK_G="${2:-}" awk '1; /^[[:space:]]*mode=2/{print "    frequency=" ENVIRON["AWK_F"]}
                                     /^[[:space:]]*pairwise=/{ if (ENVIRON["AWK_G"] == "alt") print "    group=CCMP" }'
@@ -310,8 +315,11 @@ probe_why(){ sed -n "/===== probe $1:/,\$p" "$WPA5" | grep -E 'AP|ap_|[Ff]req|ch
 # (Re)start the AP supplicant with the chosen config ($R/ap_conf), the way wifi-up.sh does.
 ap_start(){
   c=$(cat "$R/ap_conf" 2>/dev/null); [ -f "$c" ] || c=$(conf_24)
-  for p in $(ap_pids); do kill "$p" 2>/dev/null; done
-  sleep 1
+  _old_ap=$(ap_pids)
+  if [ -n "$_old_ap" ]; then
+    for p in $_old_ap; do kill "$p" 2>/dev/null; done
+    sleep 0.5
+  fi
   ip link set wlan0 up 2>/dev/null
   /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -2
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
@@ -344,14 +352,14 @@ power_save_off(){
 
 # --- channel interference mitigation (CIM) + channel timeline -----------------------------------
 # The chip's firmware can move the AP channel on its own (wl_cfg80211_ch_switch_notify -> dmesg
-# ch_switch): every phone stall follows such a move. `chanim_mode 0` turns the mechanism off; the
-# AP frequency in the config is already fixed (no ACS). A/B switch: iap2_chanim_off (sticks) or
-# $OM/iap2/chanim_off (persistent); without it the firmware keeps deciding.
+# ch_switch): every phone stall follows such a move. `chanim_mode 0` turns the mechanism off by
+# default; the AP frequency in the config is already fixed (no ACS). Opt-out: iap2_chanim_on (stick)
+# or $OM/iap2/chanim_on (persistent) to let the firmware keep deciding.
 # Heavy diagnostics (DLT live collector, channel monitor on flash, cpaac WAV/spectral check) are
 # opt-in via $OM/iap2/diag or stick iap2_diag to avoid constant eMMC writes during normal drives.
 diag_wanted(){ [ -f "$OM/iap2/diag" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_diag" ] && return 0; done; return 1; }
 CHANMON=$R/iap2-chanmon.log
-chanim_wanted(){ [ -f "$OM/iap2/chanim_off" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_chanim_off" ] && return 0; done; return 1; }
+chanim_wanted(){ [ -f "$OM/iap2/chanim_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_chanim_on" ] && return 1; done; return 0; }
 wl_(){ "$B/iap2bt" wlcmd wlan0 "$@" 2>&1; }
 wlrep(){ sed -n "s/.*reply='\([^']*\)'.*/\1/p"; }
 chanim_apply(){
@@ -501,15 +509,15 @@ ap_up(){
     # The driver ignores `iw reg set` (run 7); its own COUNTRY command rebuilds the channel list.
     # Set it with no AP running (the driver disassociates first), then try what it allows.
     for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
-    for cc in $AP_COUNTRY GB; do   # GB = the chip's nvram default; both EU rule sets
+    for cc in $AP_COUNTRY GB US AU; do   # multi-region 5 GHz fallback (EU/UK/US/AU)
       r=$(wl COUNTRY "$cc"); R_ "  $r"
       case "$r" in *FAILED*) sleep 3; r=$(wl COUNTRY "$cc"); R_ "  retry: $r";; esac
       sleep 2
       R_ "    driver: $(country_msgs 2)"
       R_ "    5 GHz channels with $cc: $(list_5g)"
-      F5=$(pick_5g); [ -n "${F5% }" ] && { L "country $cc: 5 GHz candidates $F5"; break; }
+      F5=$(pick_5g); [ -n "${F5% }" ] && { AP_COUNTRY=$cc; L "country $cc: 5 GHz candidates $F5"; break; }
     done
-    [ -n "${F5% }" ] || L "no usable 5 GHz channel with DK/GB - staying on 2.4 GHz"
+    [ -n "${F5% }" ] || L "no usable 5 GHz channel with DK/GB/US/AU - staying on 2.4 GHz"
   fi
   ON5=""
   : > "$WPA5"
@@ -564,6 +572,7 @@ ap_finish(){
   ap_creds
   write_aa_env
   { echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6; } 2>/dev/null
+  { echo 4194304 > /proc/sys/net/core/rmem_max; echo 4194304 > /proc/sys/net/core/wmem_max; } 2>/dev/null
   R_ "--- wlan0 ---"; wpa_st >> "$LOG"; iw dev wlan0 info >> "$LOG" 2>&1; ip addr show dev wlan0 >> "$LOG" 2>&1
   for t in iptables ip6tables; do
     command -v $t >/dev/null 2>&1 || continue
@@ -579,7 +588,7 @@ dhcp_up(){
     L "DHCP: something already listens on UDP 67 - not starting ours"; return
   fi
   setsid "$B/iap2bt" dhcpd "$CONF" > "$DLOG" 2>&1 < /dev/null &
-  echo $! > "$R/dhcpd.pid"; sleep 1
+  echo $! > "$R/dhcpd.pid"; sleep 0.2
   if kill -0 "$(cat "$R/dhcpd.pid")" 2>/dev/null; then L "DHCP: our server runs on wlan0 (pid $(cat "$R/dhcpd.pid"))"
   else L "DHCP: our server FAILED: $(tail -1 "$DLOG")"; fi
 }
@@ -680,6 +689,10 @@ stage_mode(){
 }
 write_aa_env(){
   _bssid=$(tr A-F a-f < /sys/class/net/wlan0/address 2>/dev/null)
+  if [ -n "$_bssid" ] && [ "$_bssid" != "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" ]; then
+    mkdir -p "$OM/iap2" 2>/dev/null
+    printf '%s\n' "$_bssid" > "$OM/iap2/wlan0.mac" 2>/dev/null
+  fi
   _freq=$(ap_freq)
   if [ -z "$_freq" ]; then
     _ch=$(ap_chan); _ch=${_ch:-6}
@@ -698,6 +711,34 @@ EOF
   chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
   mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null
   L "AA env staged: ssid='$AP_SSID' bssid=${_bssid:-?} freq=$_freq ($R/aa.env)"
+}
+prestage_aa_env_saved(){
+  _ps_ssid=$(sed -n 's/^ssid=//p' "$CONF" 2>/dev/null | head -1)
+  _ps_psk=$(sed -n 's/^passphrase=//p' "$CONF" 2>/dev/null | head -1)
+  _ps_bssid=$(tr A-F a-f < /sys/class/net/wlan0/address 2>/dev/null)
+  [ -n "$_ps_bssid" ] || _ps_bssid=$(tr A-F a-f < "$OM/iap2/wlan0.mac" 2>/dev/null | head -1)
+  [ -n "$_ps_ssid" ] && [ -n "$_ps_psk" ] && [ -n "$_ps_bssid" ] || return 0
+  _ps_freq=$(sed -n 's/^[[:space:]]*frequency=//p' "$BOOTAP" 2>/dev/null | head -1)
+  if [ -z "$_ps_freq" ]; then
+    _ps_ch=$(sed -n 's/^channel=//p' "$CONF" 2>/dev/null | head -1); _ps_ch=${_ps_ch:-6}
+    if [ "$_ps_ch" -ge 36 ] 2>/dev/null; then _ps_freq=$((5000 + _ps_ch * 5))
+    elif [ "$_ps_ch" -eq 14 ] 2>/dev/null; then _ps_freq=2484
+    elif [ "$_ps_ch" -ge 1 ] 2>/dev/null; then _ps_freq=$((2407 + _ps_ch * 5))
+    else _ps_freq=2437; fi
+  fi
+  mkdir -p "$R" 2>/dev/null
+  cat > "$R/aa.env.tmp" <<EOF
+ssid=$_ps_ssid
+psk=$_ps_psk
+bssid=$_ps_bssid
+ip=10.42.0.1
+port=5288
+freq=$_ps_freq
+EOF
+  chmod 644 "$R/aa.env.tmp" 2>/dev/null
+  chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
+  mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null
+  L "AA env pre-staged: ssid='$_ps_ssid' bssid=$_ps_bssid freq=$_ps_freq ($R/aa.env)"
 }
 # Receiver identity the shim fills into /info, which AppProjection leaves as deviceID 00:00:00:00:00:00
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
@@ -756,7 +797,7 @@ audio_bind(){
     fi
     mv -f "$CPAAC_REAL.new" "$CPAAC_REAL"; mv -f "$A/libcpaac.so.new" "$A/libcpaac.so"
   fi
-  chmod 755 "$A" "$CPAAC_REAL" "$A/libcpaac.so"; chsmack -a '_' "$A" "$CPAAC_REAL" "$A/libcpaac.so" 2>/dev/null
+  chmod 755 "$OM" "$A" "$CPAAC_REAL" "$A/libcpaac.so"; chsmack -a '_' "$OM" "$A" "$CPAAC_REAL" "$A/libcpaac.so" 2>/dev/null
   rm -f "$R/cpaac.off" "$R/cpaac.diag"; : > "$CPAACLOG"; chmod 666 "$CPAACLOG"; chsmack -a '*' "$CPAACLOG" 2>/dev/null
   stage_mode; L "wireless mode: $WMODE ($R/mode)"
   if diag_wanted; then : > "$R/cpaac.diag"; chmod 644 "$R/cpaac.diag"; chsmack -a '*' "$R/cpaac.diag" 2>/dev/null; L "shim diagnostics: ON (cpaac.diag)"; fi
@@ -1026,6 +1067,7 @@ airplay_ports=$PORTS
 fifo=$R/rx
 state_file=$R/state
 mode=$(wireless_mode)
+connect_after_bt=1
 EOF
   [ -n "${SRCV:-}" ] && echo "source_version=$SRCV" >> "$CONF"
   chmod 600 "$CONF"
@@ -1075,11 +1117,16 @@ load_wifi(){
 ap_up_saved(){
   [ -s "$BOOTAP" ] || return 1
   if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then c=$R/5g-wpa_ap.conf; else c=$R/wpa_ap.conf; fi
-  cp "$BOOTAP" "$c"; echo "$c" > "$R/ap_conf"
+  cp "$BOOTAP" "$c"
+  if [ "$c" = "$R/5g-wpa_ap.conf" ] && ! no_vht_wanted && ! grep -q '^p2p_go_vht=1' "$c"; then
+    { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.vht" && mv -f "$c.vht" "$c"
+  fi
+  echo "$c" > "$R/ap_conf"
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done
   ip link set wlan0 up 2>>"$LOG"
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then   # the driver lists 5 GHz channels only after COUNTRY
-    sleep 1; r=$(wl COUNTRY "$AP_COUNTRY"); case "$r" in *FAILED*) sleep 2; r=$(wl COUNTRY "$AP_COUNTRY");; esac
+    _cc=$(sed -n 's/^country=//p' "$BOOTAP" | head -1); _cc=${_cc:-$AP_COUNTRY}
+    sleep 0.3; r=$(wl COUNTRY "$_cc"); case "$r" in *FAILED*) sleep 2; r=$(wl COUNTRY "$_cc");; esac
     R_ "  $r"
   fi
   ap_start >> "$LOG" 2>&1
@@ -1228,18 +1275,40 @@ append_extra_boot(){
 # from wired-only to the OEM "via an approved USB cable or wirelessly" translations (all 26 languages).
 POPUP_XML=/app/share/SystemPopup/popup/noti_popup.xml
 popup_bind(){
-  [ -f "$POPUP_XML" ] || return 0
-  grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && return 0
-  if sed -e 's/STR_CST_BTN_USB_AA_CP/STR_CST_PP_WIRE_WIRELESS_ON/g' \
-         -e 's/STR_CST_BTN_CONNECTION_AA_CP/STR_CST_PP_WIRE_WIRELESS_OFF/g' \
-         "$POPUP_XML" > "$R/noti_popup.xml" 2>/dev/null && [ -s "$R/noti_popup.xml" ]; then
-    chmod 644 "$R/noti_popup.xml"
-    chsmack -a '_' "$R/noti_popup.xml" 2>/dev/null || true
-    mount --bind "$R/noti_popup.xml" "$POPUP_XML" 2>/dev/null && L "popup UI: wireless Phone Projection text bound" || true
+  if [ -f "$POPUP_XML" ] && ! grep -q " $POPUP_XML " /proc/mounts 2>/dev/null; then
+    if sed -e 's/STR_CST_BTN_USB_AA_CP/STR_CST_PP_WIRE_WIRELESS_ON/g' \
+           -e 's/STR_CST_BTN_CONNECTION_AA_CP/STR_CST_PP_WIRE_WIRELESS_OFF/g' \
+           "$POPUP_XML" > "$R/noti_popup.xml" 2>/dev/null && [ -s "$R/noti_popup.xml" ]; then
+      chmod 644 "$R/noti_popup.xml"
+      chsmack -a '_' "$R/noti_popup.xml" 2>/dev/null || true
+      mount --bind "$R/noti_popup.xml" "$POPUP_XML" 2>/dev/null && L "popup UI: wireless Phone Projection text bound" || true
+    fi
   fi
+  for th in eco3.0 new2.0 genesis; do
+    pf="/app/share/SystemPopup/qml_$th/typeB.qml"
+    [ -f "$pf" ] || continue
+    grep -q " $pf " /proc/mounts 2>/dev/null && continue
+    out="$R/popup_typeB_$th.qml"
+    awk '
+      { print }
+      /id[[:space:]]*:[[:space:]]*textNotice/ && !done {
+        print "                textFormat: Text.StyledText"
+        done=1
+      }
+    ' "$pf" > "$out" 2>/dev/null
+    if [ -s "$out" ] && grep -q 'textFormat: Text.StyledText' "$out"; then
+      chmod 644 "$out"
+      chsmack -a '_' "$out" 2>/dev/null || true
+      mount --bind "$out" "$pf" 2>/dev/null && L "popup UI ($th): typeB.qml StyledText bound" || true
+    fi
+  done
 }
 popup_unbind(){
   grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && umount "$POPUP_XML" 2>/dev/null || true
+  for th in eco3.0 new2.0 genesis; do
+    pf="/app/share/SystemPopup/qml_$th/typeB.qml"
+    grep -q " $pf " /proc/mounts 2>/dev/null && umount "$pf" 2>/dev/null || true
+  done
 }
 
 # Wireless CarPlay device-switcher button in BluetoothHMI's Phone connection list (RAM bind-mount).
@@ -1256,24 +1325,32 @@ bt_ui_bind(){
     f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
     [ -f "$f" ] || continue
     grep -q " $f " /proc/mounts 2>/dev/null && continue
+    if [ "$th" = genesis ]; then _pre="imagePath.preIMG_btn_bt_popup_138"; else _pre="imagePath.preIMG_mess_bt_bottom"; fi
     out="$R/bt_ui_$th.qml"
-    AWK_ICN="$_icn" AWK_ICS="$_ics" awk '
+    AWK_ICN="$_icn" AWK_ICS="$_ics" AWK_PRE="$_pre" awk '
       /\/\/Icon Drag/ && !done {
         print "    //Wireless Projection Switcher (addioCable)"
         print "    General_IconButton{"
         print "        id: idIconWirelessCP"
-        print "        x: (idIconHandsfree.visible ? idIconHandsfree.x : (idIconmusic.visible ? idIconmusic.x : (imageEdit.visible ? 1016 : 1109))) - 141"
+        print "        z: 2"
+        print "        property string targetMac: (typeof address !== \"undefined\" && address !== \"\") ? address : ((typeof deviceAdr !== \"undefined\") ? deviceAdr : \"\")"
+        print "        property bool switching: false"
+        print "        x: idIconHandsfree.visible ? (idIconHandsfree.x - 141) : (idIconmusic.visible ? (idIconmusic.x - 141) : (imageEdit.visible ? 1016 : 1109))"
         print "        anchors.verticalCenter: parent.verticalCenter"
         print "        width: 129"
         print "        height: 78"
-        print "        preImagePath: imagePath.preIMG_mess_bt_bottom"
-        print "        visible: !idIconphone.visible && deviceAdr !== \"\""
+        print "        preImagePath: " ENVIRON["AWK_PRE"]
+        print "        visible: !idIconphone.visible && targetMac !== \"\""
+        print "        selected: switching"
         print "        iconN: " ENVIRON["AWK_ICN"]
         print "        iconP: " ENVIRON["AWK_ICS"]
         print "        iconS: " ENVIRON["AWK_ICS"]
+        print "        Timer { id: swResetTimer; interval: 2000; onTriggered: idIconWirelessCP.switching = false }"
         print "        onBtnClicked: {"
+        print "            switching = true;"
+        print "            swResetTimer.restart();"
         print "            var xhr = new XMLHttpRequest();"
-        print "            xhr.open(\"GET\", \"http://127.0.0.1:7099/switch?addr=\" + encodeURIComponent(deviceAdr), true);"
+        print "            xhr.open(\"GET\", \"http://127.0.0.1:7099/switch?addr=\" + encodeURIComponent(targetMac), true);"
         print "            xhr.send();"
         print "        }"
         print "    }"
@@ -1395,8 +1472,8 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   sync 2>/dev/null; exit 0
   ;;
 bootrun)   # start at boot, the rest - in the background, while the unit keeps booting
-  BOOT_CONNECT="connect_after_bt=3
-connect_early=30"
+  BOOT_CONNECT="connect_after_bt=1
+connect_early=20"
   UP=1; LOG=$BOOTLOG; : > "$BLOG"; : > "$APLOG"
   L "bootrun: waiting for vbtd and the session bus"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
@@ -1417,12 +1494,13 @@ connect_early=30"
   esac
   if [ -s "$BOOTC" ]; then
     cp "$BOOTC" "$CONF"; chmod 600 "$CONF"
-    sed -i '/^mode=/d' "$CONF" 2>/dev/null
+    sed -i '/^mode=/d; /^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null
     printf 'mode=%s\n' "$(wireless_mode)" >> "$CONF"
     # the phone connects Bluetooth but does not open iAP2 itself (cold start 2026-11-28): one
-    # car-side connect 3 s after its Bluetooth is up, and 30 s after our listen as the backstop
+    # car-side connect 1 s after its Bluetooth is up, and 20 s after our listen as the backstop
     printf '%s\n' "$BOOT_CONNECT" >> "$CONF"
     append_extra_boot
+    prestage_aa_env_saved
     start_iap2bt; BR=1; L "iap2bt started from the saved config ($(sed -n 's/^ssid=//p' "$CONF"), channel $(sed -n 's/^channel=//p' "$CONF"))"
   else
     L "no saved config yet (no good \`on\` since the install) - iap2bt starts once the AP is up"
@@ -1436,10 +1514,10 @@ connect_early=30"
   ensure_ll6
   dhcp_up
   CH=$(ap_chan); CH=${CH:-6}
-  if [ -z "$BR" ]; then write_conf; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
+  if [ -z "$BR" ]; then write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
   elif [ "$AP_SSID" != "$(sed -n 's/^ssid=//p' "$CONF")" ] || [ "$AP_PSK" != "$(sed -n 's/^passphrase=//p' "$CONF")" ]; then
     L "the AP that came up differs from the saved config - restarting iap2bt with it"
-    stop_bridge; sleep 1; write_conf; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
+    stop_bridge; sleep 1; write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
   fi
   if boot_check; then
     echo 0 > "$TRIAL"
@@ -1447,7 +1525,7 @@ connect_early=30"
     L "came up: start at boot OK (trial reset)"
     hudshim_up
     lane_send
-    ap_on_air && { sed '/^connect_early=/d; /^connect_after_bt=/d' "$CONF" > "$CONF.save" && mv "$CONF.save" "$CONF"; boot_cache_save; }
+    ap_on_air && { sed '/^connect_early=/d' "$CONF" > "$CONF.save" && mv "$CONF.save" "$CONF"; boot_cache_save; }
   else
     L "did NOT fully come up (boot $(cat "$TRIAL" 2>/dev/null) without; after 2 the next boot starts stock)"
   fi
@@ -1496,6 +1574,8 @@ on)
   stage_mode
   audio_up   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
   hudshim_up
+  popup_bind
+  bt_ui_bind
   patch_vbtd || { L "vbtd patch step failed - nothing else started"; finish FAILED "vbtd patch step failed - see iap2-bridge-on.log"; }
   restart_vbtd; smack_state
   ap_up

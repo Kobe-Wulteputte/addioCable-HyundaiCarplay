@@ -100,6 +100,10 @@ pub struct Conf {
     pub aa_ready_file: String,
     /// Active projection flag written by aawireless.c while :5288 is connected
     pub aa_active_file: String,
+    /// Control socket to tear down an active Android Auto :5288 session cleanly
+    pub aa_ctrl_sock: String,
+    /// Control socket to tear down an active CarPlay :7000 session cleanly
+    pub cp_ctrl_sock: String,
     /// Persistent MAC -> protocol cache (`ios` / `android`)
     pub phone_cache_file: String,
 }
@@ -147,6 +151,8 @@ impl std::fmt::Debug for Conf {
             .field("aa_sock", &self.aa_sock)
             .field("aa_ready_file", &self.aa_ready_file)
             .field("aa_active_file", &self.aa_active_file)
+            .field("aa_ctrl_sock", &self.aa_ctrl_sock)
+            .field("cp_ctrl_sock", &self.cp_ctrl_sock)
             .field("phone_cache_file", &self.phone_cache_file)
             .finish()
     }
@@ -227,8 +233,11 @@ impl Conf {
                 .map(|s| s.trim().parse().map_err(|_| "bad connect_early"))
                 .collect::<Result<_, _>>()?,
             connect_after_bt: match get("connect_after_bt", "").trim() {
-                "" => None,
-                s => Some(s.parse().map_err(|_| "bad connect_after_bt")?),
+                "" => Some(1),
+                s => {
+                    let n: u64 = s.parse().map_err(|_| "bad connect_after_bt")?;
+                    (n > 0).then_some(n)
+                }
             },
             state_file: get("state_file", "/run/iap2bt/state"),
             tunnel_up: get("tunnel_up", "/run/iap2bt/cptun.up"),
@@ -255,6 +264,8 @@ impl Conf {
             aa_sock: get("aa_sock", "/run/iap2bt/aa_spp.sock"),
             aa_ready_file: get("aa_ready_file", "/run/iap2bt/aa.ready"),
             aa_active_file: get("aa_active_file", "/run/iap2bt/aa.active"),
+            aa_ctrl_sock: get("aa_ctrl_sock", "/run/iap2bt/aa_ctrl.sock"),
+            cp_ctrl_sock: get("cp_ctrl_sock", "/run/iap2bt/cp_ctrl.sock"),
             phone_cache_file: get("phone_cache_file", "/rw_data/om/iap2/phones.cache"),
         })
     }
@@ -317,7 +328,8 @@ mod tests {
 
     #[test]
     fn connect_after_bt_parses() {
-        assert_eq!(load("").unwrap().connect_after_bt, None);
+        assert_eq!(load("").unwrap().connect_after_bt, Some(1));
+        assert_eq!(load("connect_after_bt=0\n").unwrap().connect_after_bt, None);
         assert_eq!(load("connect_after_bt=3\n").unwrap().connect_after_bt, Some(3));
         assert!(load("connect_after_bt=x\n").is_err());
     }
@@ -359,6 +371,8 @@ mod tests {
         assert_eq!(c.aa_sock, "/run/iap2bt/aa_spp.sock");
         assert_eq!(c.aa_ready_file, "/run/iap2bt/aa.ready");
         assert_eq!(c.aa_active_file, "/run/iap2bt/aa.active");
+        assert_eq!(c.aa_ctrl_sock, "/run/iap2bt/aa_ctrl.sock");
+        assert_eq!(c.cp_ctrl_sock, "/run/iap2bt/cp_ctrl.sock");
         assert_eq!(c.phone_cache_file, "/rw_data/om/iap2/phones.cache");
 
         // Android Auto mode

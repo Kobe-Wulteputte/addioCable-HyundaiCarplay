@@ -55,6 +55,74 @@ pub fn classify_serial_port(
     None
 }
 
+/// Classify a paired `org.bluez.Device` from its vbtd attributes (`UUIDs`, `EirUuid128`,
+/// `VendorId`, `Modalias`) so we know CarPlay vs Android Auto before dialing `ConnectSPP`.
+pub fn classify_device_attrs(
+    uuids: &[String],
+    eir_uuids: &[String],
+    vendor_id: Option<u16>,
+    modalias: Option<&str>,
+) -> Option<SppProto> {
+    let mut has_aa = false;
+    let mut has_cp = false;
+    for u in uuids.iter().chain(eir_uuids.iter()) {
+        let lc = u.to_ascii_lowercase();
+        if lc.contains(AA_HU_UUID_LC) || lc.contains(AA_PHONE_UUID_LC) {
+            has_aa = true;
+        }
+        if lc.contains(IAP_SERVER_UUID_LC)
+            || lc.contains(IAP_CLIENT_UUID_LC)
+            || lc.contains(CARPLAY_UUID_LC)
+        {
+            has_cp = true;
+        }
+    }
+    if has_cp && !has_aa {
+        return Some(SppProto::CarPlay);
+    }
+    if has_aa && !has_cp {
+        return Some(SppProto::AndroidAuto);
+    }
+    // Apple Bluetooth SIG Company ID (0x004C) and Apple USB Vendor ID (0x05AC)
+    if matches!(vendor_id, Some(0x004C | 0x05AC)) {
+        return Some(SppProto::CarPlay);
+    }
+    if let Some(m) = modalias {
+        let lc = m.to_ascii_lowercase();
+        if lc.contains("v004c") || lc.contains("v05ac") {
+            return Some(SppProto::CarPlay);
+        }
+    }
+    None
+}
+
+/// Ask an active projection shim (`aawireless.so` or `libcpaac.so`) to tear down its active TCP
+/// session via its Unix control socket (`DISCONNECT\n` -> `OK\n`). Returns `true` if acknowledged.
+pub async fn request_ctrl_disconnect(sock_path: &str, label: &str) -> bool {
+    if sock_path.is_empty() {
+        return false;
+    }
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(400), UnixStream::connect(sock_path)).await
+    else {
+        return false;
+    };
+    let io_res = tokio::time::timeout(Duration::from_millis(800), async {
+        stream.write_all(b"DISCONNECT\n").await?;
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).await?;
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf[..n]).into_owned())
+    })
+    .await;
+    if let Ok(Ok(reply)) = io_res {
+        if reply.contains("OK") {
+            crate::log!("switch: {label} active session torn down via {sock_path}");
+            return true;
+        }
+    }
+    false
+}
+
 /// Classify raw initial RFCOMM payload bytes as CarPlay (iAP2) or Android Auto (WPP).
 pub fn classify_bytes(data: &[u8]) -> Option<SppProto> {
     if data.starts_with(&[0xFF, 0x55]) || data.windows(IAP2_DETECT.len()).any(|w| w == IAP2_DETECT) {
@@ -539,5 +607,57 @@ mod tests {
         assert!(line.contains("WifiInfoResponse"), "line={line}");
         assert!(!line.contains("SuperSecret"), "WPP TX log must never leak PSK: {line}");
         assert!(!line.contains("5375706572"), "WPP TX log must never hex-dump PSK: {line}");
+    }
+
+    #[test]
+    fn classify_device_attrs_detects_apple_and_android_auto() {
+        let hfp = vec!["0000111e-0000-1000-8000-00805f9b34fb".to_string()];
+        // Apple Bluetooth SIG Company ID 0x004C
+        assert_eq!(classify_device_attrs(&hfp, &[], Some(0x004C), None), Some(SppProto::CarPlay));
+        // Apple USB Vendor ID 0x05AC
+        assert_eq!(classify_device_attrs(&hfp, &[], Some(0x05AC), None), Some(SppProto::CarPlay));
+        // Apple modalias
+        assert_eq!(
+            classify_device_attrs(&hfp, &[], None, Some("bluetooth:v004Cp6F01d0100")),
+            Some(SppProto::CarPlay)
+        );
+        assert_eq!(
+            classify_device_attrs(&hfp, &[], None, Some("usb:v05ACp12A8d0100")),
+            Some(SppProto::CarPlay)
+        );
+        // iAP2 UUID in EIR
+        assert_eq!(
+            classify_device_attrs(&hfp, &["00000000-DECA-FADE-DECA-DEAFDECACAFE".to_string()], None, None),
+            Some(SppProto::CarPlay)
+        );
+        // Android Auto UUID
+        assert_eq!(
+            classify_device_attrs(&["669A0C20-0008-F4BD-E611-CB52007AE14D".to_string()], &[], Some(0x00E0), None),
+            Some(SppProto::AndroidAuto)
+        );
+        // Neutral HFP/A2DP UUIDs only -> None
+        assert_eq!(classify_device_attrs(&hfp, &[], Some(0x00E0), Some("bluetooth:v00E0p1234")), None);
+    }
+
+    #[tokio::test]
+    async fn request_ctrl_disconnect_handshakes_and_handles_missing_socket() {
+        let missing = std::env::temp_dir().join(format!("iap2bt-missing-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(!request_ctrl_disconnect(missing.to_str().unwrap(), "Test").await);
+
+        let sock_path = std::env::temp_dir().join(format!("iap2bt-ctrl-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind ctrl sock");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 32];
+            let n = s.read(&mut buf).await.expect("read");
+            assert_eq!(&buf[..n], b"DISCONNECT\n");
+            s.write_all(b"OK\n").await.expect("write");
+        });
+
+        assert!(request_ctrl_disconnect(sock_path.to_str().unwrap(), "Android Auto").await);
+        srv.await.expect("server task");
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

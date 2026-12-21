@@ -31,10 +31,13 @@
  *   -DCPAAC_IAP2_LOG_MAX=N       Max /tmp/iAp2Socket frames to hex-log (default 2000).
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -48,6 +51,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 #include <opus.h>
@@ -845,6 +849,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 			L("tunnel: wired session %p - leaving iAP2 to USB", session);
 			return 0;
 		}
+		(void)aaw_force_disconnect();
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
 		pthread_mutex_unlock(&g_sess_mu);
@@ -993,6 +998,7 @@ typedef int32_t (*OpenFn)(const uint8_t *key, const uint8_t *nonce, const void *
 			  const void *ct, size_t ct_len, void *pt, const uint8_t *tag);
 struct ds { int lfd; unsigned gen; uint8_t key[32]; };
 static volatile unsigned g_ds_gen;
+static int g_ds_cfd = -1;
 static unsigned long g_ds_in;
 
 static void ds_packages(unsigned char *plain, size_t *have)
@@ -1039,6 +1045,7 @@ static void *ds_thread(void *arg)
 			break;
 		}
 		if (d->gen != g_ds_gen) { close(cfd); break; }
+		__atomic_store_n(&g_ds_cfd, cfd, __ATOMIC_RELEASE);
 		L("iAP data stream: phone connected");
 		size_t have = 0, phave = 0;
 		uint64_t ctr = 0;
@@ -1067,6 +1074,10 @@ static void *ds_thread(void *arg)
 			memmove(sealed, sealed + off, have - off);
 			have -= off;
 			ds_packages(plain, &phave);
+		}
+		{
+			int expected = cfd;
+			__atomic_compare_exchange_n(&g_ds_cfd, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 		}
 		close(cfd);
 		L("iAP data stream: connection closed (%llu frames)", (unsigned long long)ctr);
@@ -2631,8 +2642,12 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 				if (real_fd >= 0) close(real_fd);
 				if (np_fd >= 0) close(np_fd);
 			}
-			__atomic_store_n(&g_iap2_fd, fd, __ATOMIC_RELEASE);
-			L("iap2sock: connect fd=%d", fd);
+			int rc = real(fd, addr, len);
+			if (rc == 0) {
+				__atomic_store_n(&g_iap2_fd, fd, __ATOMIC_RELEASE);
+				L("iap2sock: connect fd=%d", fd);
+			}
+			return rc;
 		}
 	}
 	return real(fd, addr, len);
@@ -2766,6 +2781,51 @@ EXPORT int snd_pcm_hw_params_set_rate_resample(snd_pcm_t *pcm, void *params, uns
 }
 #endif /* CPAAC_ALSA_WRITE_HOOKS */
 
+static void *cp_ctrl_thread(void *arg)
+{
+	(void)arg;
+	unlink(CPAAC_CTRL_SOCK);
+	int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (sfd < 0) {
+		L("cp_ctrl: socket failed (errno=%d)", errno);
+		return NULL;
+	}
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", CPAAC_CTRL_SOCK);
+	if (bind(sfd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(sfd, 4) != 0) {
+		L("cp_ctrl: bind/listen %s failed (errno=%d)", CPAAC_CTRL_SOCK, errno);
+		close(sfd);
+		return NULL;
+	}
+	(void)chmod(CPAAC_CTRL_SOCK, 0666);
+	(void)setxattr(CPAAC_CTRL_SOCK, "security.SMACK64", "*", 1, 0);
+	(void)fsetxattr(sfd, "security.SMACK64IPIN", "*", 1, 0);
+	(void)fsetxattr(sfd, "security.SMACK64IPOUT", "@", 1, 0);
+	L("cp_ctrl: listening on %s", CPAAC_CTRL_SOCK);
+	for (;;) {
+		int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+		if (cfd < 0) {
+			if (errno == EINTR) continue;
+			usleep(50000);
+			continue;
+		}
+		char cmd[64] = "";
+		struct pollfd pf = { cfd, POLLIN, 0 };
+		if (poll(&pf, 1, 200) > 0) {
+			ssize_t r = read(cfd, cmd, sizeof cmd - 1);
+			if (r > 0) cmd[r] = '\0';
+		}
+		if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
+			(void)cpaac_teardown_wireless_session();
+		}
+		(void)!write(cfd, "OK\n", 3);
+		close(cfd);
+	}
+	return NULL;
+}
+
 __attribute__((constructor)) static void hello(void)
 {
 	char exe[256] = "";
@@ -2786,6 +2846,17 @@ __attribute__((constructor)) static void hello(void)
 				L("tunnel: notified bridge of fresh AppProjection start (pid %d)", (int)getpid());
 			close(fd);
 		}
+		static const char suffix[] = "/AppProjection";
+		size_t elen = strlen(exe), slen = sizeof suffix - 1;
+		if (elen >= slen && strcmp(exe + elen - slen, suffix) == 0) {
+			pthread_t tid;
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			if (pthread_create(&tid, &attr, cp_ctrl_thread, NULL) != 0)
+				L("cp_ctrl: pthread_create failed (errno=%d)", errno);
+			pthread_attr_destroy(&attr);
+		}
 	}
 	load_srcvers();
 	if (g_srcvers[0]) L("receiver version for the phone: %s (/info, RTSP Server header)", g_srcvers);
@@ -2798,4 +2869,102 @@ int cpaac_carplay_session_active(void)
 	int active = g_session != NULL;
 	pthread_mutex_unlock(&g_sess_mu);
 	return active;
+}
+
+int cpaac_teardown_wireless_session(void)
+{
+	pthread_mutex_lock(&g_sess_mu);
+	void *sess = g_session;
+	pthread_mutex_unlock(&g_sess_mu);
+
+	int sess_is_wl = (sess != NULL) ? session_is_wireless(sess) : 0;
+	if (sess != NULL && !sess_is_wl) {
+		L("teardown: wired CarPlay session %p active - leaving untouched", sess);
+		return 0;
+	}
+
+	__atomic_add_fetch(&g_ds_gen, 1u, __ATOMIC_ACQ_REL);
+	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
+	if (ds_cfd >= 0) {
+		(void)shutdown(ds_cfd, SHUT_RDWR);
+	}
+
+	unsigned int wlan0_idx = if_nametoindex("wlan0");
+	int shut_count = 0;
+	DIR *dir = opendir("/proc/self/fd");
+	if (dir) {
+		int dir_fd = dirfd(dir);
+		struct dirent *ent;
+		while ((ent = readdir(dir)) != NULL) {
+			if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+			char *end = NULL;
+			long v = strtol(ent->d_name, &end, 10);
+			if (!end || *end != '\0' || v < 3 || v == dir_fd) continue;
+			int fd = (int)v;
+
+			struct sockaddr_storage local, peer;
+			socklen_t llen = sizeof local, plen = sizeof peer;
+			if (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) continue;
+			if (local.ss_family != AF_INET && local.ss_family != AF_INET6) continue;
+			int stype = 0;
+			socklen_t slen = sizeof stype;
+			if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) continue;
+
+			uint16_t lport = 0;
+			if (local.ss_family == AF_INET)
+				lport = ntohs(((struct sockaddr_in *)&local)->sin_port);
+			else
+				lport = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+			if (lport != 7000) continue;
+
+			if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) continue;
+
+			int is_wl_peer = 0;
+			if (peer.ss_family == AF_INET) {
+				uint32_t ip = ntohl(((struct sockaddr_in *)&peer)->sin_addr.s_addr);
+				if ((ip >> 24) == 127) continue;
+				if ((ip & 0xFFFFFF00u) == 0x0A2A0000u || sess_is_wl) is_wl_peer = 1;
+			} else if (peer.ss_family == AF_INET6) {
+				const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&peer;
+				const uint8_t *b = s6->sin6_addr.s6_addr;
+				if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) continue;
+				if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+					if (b[12] == 127) continue;
+					if ((b[12] == 10 && b[13] == 42 && b[14] == 0) || sess_is_wl) is_wl_peer = 1;
+				} else if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+					if ((wlan0_idx != 0 && s6->sin6_scope_id == wlan0_idx) || sess_is_wl)
+						is_wl_peer = 1;
+				} else if (sess_is_wl) {
+					is_wl_peer = 1;
+				}
+			}
+			if (is_wl_peer) {
+				if (shutdown(fd, SHUT_RDWR) == 0) shut_count++;
+			}
+		}
+		closedir(dir);
+	}
+
+	if (sess == NULL && ds_cfd < 0 && shut_count == 0) {
+		return 0;
+	}
+
+	for (int w = 0; w < 25 && cpaac_carplay_session_active(); w++) {
+		usleep(20000);
+	}
+
+	int forced_clear = 0;
+	pthread_mutex_lock(&g_sess_mu);
+	if (g_session != NULL) {
+		g_session = NULL;
+		forced_clear = 1;
+	}
+	pthread_mutex_unlock(&g_sess_mu);
+	if (forced_clear) {
+		tun_send(3, NULL, 0);
+	}
+
+	L("teardown: shut down %d :7000 socket(s) (ds_cfd=%d), session %s",
+	  shut_count, ds_cfd, forced_clear ? "force-cleared" : "cleared cleanly");
+	return 1;
 }

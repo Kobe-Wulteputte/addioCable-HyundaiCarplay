@@ -9,10 +9,13 @@
  *     cleanly when the session ends or times out.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -22,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,9 +41,13 @@
 
 #define AAW_BUF_SIZE    4096
 
-/* ---- Global state for QTimer interposer ---- */
+/* ---- Global state for QTimer / TCP / VideoSink interposers ---- */
 static int g_aaw_want_capture = 0;
+static int g_aaw_hooks_active = 0;
+static int g_aa_tcp_fd = -1;
 static void *g_caap_ctrl = NULL;
+static pthread_t g_aaw_tid;
+static int g_aaw_tid_valid = 0;
 
 /* ---- GCC std::__cxx11::basic_string<char> ABI (32 bytes) ---- */
 typedef struct {
@@ -91,6 +99,7 @@ typedef void (*SetWifiSvcFn)(void *, unsigned char);
 typedef void (*CloseTcpConnFn)(void *, unsigned char);
 typedef int (*GetDevTypeFn)(void *);
 typedef void (*ClearDlmFn)(void *, const CxxString *, unsigned char);
+typedef void (*ReqByeByeFn)(void *, int);
 typedef void *(*CxxStrReplaceFn)(CxxString *, size_t, size_t, const char *, size_t);
 typedef void (*CxxDeleteFn)(void *);
 
@@ -105,6 +114,7 @@ typedef struct {
 	CloseTcpConnFn close_tcp_conn;
 	GetDevTypeFn get_dev_type;
 	ClearDlmFn clear_dlm;
+	ReqByeByeFn req_byebye;
 	InvokeMethodFn invoke_method;
 	CxxStrReplaceFn cxx_str_replace;
 	CxxDeleteFn cxx_delete;
@@ -168,6 +178,7 @@ static void write_status_file(const char *path, const char *content)
 	}
 	close(fd);
 	(void)chmod(path, 0644);
+	(void)setxattr(path, "security.SMACK64", "*", 1, 0);
 }
 
 static void cxx_str_init(const AawSyms *syms, CxxString *s, const char *cstr)
@@ -303,6 +314,77 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 	unlink(AAW_ACTIVE_FILE);
 }
 
+static int force_teardown_aa(const AawSyms *syms, void *aa_main,
+			     int *rfcomm_fd, int *pty_m, char *pty_path, size_t pty_path_cap,
+			     int *was_established, double *handover_deadline_ms,
+			     FwdBuf *pty_to_bt, FwdBuf *bt_to_pty)
+{
+	int est = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
+	int tracked_fd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
+	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0) {
+		unlink(AAW_ACTIVE_FILE);
+		return 0;
+	}
+
+	cpaac_log_ext("aaw: force_teardown_aa (est=%d was_est=%d pty=%d rfcomm=%d tcp_fd=%d)",
+		      est, *was_established, *pty_m, *rfcomm_fd, tracked_fd);
+
+	if (est && syms->req_byebye) {
+		syms->req_byebye(aa_main, 2 /* DEVICE_SWITCH */);
+		for (int w = 0; w < 6; w++) {
+			usleep(20000);
+			if (!syms->is_aap_est || !syms->is_aap_est(aa_main)) {
+				est = 0;
+				break;
+			}
+		}
+	}
+
+	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
+	if (tfd >= 0) {
+		struct sockaddr_storage local, peer;
+		socklen_t llen = sizeof(local), plen = sizeof(peer);
+		int stype = 0;
+		socklen_t slen = sizeof(stype);
+		if (getsockname(tfd, (struct sockaddr *)&local, &llen) == 0 &&
+		    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+		    getsockopt(tfd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+		    stype == SOCK_STREAM &&
+		    getpeername(tfd, (struct sockaddr *)&peer, &plen) == 0) {
+			(void)shutdown(tfd, SHUT_RDWR);
+		}
+	}
+
+	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
+	if (dm && syms->close_tcp_conn &&
+	    (est || *was_established || (syms->get_dev_type && syms->get_dev_type(dm) != 2))) {
+		syms->close_tcp_conn(dm, 1);
+	}
+
+	char saved_path[128] = "";
+	if (pty_path && pty_path[0] != '\0') {
+		snprintf(saved_path, sizeof(saved_path), "%s", pty_path);
+	}
+
+	teardown_pty(syms, aa_main, rfcomm_fd, pty_m, pty_path, pty_path_cap,
+		     was_established, handover_deadline_ms, pty_to_bt, bt_to_pty);
+
+	if (dm && syms->clear_dlm && saved_path[0] != '\0') {
+		CxxString path_cxx;
+		cxx_str_init(syms, &path_cxx, saved_path);
+		syms->clear_dlm(dm, &path_cxx, 0);
+		cxx_str_destroy(syms, &path_cxx);
+	}
+
+	if (syms->is_aap_est) {
+		for (int w = 0; w < 20 && syms->is_aap_est(aa_main) != 0; w++) {
+			usleep(20000);
+		}
+	}
+	unlink(AAW_ACTIVE_FILE);
+	return 1;
+}
+
 static int open_raw_pty(char *slave_path, size_t slave_cap)
 {
 	int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -341,6 +423,168 @@ static int flush_buf(int fd, FwdBuf *fb)
 	fb->off = 0;
 	fb->len = 0;
 	return 0;
+}
+
+/* ---- setsockopt / accept / accept4 interposers: unleash 6 MB Linux TCP autotuning + WMM AC_VI QoS ---- */
+typedef int (*SetsockoptFn)(int, int, int, const void *, socklen_t);
+
+static SetsockoptFn real_setsockopt_fn(void)
+{
+	static SetsockoptFn real = NULL;
+	SetsockoptFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetsockoptFn)dlsym(RTLD_NEXT, "setsockopt");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+static void apply_aa_tcp_tuning(SetsockoptFn fn, int fd, int family)
+{
+	int one = 1;
+	(void)fn(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+	(void)fn(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+	int prio = 5;
+	(void)fn(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
+	int tos = 0x88;
+	if (family == AF_INET6) {
+		(void)fn(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos));
+	} else {
+		(void)fn(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+	}
+}
+
+static void tune_accepted_aa_client(int cfd)
+{
+	if (cfd < 0 || !__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) ||
+	    access(AAW_OFF_FLAG, F_OK) == 0) {
+		return;
+	}
+	int saved_errno = errno;
+	struct sockaddr_storage local;
+	socklen_t llen = sizeof(local);
+	if (getsockname(cfd, (struct sockaddr *)&local, &llen) == 0 &&
+	    (local.ss_family == AF_INET || local.ss_family == AF_INET6)) {
+		uint16_t lport = (local.ss_family == AF_INET)
+			? ntohs(((struct sockaddr_in *)&local)->sin_port)
+			: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+		if (lport == 5288) {
+			SetsockoptFn fn = real_setsockopt_fn();
+			if (fn) apply_aa_tcp_tuning(fn, cfd, local.ss_family);
+			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
+			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
+		}
+	}
+	errno = saved_errno;
+}
+
+__attribute__((visibility("default")))
+int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
+{
+	SetsockoptFn fn = real_setsockopt_fn();
+	if (!fn) {
+		errno = ENOSYS;
+		return -1;
+	}
+
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    level == SOL_SOCKET && optname == SO_RCVBUF &&
+	    optval && optlen >= (socklen_t)sizeof(int) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
+		int req = *(const int *)optval;
+		if (req > 0 && req < 262144) {
+			struct sockaddr_storage local;
+			socklen_t llen = sizeof(local);
+			int stype = 0;
+			socklen_t slen = sizeof(stype);
+			if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
+			    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+			    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+			    stype == SOCK_STREAM) {
+				struct sockaddr_storage peer;
+				socklen_t plen = sizeof(peer);
+				int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
+				uint16_t lport = (local.ss_family == AF_INET)
+					? ntohs(((struct sockaddr_in *)&local)->sin_port)
+					: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+				if (is_client && lport == 5288) {
+					__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+				}
+				apply_aa_tcp_tuning(fn, fd, local.ss_family);
+				cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
+					      fd, req, is_client);
+				return 0;
+			}
+		}
+	}
+
+	return fn(fd, level, optname, optval, optlen);
+}
+
+__attribute__((visibility("default")))
+int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
+{
+	typedef int (*AcceptFn)(int, struct sockaddr *, socklen_t *);
+	static AcceptFn real = NULL;
+	AcceptFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (AcceptFn)dlsym(RTLD_NEXT, "accept");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) {
+		errno = ENOSYS;
+		return -1;
+	}
+	int cfd = fn(sockfd, addr, addrlen);
+	if (cfd >= 0) tune_accepted_aa_client(cfd);
+	return cfd;
+}
+
+__attribute__((visibility("default")))
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+{
+	typedef int (*Accept4Fn)(int, struct sockaddr *, socklen_t *, int);
+	static Accept4Fn real = NULL;
+	Accept4Fn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (Accept4Fn)dlsym(RTLD_NEXT, "accept4");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) {
+		errno = ENOSYS;
+		return -1;
+	}
+	int cfd = fn(sockfd, addr, addrlen, flags);
+	if (cfd >= 0) tune_accepted_aa_client(cfd);
+	return cfd;
+}
+
+/* ---- LinuxVideoSinkBase::addSupportedConfigurations PLT interposer ---- */
+__attribute__((visibility("default")))
+void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE(
+	void *self, int max_unacked, const void *screens)
+{
+	typedef void (*AddSupCfgFn)(void *, int, const void *);
+	static AddSupCfgFn real = NULL;
+	AddSupCfgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (AddSupCfgFn)dlsym(RTLD_NEXT,
+			"_ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return;
+
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0 &&
+	    max_unacked > 0 && max_unacked < 8) {
+		cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 8 for 60 FPS Wi-Fi streaming", max_unacked);
+		max_unacked = 8;
+	}
+	fn(self, max_unacked, screens);
 }
 
 /* ---- Qt5 QTimer::QTimer(QObject *parent) interposer ---- */
@@ -397,6 +641,7 @@ static void *aaw_thread(void *arg)
 	syms.close_tcp_conn  = (CloseTcpConnFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager18closeTcpConnectionEb");
 	syms.get_dev_type    = (GetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13getDeviceTypeEv");
 	syms.clear_dlm       = (ClearDlmFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager22clearDeviceListManagerERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
+	syms.req_byebye      = (ReqByeByeFn)dlsym(RTLD_DEFAULT, "_ZN16CAndroidAutoMain20requestByeByeMessageEi");
 	syms.invoke_method   = (InvokeMethodFn)dlsym(RTLD_DEFAULT, "_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
 	syms.cxx_str_replace = (CxxStrReplaceFn)dlsym(RTLD_DEFAULT, "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm");
 	syms.cxx_delete      = (CxxDeleteFn)dlsym(RTLD_DEFAULT, "_ZdlPv");
@@ -412,7 +657,7 @@ static void *aaw_thread(void *arg)
 	void *aa_main = NULL;
 	int invoke_count = 0;
 	double first_invoke_ms = 0.0;
-	for (int i = 0; i < 300; i++) {
+	for (int i = 0; i < 1200; i++) {
 		aa_main = *syms.p_aa_main;
 		if (aa_main) break;
 
@@ -421,7 +666,7 @@ static void *aaw_thread(void *arg)
 			double now = aaw_mono_ms();
 			if (invoke_count == 0 || (invoke_count == 1 && (now - first_invoke_ms) >= 3000.0)) {
 				if (invoke_count == 0) {
-					usleep(300000); /* let CAAPCtrl::CAAPCtrl() finish & QCoreApplication::exec() start */
+					usleep(40000); /* let CAAPCtrl::CAAPCtrl() finish & QCoreApplication::exec() start */
 				}
 				QGenArg z = { NULL, NULL };
 				unsigned char ok = syms.invoke_method(
@@ -433,7 +678,7 @@ static void *aaw_thread(void *arg)
 				invoke_count++;
 			}
 		}
-		usleep(100000);
+		usleep(25000);
 	}
 
 	if (!aa_main) {
@@ -462,10 +707,32 @@ static void *aaw_thread(void *arg)
 		return NULL;
 	}
 	(void)chmod(AAW_SOCK_PATH, 0666);
+	(void)setxattr(AAW_SOCK_PATH, "security.SMACK64", "*", 1, 0);
+	(void)fsetxattr(srv_fd, "security.SMACK64IPIN", "*", 1, 0);
+	(void)fsetxattr(srv_fd, "security.SMACK64IPOUT", "@", 1, 0);
 	if (listen(srv_fd, 4) != 0) {
 		cpaac_log_ext("aaw: listen(%s) failed: errno=%d", AAW_SOCK_PATH, errno);
 		close(srv_fd);
 		return NULL;
+	}
+
+	unlink(AAW_CTRL_SOCK);
+	int ctrl_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (ctrl_fd >= 0) {
+		struct sockaddr_un csa;
+		memset(&csa, 0, sizeof(csa));
+		csa.sun_family = AF_UNIX;
+		snprintf(csa.sun_path, sizeof(csa.sun_path), "%s", AAW_CTRL_SOCK);
+		if (bind(ctrl_fd, (struct sockaddr *)&csa, sizeof(csa)) == 0 && listen(ctrl_fd, 4) == 0) {
+			(void)chmod(AAW_CTRL_SOCK, 0666);
+			(void)setxattr(AAW_CTRL_SOCK, "security.SMACK64", "*", 1, 0);
+			(void)fsetxattr(ctrl_fd, "security.SMACK64IPIN", "*", 1, 0);
+			(void)fsetxattr(ctrl_fd, "security.SMACK64IPOUT", "@", 1, 0);
+		} else {
+			cpaac_log_ext("aaw: ctrl socket %s setup failed: errno=%d", AAW_CTRL_SOCK, errno);
+			close(ctrl_fd);
+			ctrl_fd = -1;
+		}
 	}
 
 	char ready_buf[64];
@@ -481,15 +748,21 @@ static void *aaw_thread(void *arg)
 	FwdBuf bt_to_pty = { {0}, 0, 0 };
 
 	for (;;) {
-		struct pollfd pfds[3];
+		struct pollfd pfds[4];
 		int nfds = 0;
-		int idx_srv = -1, idx_rf = -1, idx_pty = -1;
+		int idx_srv = -1, idx_ctrl = -1, idx_rf = -1, idx_pty = -1;
 
 		idx_srv = nfds++;
 		pfds[idx_srv].fd = srv_fd;
 		pfds[idx_srv].events = POLLIN;
 		pfds[idx_srv].revents = 0;
 
+		if (ctrl_fd >= 0) {
+			idx_ctrl = nfds++;
+			pfds[idx_ctrl].fd = ctrl_fd;
+			pfds[idx_ctrl].events = POLLIN;
+			pfds[idx_ctrl].revents = 0;
+		}
 		if (rfcomm_fd >= 0) {
 			idx_rf = nfds++;
 			pfds[idx_rf].fd = rfcomm_fd;
@@ -503,13 +776,36 @@ static void *aaw_thread(void *arg)
 			pfds[idx_pty].revents = 0;
 		}
 
-		int pr = poll(pfds, (nfds_t)nfds, 500);
+		int pr = poll(pfds, (nfds_t)nfds, pty_m >= 0 ? 100 : 500);
 		if (pr < 0 && errno == EINTR) continue;
+
+		/* 0. Handle control socket (AAW_CTRL_SOCK) commands */
+		if (pr > 0 && idx_ctrl >= 0 && (pfds[idx_ctrl].revents & POLLIN)) {
+			int cfd = accept4(ctrl_fd, NULL, NULL, SOCK_CLOEXEC);
+			if (cfd >= 0) {
+				char cmd[64] = "";
+				struct pollfd cp = { cfd, POLLIN, 0 };
+				if (poll(&cp, 1, 200) > 0) {
+					ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
+					if (n > 0) cmd[n] = '\0';
+				}
+				if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
+					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+								&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+				}
+				(void)!write(cfd, "OK\n", 3);
+				close(cfd);
+			}
+			continue;
+		}
 
 		/* 1. Accept new RFCOMM bridge connection from iap2bt */
 		if (pr > 0 && idx_srv >= 0 && (pfds[idx_srv].revents & POLLIN)) {
 			int cfd = accept4(srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 			if (cfd >= 0) {
+				/* Tear down any active Wireless CarPlay session before starting AA */
+				(void)cpaac_teardown_wireless_session();
+
 				/* Open the new PTY before tearing down the old one so devpts allocates
 				 * a distinct /dev/pts/N and never collides with an old deviceId entry. */
 				char new_path[128] = "";
@@ -517,10 +813,11 @@ static void *aaw_thread(void *arg)
 				if (new_pty < 0) {
 					close(cfd);
 				} else {
-					if (pty_m >= 0 || rfcomm_fd >= 0) {
-						cpaac_log_ext("aaw: new RFCOMM connection - resetting previous PTY");
-						teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
-							     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+					if (pty_m >= 0 || rfcomm_fd >= 0 ||
+					    (syms.is_aap_est && syms.is_aap_est(aa_main) != 0)) {
+						cpaac_log_ext("aaw: new RFCOMM connection - tearing down previous AA session");
+						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 					}
 
 					rfcomm_fd = cfd;
@@ -534,8 +831,8 @@ static void *aaw_thread(void *arg)
 					AaEnv env;
 					read_aa_env(&env);
 					if (!env.ssid[0] || !env.psk[0] || !env.bssid[0]) {
-						for (int w = 0; w < 75; w++) {
-							usleep(200000);
+						for (int w = 0; w < 375; w++) {
+							usleep(40000);
 							read_aa_env(&env);
 							if (env.ssid[0] && env.psk[0] && env.bssid[0]) break;
 						}
@@ -555,8 +852,8 @@ static void *aaw_thread(void *arg)
 					if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
 
 					if (dm && syms.get_dev_type && syms.is_aap_est) {
-						for (int w = 0; w < 30 && syms.get_dev_type(dm) == 1 && !syms.is_aap_est(aa_main); w++) {
-							usleep(100000);
+						for (int w = 0; w < 50 && syms.get_dev_type(dm) == 1 && !syms.is_aap_est(aa_main); w++) {
+							usleep(20000);
 						}
 					}
 
@@ -689,6 +986,35 @@ static void *aaw_thread(void *arg)
 	return NULL;
 }
 
+int aaw_force_disconnect(void)
+{
+	if (!__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) return 0;
+	if (__atomic_load_n(&g_aaw_tid_valid, __ATOMIC_ACQUIRE) &&
+	    pthread_equal(pthread_self(), g_aaw_tid)) {
+		return 0;
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return 0;
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", AAW_CTRL_SOCK);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(fd);
+		return 0;
+	}
+	(void)!write(fd, "DISCONNECT\n", 11);
+	struct pollfd pf = { fd, POLLIN, 0 };
+	int ok = 0;
+	if (poll(&pf, 1, 600) > 0) {
+		char reply[16] = "";
+		ssize_t n = read(fd, reply, sizeof(reply) - 1);
+		if (n > 0 && strncmp(reply, "OK", 2) == 0) ok = 1;
+	}
+	close(fd);
+	return ok;
+}
+
 void aaw_init(const char *exe)
 {
 	if (!exe) return;
@@ -706,14 +1032,18 @@ void aaw_init(const char *exe)
 	if (read_small_file(AAW_MODE_FILE, mode, sizeof(mode)) != 0) return;
 	if (strcmp(mode, "aa") != 0 && strcmp(mode, "both") != 0) return;
 
+	__atomic_store_n(&g_aaw_hooks_active, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_aaw_want_capture, 1, __ATOMIC_RELEASE);
-	cpaac_log_ext("aaw: mode=%s - armed CAAPCtrl capture and starting controller thread", mode);
+	cpaac_log_ext("aaw: mode=%s - armed CAAPCtrl capture, TCP/VideoSink hooks, and starting controller thread", mode);
 
 	pthread_t tid;
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-	if (pthread_create(&tid, &attr, aaw_thread, NULL) != 0) {
+	if (pthread_create(&tid, &attr, aaw_thread, NULL) == 0) {
+		g_aaw_tid = tid;
+		__atomic_store_n(&g_aaw_tid_valid, 1, __ATOMIC_RELEASE);
+	} else {
 		cpaac_log_ext("aaw: pthread_create failed: errno=%d", errno);
 	}
 	pthread_attr_destroy(&attr);
