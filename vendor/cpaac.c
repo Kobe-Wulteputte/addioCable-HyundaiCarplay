@@ -77,6 +77,8 @@
 #ifndef CPAAC_RUNDIR
 #define CPAAC_RUNDIR "/run/iap2bt"
 #endif
+#include "aawireless.h"
+#define MODE_FILE CPAAC_RUNDIR "/mode"
 #define OFF_FLAG CPAAC_RUNDIR "/cpaac.off"
 #define DIAG_FLAG CPAAC_RUNDIR "/cpaac.diag"
 #define LOG_FILE CPAAC_RUNDIR "/cpaac.log"
@@ -116,16 +118,13 @@ static double mono_ms(void)
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
-static void L(const char *f, ...)
+static void Lv(const char *f, va_list ap)
 {
 	char b[512];
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	int n = snprintf(b, sizeof b, "[%5ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
-	va_list ap;
-	va_start(ap, f);
 	n += vsnprintf(b + n, sizeof b - n - 1, f, ap);
-	va_end(ap);
 	if (n > (int)sizeof b - 2) n = sizeof b - 2;
 	b[n++] = '\n';
 	pthread_mutex_lock(&g_log_mu);
@@ -147,7 +146,37 @@ static void L(const char *f, ...)
 	pthread_mutex_unlock(&g_log_mu);
 }
 
-static int disabled(void) { return access(OFF_FLAG, F_OK) == 0; }
+static void L(const char *f, ...)
+{
+	va_list ap;
+	va_start(ap, f);
+	Lv(f, ap);
+	va_end(ap);
+}
+
+void cpaac_log_ext(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	Lv(fmt, ap);
+	va_end(ap);
+}
+
+static int is_aa_only_mode(void)
+{
+	int fd = open(MODE_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char buf[32];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	buf[n] = '\0';
+	while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+		buf[--n] = '\0';
+	return strcmp(buf, "aa") == 0;
+}
+
+static int disabled(void) { return access(OFF_FLAG, F_OK) == 0 || is_aa_only_mode(); }
 static int diag_enabled(void) { return access(DIAG_FLAG, F_OK) == 0; }
 
 /* key=value lines in a run-dir config file (space/tab/CR trimmed); 1 and *out when found */
@@ -193,7 +222,7 @@ static void hot_cfg_get(int *off, long *frames, long *smooth_ms, long *delay_ema
 	double now = mono_ms();
 	pthread_mutex_lock(&g_cfg.mu);
 	if (!g_cfg.init || (now - g_cfg.last_ms) >= 1000.0) {
-		g_cfg.off = access(OFF_FLAG, F_OK) == 0;
+		g_cfg.off = (access(OFF_FLAG, F_OK) == 0) || is_aa_only_mode();
 		long fm = FRAMES_DEFAULT;
 		if (conf_get(SMOOTH_CONF, "frames", &fm) && fm == 0) fm = 0;
 		g_cfg.frames = fm;
@@ -2742,7 +2771,9 @@ __attribute__((constructor)) static void hello(void)
 	char exe[256] = "";
 	ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
 	if (n > 0) exe[n] = 0;
-	L("cpaac loaded into pid %d (%s)%s", (int)getpid(), exe, disabled() ? " - DISABLED by " OFF_FLAG : "");
+	L("cpaac loaded into pid %d (%s)%s", (int)getpid(), exe,
+	  access(OFF_FLAG, F_OK) == 0 ? " - DISABLED by " OFF_FLAG
+	                              : (is_aa_only_mode() ? " - CarPlay hooks off (mode=aa)" : ""));
 	if (!disabled()) {
 		verbose_airplay_logs();
 		/* If AppProjection crashed and was relaunched mid-session while iap2bt is still running,
@@ -2758,4 +2789,13 @@ __attribute__((constructor)) static void hello(void)
 	}
 	load_srcvers();
 	if (g_srcvers[0]) L("receiver version for the phone: %s (/info, RTSP Server header)", g_srcvers);
+	aaw_init(exe);
+}
+
+int cpaac_carplay_session_active(void)
+{
+	pthread_mutex_lock(&g_sess_mu);
+	int active = g_session != NULL;
+	pthread_mutex_unlock(&g_sess_mu);
+	return active;
 }

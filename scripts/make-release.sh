@@ -26,7 +26,7 @@ if [ -n "$(find "$IAP_SHARE/src" "$IAP_SHARE/Cargo.toml" -newer "$B/iap2bt" 2>/d
 	stale_reasons+=("iap2bt is older than Rust sources")
 fi
 if [ -s "$B/libcpaac.so" ]; then
-	for s in "$D/vendor/cpaac.c" "$D/build/iap2-bridge/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh"; do
+	for s in "$D/vendor/cpaac.c" "$D/vendor/aawireless.c" "$D/vendor/aawireless.h" "$D/build/iap2-bridge/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh"; do
 		if [ -s "$s" ] && [ "$s" -nt "$B/libcpaac.so" ]; then
 			stale_reasons+=("libcpaac.so is older than $(basename "$s")")
 			break

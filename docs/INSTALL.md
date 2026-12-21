@@ -30,17 +30,26 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
 ## Install
 
 1. Plug the stick into the Mac: `./install.sh /Volumes/<STICK>`.
-   It copies the bundle, backs up the existing `payload.sh`, and arms the `deploy` marker.
+   - Interactively choose **1) Apple CarPlay only**, **2) Android Auto only**, or **3) Both Apple CarPlay & Android Auto** (default), or pass `--carplay`, `--aa`, `--both`, or `--mode <carplay|aa|both>` directly.
+   - It copies the bundle, backs up the existing `payload.sh`, and arms `deploy` + `mode-<choice>` at the stick root (keeping `SHA256SUMS` intact).
 2. Engine/accessory on, head unit fully started. Insert the stick.
    The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
    `libCarPlayAppFramework.so` hashes (`260128` or `260820`), and the Broadcom Wi-Fi radio. If
    anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
-3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart`, then
-   reboots. Remove the stick while it reboots.
-4. Pair the iPhone once over Bluetooth ("Ioniq 6"); it receives the AP credentials and starts
-   CarPlay. The AP is `IONIQ6-CarPlay`; its PSK is in `iap2/iap2_bridge.sh` (keep it secret).
-5. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
-   `/rw_data/om/iap2-bridge-boot.log` show the milestones (shim, patched vbtd, AP, `iap2bt`).
+3. Supported unit: the deploy installs `/rw_data/om/iap2/*` (including `/rw_data/om/iap2/mode.conf`),
+   the boot unit and `autostart`, then reboots. Remove the stick while it reboots.
+4. Pair your phone once over Bluetooth:
+   - **iPhone (CarPlay):** receives the 5 GHz AP credentials via iAP2 and starts Wireless CarPlay.
+   - **Android (Android Auto):** with Wireless Android Auto enabled in Android Auto settings, receives
+     the 5 GHz AP credentials via Bluetooth WPP and starts Wireless Android Auto.
+   - The AP is `IONIQ6-CarPlay` (or `Inster-CarPlay` on Hyundai Inster); its PSK is in
+     `iap2/iap2_bridge.sh` (keep it secret).
+5. **Switch modes later (offline):** run `./install.sh --carplay|--aa|--both /Volumes/<STICK>` or
+   create an empty `mode-carplay`, `mode-aa`, or `mode-both` file at the root of the stick and
+   insert it in the car (updates `/rw_data/om/iap2/mode.conf` and reboots).
+6. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
+   `/rw_data/om/iap2-bridge-boot.log` show the milestones (wireless mode, shim, patched vbtd, AP,
+   `iap2bt`).
 
 ## Logs
 

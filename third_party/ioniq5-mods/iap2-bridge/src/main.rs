@@ -12,6 +12,7 @@
 //! LIVI's iAP2 link + accessory state machine -> replies via vbtd's D-Bus SerialPort.SendData.
 //! Everything is logged to stdout with a monotonic timestamp; the car script captures it.
 
+mod aa;
 mod conf;
 mod dhcpd;
 mod ev;
@@ -351,6 +352,8 @@ async fn connect_spp_clean(
     conn: &Connection,
     dev: &vbtd::Obj,
     uuid: &str,
+    service_name: &str,
+    cleanup_uuids: &[&str],
     rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
     chan_tx: &watch::Sender<Option<u16>>,
     known_ports: &mut Vec<String>,
@@ -358,35 +361,41 @@ async fn connect_spp_clean(
     let prefix = format!("{}/", dev.path);
     if serial_ports(conn).await.iter().any(|p| p.starts_with(&prefix)) {
         log!("stale SerialPort under {} - disconnecting before ConnectSPP", dev.path);
-        disconnect_spp_on(conn, dev, uuid).await;
+        for cu in cleanup_uuids {
+            disconnect_spp_on(conn, dev, cu).await;
+        }
         wait_spp_closed(conn, &dev.path, Duration::from_millis(2000)).await;
         drain_stale_rx(rec_rx, chan_tx, known_ports, &prefix);
     }
-    let r = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, "iAP2")).await;
+    let r = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, service_name)).await;
     if matches!(r, Ok(6)) {
-        log!("ConnectSPP({uuid}) on {} returned Ok(6) (already connected) - forcing DisconnectSPP + retry", dev.path);
-        disconnect_spp_on(conn, dev, uuid).await;
+        log!("ConnectSPP({uuid}, {service_name}) on {} returned Ok(6) (already connected) - forcing DisconnectSPP + retry", dev.path);
+        for cu in cleanup_uuids {
+            disconnect_spp_on(conn, dev, cu).await;
+        }
         wait_spp_closed(conn, &dev.path, Duration::from_millis(2000)).await;
         drain_stale_rx(rec_rx, chan_tx, known_ports, &prefix);
-        let r2 = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, "iAP2")).await;
-        log!("ConnectSPP({uuid}) retry on {}: {r2:?}", dev.path);
+        let r2 = vbtd::call_i32(conn, dev, "ConnectSPP", &(uuid, service_name)).await;
+        log!("ConnectSPP({uuid}, {service_name}) retry on {}: {r2:?}", dev.path);
         return r2;
     }
-    log!("ConnectSPP({uuid}) on {}: {r:?}", dev.path);
+    log!("ConnectSPP({uuid}, {service_name}) on {}: {r:?}", dev.path);
     r
 }
 
-/// Car-side iAP2 connection: ConnectSPP(phone UUID) on every vbtd Device object.
+/// Car-side SPP connection: ConnectSPP on every vbtd Device object.
 async fn connect_phone(
     conn: &Connection,
     uuid: &str,
+    service_name: &str,
+    cleanup_uuids: &[&str],
     rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
     chan_tx: &watch::Sender<Option<u16>>,
     known_ports: &mut Vec<String>,
 ) {
     let Some(pid) = vbtd::vbtd_pid() else { return };
     for d in vbtd::discover(conn, pid).await.iter().filter(|o| o.has("ConnectSPP")) {
-        let _ = connect_spp_clean(conn, d, uuid, rec_rx, chan_tx, known_ports).await;
+        let _ = connect_spp_clean(conn, d, uuid, service_name, cleanup_uuids, rec_rx, chan_tx, known_ports).await;
     }
 }
 
@@ -398,6 +407,46 @@ async fn serial_ports(conn: &Connection) -> Vec<String> {
         .filter(|o| o.has("SendData"))
         .map(|o| o.path)
         .collect()
+}
+
+/// Inspect newly-appeared `SerialPort` objects on D-Bus to classify CarPlay vs Android Auto
+/// and extract the phone's Bluetooth MAC for `PhoneCache`.
+async fn inspect_new_serial_port(
+    conn: &Connection,
+    known_ports: &[String],
+) -> Vec<(String, Option<aa::SppProto>, Option<String>)> {
+    let Some(pid) = vbtd::vbtd_pid() else { return Vec::new() };
+    let objs = vbtd::discover(conn, pid).await;
+    let mut out = Vec::new();
+    for o in objs.into_iter().filter(|o| o.has("SendData") && !known_ports.contains(&o.path)) {
+        let svc = if o.has("getServiceNameAttribute") {
+            vbtd::attr(conn, &o, "getServiceNameAttribute").await
+        } else {
+            None
+        };
+        let local = if o.has("getLocalUUIDAttribute") {
+            vbtd::attr(conn, &o, "getLocalUUIDAttribute").await
+        } else {
+            None
+        };
+        let remote = if o.has("getRemoteUUIDAttribute") {
+            vbtd::attr(conn, &o, "getRemoteUUIDAttribute").await
+        } else {
+            None
+        };
+        let dev_attr = if o.has("getDeviceAttribute") {
+            vbtd::attr(conn, &o, "getDeviceAttribute").await
+        } else {
+            None
+        };
+        let proto = aa::classify_serial_port(svc.as_deref(), local.as_deref(), remote.as_deref());
+        let mac = dev_attr
+            .as_deref()
+            .and_then(aa::extract_mac)
+            .or_else(|| aa::extract_mac(&o.path));
+        out.push((o.path, proto, mac));
+    }
+    out
 }
 
 /// Our replies go to the TX thread the vbtd patch starts (D-Bus SerialPort.SendData is useless in
@@ -633,7 +682,12 @@ async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str
 
 async fn run(c: conf::Conf) {
     state("start");
-    let auth = SharedCoprocessor::new(open_mfi(&c));
+    let auth = if c.mode.has_carplay() {
+        SharedCoprocessor::new(open_mfi(&c))
+    } else {
+        log!("MFi: skipped (mode=aa)");
+        SharedCoprocessor::new(Box::new(NoCoprocessor))
+    };
 
     let id = identity(&c);
     log!("identity: name={:?} bt_mac={} (from {}) ssid={:?}", id.name, hex(&id.bt_mac, 6),
@@ -704,12 +758,17 @@ async fn run(c: conf::Conf) {
     }
     // one try now (the receiver may not be up yet at boot); the main loop keeps retrying without holding up advertising
     let mut last_rx_err = String::new();
-    let mut have_receiver = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
-    if !have_receiver {
-        state("receiver_info_pending");
-    }
-    log!("CarPlayStartSession will say: port={} device_id={:?} pk_len={} srcvers={}",
-         cp.airplay_port, cp.device_id, cp.public_key.len(), cp.source_version);
+    let mut have_receiver = if c.mode.has_carplay() {
+        let ok = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
+        if !ok {
+            state("receiver_info_pending");
+        }
+        log!("CarPlayStartSession will say: port={} device_id={:?} pk_len={} srcvers={}",
+             cp.airplay_port, cp.device_id, cp.public_key.len(), cp.source_version);
+        ok
+    } else {
+        true
+    };
 
     let (rec_tx, mut rec_rx) = mpsc::unbounded_channel();
     if let Err(e) = fifo::spawn(&c.fifo, rec_tx) {
@@ -717,13 +776,27 @@ async fn run(c: conf::Conf) {
         state("fifo_fail");
         return;
     }
-    log!("reading {} - waiting for the iPhone", c.fifo);
+    log!("reading {} - waiting for phone (mode={:?})", c.fifo, c.mode);
     state("waiting_for_phone");
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<BringupEvent>(64);
     let (end_tx, mut end_rx) = mpsc::unbounded_channel::<u64>();
+    let (aa_end_tx, mut aa_end_rx) = mpsc::unbounded_channel::<aa::SessionEnd>();
     let mut session: Option<Sess> = None;
+    let mut aa_sess: Option<aa::Session> = None;
     let mut sid = 0u64;
+    let mut aid = 0u64;
+    let mut aa_was_active = false;
+    let mut aa_poll_ticks = 0u8;
+    let mut phone_cache = aa::PhoneCache::load(&c.phone_cache_file);
+    let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
+    let mut active_bt_mac: Option<String> = None;
+    let mut pending_uipc_ch: Option<(u16, Instant)> = None;
+    let cleanup_uuids: Vec<&str> = match c.mode {
+        conf::WirelessMode::CarPlay => vec![c.phone_uuid.as_str()],
+        conf::WirelessMode::AndroidAuto => vec![c.aa_phone_uuid.as_str()],
+        conf::WirelessMode::Both => vec![c.phone_uuid.as_str(), c.aa_phone_uuid.as_str()],
+    };
     // A dead link while the phone is still connected would otherwise meet mid-stream bytes (run 5:
     // "peer does not speak iAP2" over and over). So a session started on an OLD connection is
     // gated: it sends the detect marker and drops input until the phone's own marker comes back.
@@ -781,7 +854,11 @@ async fn run(c: conf::Conf) {
         .parent()
         .map(|p| p.join("cpnp.down").to_string_lossy().into_owned())
         .unwrap_or_else(|| "/run/iap2bt/cpnp.down".to_string());
-    let np = nowplaying::Bridge::open(&np_path);
+    let np = if c.mode.has_carplay() {
+        nowplaying::Bridge::open(&np_path)
+    } else {
+        nowplaying::Bridge::open("")
+    };
     let start = |why: &str, cp: &CpConfig, sid: u64, gated: bool| -> Sess {
         log!("starting iAP2 session #{sid} ({why}){}", if gated { " - gated until the phone's detect marker" } else { "" });
         state(if gated { "session_resync" } else { "session_start" });
@@ -844,16 +921,18 @@ async fn run(c: conf::Conf) {
     let (tun_tx, mut tun_rx) = mpsc::unbounded_channel::<tunnel::Up>();
     let (tev_tx, mut tev_rx) = mpsc::channel::<BringupEvent>(64);
     let mut tun_down: Option<mpsc::Sender<Vec<u8>>> = None;
-    if std::path::Path::new(&c.tunnel_up).exists() && std::path::Path::new(&c.tunnel_down).exists() {
-        match (tunnel::spawn_reader(&c.tunnel_up, tun_tx), tunnel::spawn_writer(&c.tunnel_down)) {
-            (Ok(()), Ok(down)) => {
-                log!("tunnel: iAP2 inside the CarPlay session via {} / {}", c.tunnel_up, c.tunnel_down);
-                tun_down = Some(down);
+    if c.mode.has_carplay() {
+        if std::path::Path::new(&c.tunnel_up).exists() && std::path::Path::new(&c.tunnel_down).exists() {
+            match (tunnel::spawn_reader(&c.tunnel_up, tun_tx), tunnel::spawn_writer(&c.tunnel_down)) {
+                (Ok(()), Ok(down)) => {
+                    log!("tunnel: iAP2 inside the CarPlay session via {} / {}", c.tunnel_up, c.tunnel_down);
+                    tun_down = Some(down);
+                }
+                (r, w) => log!("tunnel: FIFOs unusable ({:?} / {:?}) - off", r.err(), w.err()),
             }
-            (r, w) => log!("tunnel: FIFOs unusable ({:?} / {:?}) - off", r.err(), w.err()),
+        } else {
+            log!("tunnel: no FIFOs ({}) - off", c.tunnel_up);
         }
-    } else {
-        log!("tunnel: no FIFOs ({}) - off", c.tunnel_up);
     }
     let mut tun: Option<WriteHalf<DuplexStream>> = None;
     let mut tun_n = 0u64;
@@ -865,12 +944,18 @@ async fn run(c: conf::Conf) {
     spawn_switch_server(switch_tx);
 
     loop {
-        let bt_idle = tun.is_none() && session.as_ref().is_none_or(|s| s.gated && s.ch.is_none());
+        let bt_idle = tun.is_none()
+            && aa_sess.is_none()
+            && !aa_was_active
+            && pending_uipc_ch.is_none()
+            && session.as_ref().is_none_or(|s| s.gated && s.ch.is_none());
         if !bt_idle {
             bt_watch.cancel_pending();
         }
-        let bt_armed = bt_watch.is_enabled(sid, tun_n);
+        let bt_armed = bt_watch.is_enabled(sid + aid, tun_n);
         let bt_due = bt_watch.pending_at();
+        let pending_deadline = pending_uipc_ch
+            .map(|(_, at)| tokio::time::Instant::from_std(at + Duration::from_millis(250)));
         let sess_deadline = if tun.is_none() {
             session.as_ref().map(|s| {
                 let limit = if s.start_sent {
@@ -895,27 +980,94 @@ async fn run(c: conf::Conf) {
                                  rec.layer_specific, rec.offset);
                             let _ = chan_tx.send(Some(rec.layer_specific));
                             bt_watch.cancel_pending();
-                            // a new RFCOMM connection: a session that already carried data (or a
-                            // dead-link resync) belongs to the old one. An ungated session without
-                            // data yet was started by this connection's SerialPort object, which can
-                            // show up a moment before this marker (run 6).
-                            if session.as_ref().is_some_and(|s| s.ch.is_some() || s.gated) {
-                                if let Some(mut old) = session.take() {
-                                    log!("new connection while session #{} runs - closing it", old.sid);
-                                    let _ = old.wr.shutdown().await;
+                            pending_uipc_ch = None;
+
+                            let proto = match c.mode {
+                                conf::WirelessMode::CarPlay => Some(aa::SppProto::CarPlay),
+                                conf::WirelessMode::AndroidAuto => Some(aa::SppProto::AndroidAuto),
+                                conf::WirelessMode::Both => {
+                                    // 1. Ground-truth D-Bus SerialPort UUID / ServiceName first
+                                    let mut inspected = inspect_new_serial_port(&conn, &known_ports).await;
+                                    if inspected.is_empty() {
+                                        tokio::time::sleep(Duration::from_millis(60)).await;
+                                        inspected = inspect_new_serial_port(&conn, &known_ports).await;
+                                    }
+                                    let mut found = None;
+                                    for (path, p, mac) in inspected {
+                                        if !known_ports.contains(&path) {
+                                            known_ports.push(path);
+                                        }
+                                        if let Some(m) = &mac {
+                                            active_bt_mac = Some(m.clone());
+                                        }
+                                        if let Some(p) = p {
+                                            if let Some(m) = mac {
+                                                phone_cache.record(&m, p);
+                                            }
+                                            if found.is_none() {
+                                                found = Some(p);
+                                            }
+                                        }
+                                    }
+                                    // 2. Fallback to recent outbound ConnectSPP only if SerialPort had no classification
+                                    //    (NEVER record into phone_cache from speculative last_outbound!)
+                                    if found.is_some() {
+                                        found
+                                    } else if let Some((p, mac, at)) = last_outbound.as_ref() {
+                                        if at.elapsed() < Duration::from_secs(8) {
+                                            if let Some(m) = mac {
+                                                active_bt_mac = Some(m.clone());
+                                            }
+                                            Some(*p)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 }
-                                // start the new one now: the phone waits for us to speak first, and its
-                                // SerialPort object keeps the old path, so the port poll never sees it
-                                // as new (run 17: reconnect after CarPlay, no session, no CarPlay pop-up)
-                                sid += 1;
-                                session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
-                            } else if let Some(s) = &session {
-                                log!("channel opened for session #{} (no data yet) - keeping it", s.sid);
-                            } else {
-                                // walk-away / post-CarPlay reconnect when session is None and vbtd
-                                // kept the old SerialPort path (so ports_tick cannot treat it as fresh)
-                                sid += 1;
-                                session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
+                            };
+
+                            match proto {
+                                Some(aa::SppProto::AndroidAuto) => {
+                                    if let Some(old) = aa_sess.take() {
+                                        old.close();
+                                    }
+                                    if let Some(mut old) = session.take() {
+                                        let _ = old.wr.shutdown().await;
+                                    }
+                                    aid += 1;
+                                    state("aa_wpp_start");
+                                    aa_sess = Some(aa::Session::spawn(
+                                        aid,
+                                        rec.layer_specific,
+                                        c.aa_sock.clone(),
+                                        c.tx_fifo.clone(),
+                                        aa_end_tx.clone(),
+                                    ));
+                                }
+                                Some(aa::SppProto::CarPlay) => {
+                                    if let Some(old) = aa_sess.take() {
+                                        old.close();
+                                    }
+                                    if session.as_ref().is_some_and(|s| s.ch.is_some() || s.gated) {
+                                        if let Some(mut old) = session.take() {
+                                            log!("new connection while session #{} runs - closing it", old.sid);
+                                            let _ = old.wr.shutdown().await;
+                                        }
+                                        sid += 1;
+                                        session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
+                                    } else if let Some(s) = &session {
+                                        log!("channel opened for session #{} (no data yet) - keeping it", s.sid);
+                                    } else {
+                                        sid += 1;
+                                        session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
+                                    }
+                                }
+                                None => {
+                                    log!("Both mode: deferring session start on ch={} (awaiting first bytes or SerialPort)", rec.layer_specific);
+                                    pending_uipc_ch = Some((rec.layer_specific, Instant::now()));
+                                }
                             }
                             fresh_conn = false;
                             resyncs = 0;
@@ -937,11 +1089,72 @@ async fn run(c: conf::Conf) {
                     state(&format!("tap_event {}", rec.event));
                     continue;
                 }
-                log!("RX ch={} ls=0x{:04x} ev={} len={} {}", rec.channel, rec.layer_specific,
-                     rec.event, rec.data.len(), hex(&rec.data, 48));
                 if chan_rx.borrow().is_none() {
                     let _ = chan_tx.send(Some(rec.layer_specific));
                 }
+
+                // Route to active Android Auto WPP session if channel matches
+                if let Some(aa) = aa_sess.as_ref() {
+                    if rec.layer_specific == aa.uipc_ch {
+                        aa.send_rx(rec.data);
+                        continue;
+                    }
+                }
+
+                // Resolve deferred Both-mode channel on first RX bytes
+                if let Some((pch, _)) = pending_uipc_ch {
+                    if rec.layer_specific == pch {
+                        if let Some(proto) = aa::classify_bytes(&rec.data) {
+                            pending_uipc_ch = None;
+                            if let Some(m) = active_bt_mac.as_deref() {
+                                phone_cache.record(m, proto);
+                            }
+                            match proto {
+                                aa::SppProto::AndroidAuto => {
+                                    if let Some(mut old) = session.take() {
+                                        let _ = old.wr.shutdown().await;
+                                    }
+                                    aid += 1;
+                                    state("aa_wpp_start");
+                                    let s = aa::Session::spawn(
+                                        aid,
+                                        rec.layer_specific,
+                                        c.aa_sock.clone(),
+                                        c.tx_fifo.clone(),
+                                        aa_end_tx.clone(),
+                                    );
+                                    s.send_rx(rec.data);
+                                    aa_sess = Some(s);
+                                    continue;
+                                }
+                                aa::SppProto::CarPlay => {
+                                    sid += 1;
+                                    session = Some(start(&format!("classified iAP2 on channel {pch}"), &cp, sid, false));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !c.mode.has_carplay() {
+                    if aa_sess.is_none() {
+                        aid += 1;
+                        state("aa_wpp_start");
+                        let s = aa::Session::spawn(
+                            aid,
+                            rec.layer_specific,
+                            c.aa_sock.clone(),
+                            c.tx_fifo.clone(),
+                            aa_end_tx.clone(),
+                        );
+                        s.send_rx(rec.data);
+                        aa_sess = Some(s);
+                    }
+                    continue;
+                }
+
+                log!("RX ch={} ls=0x{:04x} ev={} len={} {}", rec.channel, rec.layer_specific,
+                     rec.event, rec.data.len(), hex(&rec.data, 48));
                 let marker = find(&rec.data, &DETECT_MARKER);
                 if session.is_none() {
                     if marker.is_some() || fresh_conn {
@@ -1082,6 +1295,9 @@ async fn run(c: conf::Conf) {
                 }
                 if matches!(ev, BringupEvent::Identified) {
                     resyncs = 0;
+                    if let Some(m) = active_bt_mac.as_deref() {
+                        phone_cache.record(m, aa::SppProto::CarPlay);
+                    }
                 }
                 if matches!(ev, BringupEvent::CarPlayStartSent { .. }) {
                     if let Some(s) = session.as_mut() {
@@ -1130,20 +1346,88 @@ async fn run(c: conf::Conf) {
                 }
                 log!("ready for a new connection");
             }
+            Some(end) = aa_end_rx.recv() => {
+                if aa_sess.as_ref().is_none_or(|s| s.aid != end.aid) {
+                    continue;
+                }
+                aa_sess = None;
+                log!("AA WPP session #{} ended (handover_sent={})", end.aid, end.handover_sent);
+                if end.handover_sent {
+                    if let Some(m) = active_bt_mac.as_deref() {
+                        phone_cache.record(m, aa::SppProto::AndroidAuto);
+                    }
+                }
+                if !aa_was_active {
+                    if end.handover_sent {
+                        log!("AA WPP handover sent - waiting up to {HANDOVER_WAIT_SECS} s for Wi-Fi :5288");
+                        bt_watch.on_cooldown(Instant::now(), HANDOVER_WAIT_SECS);
+                    } else {
+                        bt_watch.on_bringup_failed(Instant::now());
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(pending_deadline.unwrap_or_else(tokio::time::Instant::now)), if pending_deadline.is_some() => {
+                if let Some((pch, _)) = pending_uipc_ch.take() {
+                    let inspected = inspect_new_serial_port(&conn, &known_ports).await;
+                    let mut found = None;
+                    for (path, p, mac) in inspected {
+                        if !known_ports.contains(&path) {
+                            known_ports.push(path);
+                        }
+                        if let Some(p) = p {
+                            if let Some(m) = mac {
+                                phone_cache.record(&m, p);
+                            }
+                            if found.is_none() {
+                                found = Some(p);
+                            }
+                        }
+                    }
+                    let chosen = match found {
+                        Some(p) => p,
+                        None => {
+                            if c.mode.has_carplay() && receiver_ready(&c.airplay_ports, &c.shim_identity).await {
+                                aa::SppProto::CarPlay
+                            } else {
+                                aa::SppProto::AndroidAuto
+                            }
+                        }
+                    };
+                    log!("Both mode: 250 ms silence on ch={pch} -> starting {chosen:?}");
+                    match chosen {
+                        aa::SppProto::CarPlay => {
+                            sid += 1;
+                            session = Some(start(&format!("deferred fallback on channel {pch}"), &cp, sid, false));
+                        }
+                        aa::SppProto::AndroidAuto => {
+                            aid += 1;
+                            state("aa_wpp_start");
+                            aa_sess = Some(aa::Session::spawn(
+                                aid,
+                                pch,
+                                c.aa_sock.clone(),
+                                c.tx_fifo.clone(),
+                                aa_end_tx.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
             Some(target_addr) = switch_rx.recv() => {
-                log!("switch: UI requested wireless CarPlay on {target_addr}");
+                log!("switch: UI requested wireless projection on {target_addr}");
                 if let Some(pid) = vbtd::vbtd_pid() {
                     let mut matched = None;
                     for d in vbtd::discover(&conn, pid).await.into_iter().filter(|o| o.has("ConnectSPP")) {
                         if let Some(addr) = vbtd::attr(&conn, &d, "getAddressAttribute").await {
                             if mac_eq(&addr, &target_addr) {
-                                matched = Some(d);
+                                matched = Some((d, addr));
                                 break;
                             }
                         }
                     }
-                    if let Some(d) = matched {
+                    if let Some((d, addr)) = matched {
                         bt_watch.cancel_pending();
+                        pending_uipc_ch = None;
                         if let Some(mut old_tun) = tun.take() {
                             log!("switch: closing active/stale Wi-Fi tunnel before switching to {}", d.path);
                             let _ = old_tun.shutdown().await;
@@ -1152,11 +1436,47 @@ async fn run(c: conf::Conf) {
                             log!("switch: closing BT session #{} before switching to {}", old.sid, d.path);
                             let _ = old.wr.shutdown().await;
                         }
+                        if let Some(old_aa) = aa_sess.take() {
+                            log!("switch: closing AA WPP session #{} before switching to {}", old_aa.aid, d.path);
+                            old_aa.close();
+                        }
                         np.reset();
                         resyncs = 0;
                         dropped_idle = 0;
                         state("ui_switch");
-                        let _ = connect_spp_clean(&conn, &d, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+
+                        let mac = aa::extract_mac(&addr).or_else(|| aa::extract_mac(&d.path));
+                        let cached = mac.as_deref().and_then(|m| phone_cache.get(m));
+                        let cp_ready = c.mode.has_carplay()
+                            && ap_on_air().is_some()
+                            && iface_has_ll6(&c.wifi_iface)
+                            && receiver_ready(&c.airplay_ports, &c.shim_identity).await;
+                        let aa_is_ready = c.mode.has_aa()
+                            && ap_on_air().is_some()
+                            && aa::aa_ready(&c.aa_ready_file, &c.aa_sock);
+
+                        match (c.mode, cached) {
+                            (conf::WirelessMode::CarPlay, _) | (conf::WirelessMode::Both, Some(aa::SppProto::CarPlay)) => {
+                                last_outbound = Some((aa::SppProto::CarPlay, mac, Instant::now()));
+                                let _ = connect_spp_clean(&conn, &d, &c.phone_uuid, "iAP2", &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                            }
+                            (conf::WirelessMode::AndroidAuto, _) | (conf::WirelessMode::Both, Some(aa::SppProto::AndroidAuto)) => {
+                                last_outbound = Some((aa::SppProto::AndroidAuto, mac, Instant::now()));
+                                let _ = connect_spp_clean(&conn, &d, &c.aa_phone_uuid, "Android Auto", &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                            }
+                            (conf::WirelessMode::Both, None) => {
+                                let mut tried_cp_ok = false;
+                                if cp_ready {
+                                    last_outbound = Some((aa::SppProto::CarPlay, mac.clone(), Instant::now()));
+                                    let r = connect_spp_clean(&conn, &d, &c.phone_uuid, "iAP2", &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                                    tried_cp_ok = matches!(r, Ok(0));
+                                }
+                                if !tried_cp_ok && aa_is_ready {
+                                    last_outbound = Some((aa::SppProto::AndroidAuto, mac, Instant::now()));
+                                    let _ = connect_spp_clean(&conn, &d, &c.aa_phone_uuid, "Android Auto", &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                                }
+                            }
+                        }
                     } else {
                         log!("switch: no paired vbtd device matched {target_addr}");
                     }
@@ -1164,7 +1484,25 @@ async fn run(c: conf::Conf) {
                     log!("switch: vbtd not running");
                 }
             }
-            _ = hud_tick.tick() => hud.tick(),
+            _ = hud_tick.tick() => {
+                hud.tick();
+                if c.mode.has_aa() {
+                    aa_poll_ticks = aa_poll_ticks.wrapping_add(1);
+                    if aa_poll_ticks % 5 == 0 {
+                        let active = aa::aa_active(&c.aa_active_file);
+                        if active && !aa_was_active {
+                            log!("Android Auto wireless projection active (:5288)");
+                            state("aa_projection_active");
+                            bt_watch.on_tunnel_start();
+                        } else if !active && aa_was_active {
+                            log!("Android Auto wireless projection ended");
+                            state("aa_projection_ended");
+                            bt_watch.on_tunnel_end(Instant::now());
+                        }
+                        aa_was_active = active;
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(sess_deadline.unwrap_or_else(tokio::time::Instant::now)), if sess_deadline.is_some() => {
                 if tun.is_none() {
                     if let Some(mut old) = session.take() {
@@ -1180,18 +1518,54 @@ async fn run(c: conf::Conf) {
             }
             // Background D-Bus / receiver polling runs ONLY while completely idle (no BT session and
             // no Wi-Fi tunnel) so D-Bus introspection can never starve incoming iAP2 packets or HUD ticks.
-            _ = ports_tick.tick(), if session.is_none() && tun.is_none() => {
-                let now = serial_ports(&conn).await;
-                let fresh: Vec<_> = now.iter().filter(|p| !known_ports.contains(p)).cloned().collect();
-                if !fresh.is_empty() {
-                    log!("new SPP connection object(s): {fresh:?}");
+            _ = ports_tick.tick(), if session.is_none() && tun.is_none() && aa_sess.is_none() && !aa_was_active => {
+                let inspected = inspect_new_serial_port(&conn, &known_ports).await;
+                if !inspected.is_empty() {
+                    log!("new SPP connection object(s): {:?}", inspected.iter().map(|(p, _, _)| p).collect::<Vec<_>>());
                     state("spp_connected");
-                    sid += 1;
+                    let mut chosen = None;
+                    for (path, proto, mac) in &inspected {
+                        if !known_ports.contains(path) {
+                            known_ports.push(path.clone());
+                        }
+                        if let Some(p) = proto {
+                            if let Some(m) = mac {
+                                phone_cache.record(m, *p);
+                            }
+                            if chosen.is_none() {
+                                chosen = Some(*p);
+                            }
+                        }
+                    }
+                    let chosen = chosen.unwrap_or(match c.mode {
+                        conf::WirelessMode::AndroidAuto => aa::SppProto::AndroidAuto,
+                        _ => aa::SppProto::CarPlay,
+                    });
                     fresh_conn = false;
                     bt_watch.cancel_pending();
-                    session = Some(start(&format!("new SerialPort {fresh:?}"), &cp, sid, false));
+                    match chosen {
+                        aa::SppProto::CarPlay if c.mode.has_carplay() => {
+                            sid += 1;
+                            session = Some(start(&format!("new SerialPort {:?}", inspected[0].0), &cp, sid, false));
+                        }
+                        aa::SppProto::AndroidAuto if c.mode.has_aa() => {
+                            if let Some(ch) = *chan_rx.borrow() {
+                                aid += 1;
+                                state("aa_wpp_start");
+                                aa_sess = Some(aa::Session::spawn(
+                                    aid,
+                                    ch,
+                                    c.aa_sock.clone(),
+                                    c.tx_fifo.clone(),
+                                    aa_end_tx.clone(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    known_ports = serial_ports(&conn).await;
                 }
-                known_ports = now;
             }
             _ = bt_poll.tick(), if bt_armed && bt_idle && bt_due.is_none() => {
                 if !bt_poll_slow && listened.elapsed() > Duration::from_secs(120) {
@@ -1218,9 +1592,9 @@ async fn run(c: conf::Conf) {
                     states.push((d, vbtd::attr_bool(&conn, d, "getConnectedAttribute").await));
                 }
                 let now = Instant::now();
-                if let Some((fire_at, d)) = bt_watch.observe(now, bt_idle, sid, tun_n, &states) {
+                if let Some((fire_at, d)) = bt_watch.observe(now, bt_idle, sid + aid, tun_n, &states) {
                     let n = fire_at.saturating_duration_since(now).as_secs();
-                    log!("phone Bluetooth connected ({}) {:.1} s after ListenSPP - car-side ConnectSPP in {n} s unless it opens iAP2 first",
+                    log!("phone Bluetooth connected ({}) {:.1} s after ListenSPP - car-side ConnectSPP in {n} s unless it opens SPP first",
                          d.path, listened.elapsed().as_secs_f32());
                     state("phone_bt_connected");
                 }
@@ -1229,15 +1603,51 @@ async fn run(c: conf::Conf) {
                 if let Some(due) = bt_due {
                     let now = Instant::now().max(due);
                     if let Some(d) = bt_watch.take_due(now, bt_idle) {
-                        let wifi_ready = ap_on_air().is_some() && iface_has_ll6(&c.wifi_iface);
-                        let rx_ready = receiver_ready(&c.airplay_ports, &c.shim_identity).await;
-                        if !wifi_ready || !rx_ready {
-                            log!("ConnectSPP deferred: waiting for Wi-Fi AP + link-local ({wifi_ready}) and AirPlay receiver :7000 + pk ({rx_ready})");
+                        let ap_up = ap_on_air().is_some();
+                        let cp_ready = c.mode.has_carplay()
+                            && ap_up
+                            && iface_has_ll6(&c.wifi_iface)
+                            && receiver_ready(&c.airplay_ports, &c.shim_identity).await;
+                        let aa_is_ready = c.mode.has_aa()
+                            && ap_up
+                            && aa::aa_ready(&c.aa_ready_file, &c.aa_sock);
+                        let mac = vbtd::attr(&conn, &d, "getAddressAttribute")
+                            .await
+                            .and_then(|a| aa::extract_mac(&a))
+                            .or_else(|| aa::extract_mac(&d.path));
+                        let cached = mac.as_deref().and_then(|m| phone_cache.get(m));
+                        let target_proto = match c.mode {
+                            conf::WirelessMode::CarPlay => Some(aa::SppProto::CarPlay),
+                            conf::WirelessMode::AndroidAuto => Some(aa::SppProto::AndroidAuto),
+                            conf::WirelessMode::Both => match cached {
+                                Some(p) => Some(p),
+                                None => {
+                                    let attempt = bt_watch.attempt_count(&d.path);
+                                    if attempt % 2 == 1 {
+                                        if cp_ready { Some(aa::SppProto::CarPlay) } else if aa_is_ready { Some(aa::SppProto::AndroidAuto) } else { None }
+                                    } else {
+                                        if aa_is_ready { Some(aa::SppProto::AndroidAuto) } else if cp_ready { Some(aa::SppProto::CarPlay) } else { None }
+                                    }
+                                }
+                            },
+                        };
+                        let ready = match target_proto {
+                            Some(aa::SppProto::CarPlay) => cp_ready,
+                            Some(aa::SppProto::AndroidAuto) => aa_is_ready,
+                            None => false,
+                        };
+                        if !ready {
+                            log!("ConnectSPP deferred: waiting for readiness (cp_ready={cp_ready}, aa_ready={aa_is_ready})");
                             bt_watch.defer(now, d);
-                        } else {
-                            log!("no iAP2 connection from the phone - connecting from the car");
+                        } else if let Some(proto) = target_proto {
+                            let (uuid, svc) = match proto {
+                                aa::SppProto::CarPlay => (c.phone_uuid.as_str(), "iAP2"),
+                                aa::SppProto::AndroidAuto => (c.aa_phone_uuid.as_str(), "Android Auto"),
+                            };
+                            log!("no SPP connection from the phone - connecting {svc} from the car");
                             state("connect_after_bt");
-                            let _ = connect_spp_clean(&conn, &d, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                            last_outbound = Some((proto, mac, Instant::now()));
+                            let _ = connect_spp_clean(&conn, &d, uuid, svc, &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
                             // the fixed timers stay as the backstop, but none sooner than 15 s from now
                             let min = tokio::time::Instant::now() + Duration::from_secs(15);
                             early = early.into_iter().map(|t| t.max(min)).collect();
@@ -1248,26 +1658,45 @@ async fn run(c: conf::Conf) {
             }
             _ = tokio::time::sleep_until(early.first().copied().unwrap_or_else(tokio::time::Instant::now)), if !early.is_empty() => {
                 // only while the phone has opened nothing at all: no session, no channel
-                if sid == 0 && chan_rx.borrow().is_none() {
-                    let wifi_ready = ap_on_air().is_some() && iface_has_ll6(&c.wifi_iface);
-                    let rx_ready = receiver_ready(&c.airplay_ports, &c.shim_identity).await;
-                    if !wifi_ready || !rx_ready {
-                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
-                    } else {
+                if sid == 0 && aid == 0 && chan_rx.borrow().is_none() {
+                    let ap_up = ap_on_air().is_some();
+                    let cp_ready = c.mode.has_carplay()
+                        && ap_up
+                        && iface_has_ll6(&c.wifi_iface)
+                        && receiver_ready(&c.airplay_ports, &c.shim_identity).await;
+                    let aa_is_ready = c.mode.has_aa()
+                        && ap_up
+                        && aa::aa_ready(&c.aa_ready_file, &c.aa_sock);
+                    let target = match c.mode {
+                        conf::WirelessMode::CarPlay if cp_ready => Some((c.phone_uuid.as_str(), "iAP2", aa::SppProto::CarPlay)),
+                        conf::WirelessMode::AndroidAuto if aa_is_ready => Some((c.aa_phone_uuid.as_str(), "Android Auto", aa::SppProto::AndroidAuto)),
+                        conf::WirelessMode::Both if cp_ready => Some((c.phone_uuid.as_str(), "iAP2", aa::SppProto::CarPlay)),
+                        conf::WirelessMode::Both if aa_is_ready => Some((c.aa_phone_uuid.as_str(), "Android Auto", aa::SppProto::AndroidAuto)),
+                        _ => None,
+                    };
+                    if let Some((uuid, svc, proto)) = target {
                         early.remove(0);
-                        log!("no iAP2 connection from the phone {} s after ListenSPP - connecting from the car",
+                        log!("no SPP connection from the phone {} s after ListenSPP - connecting {svc} from the car",
                              listened.elapsed().as_secs());
                         state("connect_early");
-                        connect_phone(&conn, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                        last_outbound = Some((proto, None, Instant::now()));
+                        connect_phone(&conn, uuid, svc, &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                    } else {
+                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
                     }
                 } else {
                     early.clear();
                 }
             }
-            _ = connect_tick.tick(), if session.is_none() && tun.is_none() && c.connect_out => {
-                connect_phone(&conn, &c.phone_uuid, &mut rec_rx, &chan_tx, &mut known_ports).await;
+            _ = connect_tick.tick(), if session.is_none() && tun.is_none() && aa_sess.is_none() && !aa_was_active && c.connect_out => {
+                let (uuid, svc, proto) = match c.mode {
+                    conf::WirelessMode::AndroidAuto => (c.aa_phone_uuid.as_str(), "Android Auto", aa::SppProto::AndroidAuto),
+                    _ => (c.phone_uuid.as_str(), "iAP2", aa::SppProto::CarPlay),
+                };
+                last_outbound = Some((proto, None, Instant::now()));
+                connect_phone(&conn, uuid, svc, &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
             }
-            _ = receiver_tick.tick(), if !have_receiver && session.is_none() && tun.is_none() => {
+            _ = receiver_tick.tick(), if c.mode.has_carplay() && !have_receiver && session.is_none() && tun.is_none() => {
                 have_receiver = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
             }
         }
@@ -1421,6 +1850,10 @@ impl BtReconnectWatch {
         entry.0 = entry.0.saturating_add(1);
         entry.1 = next_at;
         Some(dev)
+    }
+
+    fn attempt_count(&self, path: &str) -> u8 {
+        self.attempts.get(path).map_or(0, |(c, _)| *c)
     }
 
     /// Re-queue a ConnectSPP that was deferred because Wi-Fi AP / link-local was not ready yet,

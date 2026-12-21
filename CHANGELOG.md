@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-21 (Wireless Android Auto & Dual-Mode `carplay` / `aa` / `both` support — VM-verified)
+
+- **USB setup selector & offline mode switching (`install.sh`, `usb-control/payload.sh`, `templates/iap2_bridge.sh.in`):**
+  - `./install.sh` now supports interactive mode selection (`1) Apple CarPlay only`, `2) Android Auto only`, `3) Both Apple CarPlay & Android Auto [default]`) as well as CLI flags (`--carplay`, `--aa` / `--android-auto`, `--both`, `--mode <carplay|aa|both>`), arming a stick-root `mode-<choice>` marker so `SHA256SUMS` remains untouched.
+  - `usb-control/payload.sh` applies `mode-carplay` / `mode-aa` / `mode-both` during `deploy` or as standalone rebooting toggles, writing `/rw_data/om/iap2/mode.conf`, and collects `mode.conf`, `phones.cache`, and redacted AA runtime state in `diag/system.txt`.
+  - `templates/iap2_bridge.sh.in` stages `/run/iap2bt/mode` before `AppProjection` starts, writes `/run/iap2bt/aa.env` on AP bring-up and channel changes, syncs `mode=` into `iap2bt.conf`, selects the matching OEM BluetoothHMI switcher icon (`img_projection_ios_*`, `img_projection_android_*`, or `img_projection_nor`/`_sel`), and skips `libhudshim.so` in `aa`-only mode.
+  - Clean-room, zero-`ptrace`, single-daemon architecture: in-process `AppProjection` Qt meta-object warmup + native `liblinux-head-unit.so` 5 GHz WPP channel injection (`vendor/aawireless.c`, tracked by `scripts/make-release.sh`) paired with `iap2bt`'s dual-protocol RFCOMM router and per-MAC phone family cache.
+  - **Verification:** Wireless CarPlay remains car-verified on Hyundai IONIQ 6 & Inster (`260128`/`260820`); Wireless Android Auto and dual-mode are host-tested and live Gen5W_L QEMU VM verified (**not yet verified on a physical car**).
+
 ## 2026-12-21 (Hyundai Inster: TBT list card above 400 m)
 
 - **2D TBT list (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported by `@Keevy`):** above 400 m the Inster

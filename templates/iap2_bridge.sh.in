@@ -386,7 +386,7 @@ ap_keeper(){
     if ! ap_on_air; then
       n=$((n+1)); L "AP not on air ($(ap_brief)) - restart #$n"
       evict_oem_wifi; ap_start >> "$LOG" 2>&1
-      if wait_ap 10; then L "AP back: $(ap_brief)"; chanim_apply; fails=0
+      if wait_ap 10; then L "AP back: $(ap_brief)"; chanim_apply; ap_creds; write_aa_env; fails=0
       else
         fails=$((fails+1)); L "AP still down: $(ap_brief)"
         case "$(cat "$R/ap_conf" 2>/dev/null)" in *5g-*)
@@ -562,6 +562,7 @@ ap_finish(){
   setsid sh "$B/iap2_bridge.sh" apkeeper < /dev/null > /dev/null 2>&1 &
   echo $! > "$R/apkeeper.pid"; L "AP keeper started (pid $!, log $(basename "$APLOG"))"
   ap_creds
+  write_aa_env
   { echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6; } 2>/dev/null
   R_ "--- wlan0 ---"; wpa_st >> "$LOG"; iw dev wlan0 info >> "$LOG" 2>&1; ip addr show dev wlan0 >> "$LOG" 2>&1
   for t in iptables ip6tables; do
@@ -653,6 +654,51 @@ audio_off_reason(){
   [ -f "$OM/iap2/noaudio" ] && { echo "$OM/iap2/noaudio"; return; }
   for m in $(usb_mounts); do [ -f "$m/iap2_noaudio" ] && { echo "$m/iap2_noaudio"; return; }; done
 }
+wireless_mode(){
+  _wm=""
+  for m in $(usb_mounts); do
+    [ -f "$m/iap2_mode.conf" ] || continue
+    _wm=$(sed -n 's/^[[:space:]]*mode=//p' "$m/iap2_mode.conf" 2>/dev/null | tr -d '\r[:space:]' | head -1)
+    [ -n "$_wm" ] && break
+  done
+  if [ -z "$_wm" ] && [ -f "$OM/iap2/mode.conf" ]; then
+    _wm=$(sed -n 's/^[[:space:]]*mode=//p' "$OM/iap2/mode.conf" 2>/dev/null | tr -d '\r[:space:]' | head -1)
+  fi
+  case "$_wm" in
+    aa|AA|android-auto|android_auto|androidauto) echo aa ;;
+    both|BOTH|all|ALL) echo both ;;
+    carplay|CARPLAY|cp|CP|'') echo carplay ;;
+    *) echo carplay ;;
+  esac
+}
+stage_mode(){
+  WMODE=$(wireless_mode)
+  mkdir -p "$R" 2>/dev/null
+  printf '%s\n' "$WMODE" > "$R/mode"
+  chmod 644 "$R/mode" 2>/dev/null
+  chsmack -a '*' "$R/mode" 2>/dev/null
+}
+write_aa_env(){
+  _bssid=$(tr A-F a-f < /sys/class/net/wlan0/address 2>/dev/null)
+  _freq=$(ap_freq)
+  if [ -z "$_freq" ]; then
+    _ch=$(ap_chan); _ch=${_ch:-6}
+    if [ "$_ch" -ge 36 ] 2>/dev/null; then _freq=$((5000 + _ch * 5)); else _freq=2437; fi
+  fi
+  mkdir -p "$R" 2>/dev/null
+  cat > "$R/aa.env.tmp" <<EOF
+ssid=$AP_SSID
+psk=$AP_PSK
+bssid=$_bssid
+ip=10.42.0.1
+port=5288
+freq=$_freq
+EOF
+  chmod 644 "$R/aa.env.tmp" 2>/dev/null
+  chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
+  mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null
+  L "AA env staged: ssid='$AP_SSID' bssid=${_bssid:-?} freq=$_freq ($R/aa.env)"
+}
 # Receiver identity the shim fills into /info, which AppProjection leaves as deviceID 00:00:00:00:00:00
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
 # the HU's own Bluetooth MAC (VBTConfig.json, as iap2bt reads it). Stick file iap2_noids skips it.
@@ -712,6 +758,7 @@ audio_bind(){
   fi
   chmod 755 "$A" "$CPAAC_REAL" "$A/libcpaac.so"; chsmack -a '_' "$A" "$CPAAC_REAL" "$A/libcpaac.so" 2>/dev/null
   rm -f "$R/cpaac.off" "$R/cpaac.diag"; : > "$CPAACLOG"; chmod 666 "$CPAACLOG"; chsmack -a '*' "$CPAACLOG" 2>/dev/null
+  stage_mode; L "wireless mode: $WMODE ($R/mode)"
   if diag_wanted; then : > "$R/cpaac.diag"; chmod 644 "$R/cpaac.diag"; chsmack -a '*' "$R/cpaac.diag" 2>/dev/null; L "shim diagnostics: ON (cpaac.diag)"; fi
   write_ids
   # runtime fix candidates: display descriptor override (DPI) and playout margin (pops), taken
@@ -830,6 +877,7 @@ hudshim_off_reason(){
   for m in $(usb_mounts); do [ -f "$m/iap2_nohudshim" ] && { echo "$m/iap2_nohudshim"; return; }; done
 }
 hudshim_wanted(){
+  [ "$(wireless_mode)" = aa ] && return 1
   [ -n "$(hudshim_off_reason)" ] && return 1
   return 0
 }
@@ -879,6 +927,7 @@ hudshim_early(){
   [ -n "${HUDSHIM_SHA:-}" ] || { L "hudshim early: this build has no libhudshim - nothing to do"; return 0; }
   [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || { L "hudshim early: autostart off - left stock"; return 0; }
   [ -f "$OM/iap2/nohudshim" ] && { L "hudshim early: off ($OM/iap2/nohudshim)"; return 0; }
+  [ "$(wireless_mode)" = aa ] && { L "hudshim early: wireless mode is aa-only - left stock"; return 0; }
   [ -f "$OM/iap2/wiredboot" ] && { L "hudshim early: wiredboot - left stock"; return 0; }
   p=$(mm_pid)
   [ -z "$p" ] || { L "hudshim early: micommanager_userspace already running (pid $p) - too late, left stock"; return 0; }
@@ -934,8 +983,9 @@ hudshim_summary(){
 
 summary(){
   R_ ""; R_ "===== milestones (iap2bt state) ====="; cat "$R/state" >> "$LOG" 2>/dev/null
+  R_ "  wireless mode: $(wireless_mode)"
   R_ "===== bridge log: key lines ====="
-  grep -E 'MFi|receiver /info|deviceID|CarPlayStartSession will|ListenSPP|ConnectSPP|SPP connection|starting iAP2|new connection|BRINGUP|iAP2 <-|tunnel|FATAL|FAILED|DROPPED|session ended|\[link\]' "$BLOG" 2>/dev/null | tail -80 >> "$LOG"
+  grep -E 'MFi|receiver /info|deviceID|CarPlayStartSession will|ListenSPP|ConnectSPP|SPP connection|starting iAP2|new connection|BRINGUP|iAP2 <-|tunnel|AA |aa_wpp|aa_projection|FATAL|FAILED|DROPPED|session ended|\[link\]' "$BLOG" 2>/dev/null | tail -80 >> "$LOG"
   R_ "  RX records: $(grep -c ' RX ch=' "$BLOG" 2>/dev/null)   TX writes: $(grep -c ' TX len=' "$BLOG" 2>/dev/null)"
   R_ "===== vbt.log: SPP / DG data path / pairing ====="
   grep -haiE 'BrcmSpp|BSA_DgListen|ListenSPP|VBTSpp|bsa_sv_dg|bta_dg|UIPC_RX|UIPC_TX|Tx Flow|BSA_DG_OPEN|BSA_DG_CLOSE|Authentication Complete|Authentication Failure|Accept Connection Request|refuse pairing|RejectPairingProjection' \
@@ -952,8 +1002,9 @@ summary(){
   R_ "  stations: $(iw dev wlan0 station dump 2>/dev/null | grep -c Station)"
   R_ "  neighbours on wlan0: $(ip neigh show dev wlan0 2>/dev/null | tr '\n' ';')"
   R_ "===== DHCP ====="; grep -v 'config: Conf' "$DLOG" 2>/dev/null | tail -20 >> "$LOG"
-  R_ "===== receiver (port 7000) + mDNS ====="
+  R_ "===== receiver (port 7000) + mDNS + AA ====="
   R_ "  port 7000 listener: $(port_owner 7000 || echo NONE)   AppProjection pid $(pidof AppProjection 2>/dev/null || echo NONE)   mdnsd pid $(pidof mdnsd 2>/dev/null || echo NONE)"
+  R_ "  port 5288 listener (AA): $(port_owner 5288 || echo 'armed on WPP')   aa.ready=$([ -f "$R/aa.ready" ] && echo yes || echo no)   aa.active=$([ -f "$R/aa.active" ] && echo YES || echo no)"
   R_ "  TCP sessions on wlan0 addresses (established):"
   for f in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $4=="01"{print "    "$2" <-> "$3}' "$f" 2>/dev/null; done | grep -viE ' 0100007F:| 00000000000000000000000001000000:' | head -20 >> "$LOG"
   grep -E 'mDNS _airplay|receiver /info|receiver identity' "$BLOG" 2>/dev/null | tail -3 >> "$LOG"
@@ -974,6 +1025,7 @@ wifi_iface=wlan0
 airplay_ports=$PORTS
 fifo=$R/rx
 state_file=$R/state
+mode=$(wireless_mode)
 EOF
   [ -n "${SRCV:-}" ] && echo "source_version=$SRCV" >> "$CONF"
   chmod 600 "$CONF"
@@ -1194,14 +1246,20 @@ popup_unbind(){
 # Inserts a native-styled CarPlay icon button on each paired phone row that calls iap2bt's
 # loopback trigger (127.0.0.1:7099/switch?addr=<MAC>) to launch ConnectSPP on that phone.
 bt_ui_bind(){
+  _wm=$(wireless_mode)
+  case "$_wm" in
+    aa)   _icn="imagePath.img_projection_android_n"; _ics="imagePath.img_projection_android_s" ;;
+    both) _icn="imagePath.img_projection_nor"; _ics="imagePath.img_projection_sel" ;;
+    *)    _icn="imagePath.img_projection_ios_n"; _ics="imagePath.img_projection_ios_s" ;;
+  esac
   for th in eco3.0 new2.0 genesis; do
     f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
     [ -f "$f" ] || continue
     grep -q " $f " /proc/mounts 2>/dev/null && continue
     out="$R/bt_ui_$th.qml"
-    awk '
+    AWK_ICN="$_icn" AWK_ICS="$_ics" awk '
       /\/\/Icon Drag/ && !done {
-        print "    //Wireless CarPlay Switcher (addioCable)"
+        print "    //Wireless Projection Switcher (addioCable)"
         print "    General_IconButton{"
         print "        id: idIconWirelessCP"
         print "        x: (idIconHandsfree.visible ? idIconHandsfree.x : (idIconmusic.visible ? idIconmusic.x : (imageEdit.visible ? 1016 : 1109))) - 141"
@@ -1210,9 +1268,9 @@ bt_ui_bind(){
         print "        height: 78"
         print "        preImagePath: imagePath.preIMG_mess_bt_bottom"
         print "        visible: !idIconphone.visible && deviceAdr !== \"\""
-        print "        iconN: imagePath.img_projection_ios_n"
-        print "        iconP: imagePath.img_projection_ios_s"
-        print "        iconS: imagePath.img_projection_ios_s"
+        print "        iconN: " ENVIRON["AWK_ICN"]
+        print "        iconP: " ENVIRON["AWK_ICS"]
+        print "        iconS: " ENVIRON["AWK_ICS"]
         print "        onBtnClicked: {"
         print "            var xhr = new XMLHttpRequest();"
         print "            xhr.open(\"GET\", \"http://127.0.0.1:7099/switch?addr=\" + encodeURIComponent(deviceAdr), true);"
@@ -1226,7 +1284,7 @@ bt_ui_bind(){
     if [ -s "$out" ] && grep -q 'idIconWirelessCP' "$out"; then
       chmod 644 "$out"
       chsmack -a '_' "$out" 2>/dev/null || true
-      mount --bind "$out" "$f" 2>/dev/null && L "bt UI ($th): wireless CarPlay switcher button bound" || true
+      mount --bind "$out" "$f" 2>/dev/null && L "bt UI ($th): wireless projection switcher button bound (mode=$_wm)" || true
     fi
   done
 }
@@ -1322,6 +1380,7 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   fi
   echo $((n+1)) > "$TRIAL"
   make_fifo
+  stage_mode
   # the copies next to this script (the menu install)
   src="$(dirname "$0")/libcpaac.so"; why=$(audio_off_reason)
   if [ -n "$why" ]; then L "media audio fix: off ($why)"
@@ -1358,6 +1417,8 @@ connect_early=30"
   esac
   if [ -s "$BOOTC" ]; then
     cp "$BOOTC" "$CONF"; chmod 600 "$CONF"
+    sed -i '/^mode=/d' "$CONF" 2>/dev/null
+    printf 'mode=%s\n' "$(wireless_mode)" >> "$CONF"
     # the phone connects Bluetooth but does not open iAP2 itself (cold start 2026-11-28): one
     # car-side connect 3 s after its Bluetooth is up, and 30 s after our listen as the backstop
     printf '%s\n' "$BOOT_CONNECT" >> "$CONF"
@@ -1432,6 +1493,7 @@ on)
   cp "$src" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
   L "iap2bt copied from $src (sha $(sha "$B/iap2bt" | cut -c1-16))"
   make_fifo
+  stage_mode
   audio_up   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
   hudshim_up
   patch_vbtd || { L "vbtd patch step failed - nothing else started"; finish FAILED "vbtd patch step failed - see iap2-bridge-on.log"; }
@@ -1439,19 +1501,23 @@ on)
   ap_up
   ensure_ll6
   CH=$(ap_chan); CH=${CH:-6}
-  i=0; RX=$(port_owner 7000)
-  while [ -z "$RX" ] && [ $i -lt 15 ]; do sleep 2; i=$((i+1)); RX=$(port_owner 7000); done
-  [ -n "$RX" ] && L "receiver: port 7000 listened on by $RX" || L "nothing listens on port 7000 after 30 s - the bridge keeps asking"
+  if [ "$(wireless_mode)" != aa ]; then
+    i=0; RX=$(port_owner 7000)
+    while [ -z "$RX" ] && [ $i -lt 15 ]; do sleep 2; i=$((i+1)); RX=$(port_owner 7000); done
+    [ -n "$RX" ] && L "receiver: port 7000 listened on by $RX" || L "nothing listens on port 7000 after 30 s - the bridge keeps asking"
+  fi
   PORTS=7000
   write_conf
   # a good start is what the next boot starts from (start at boot) - before extras
   ap_on_air && boot_cache_save
   # extra bridge settings (persistent or stick, e.g. link_max_packet=4096, hud_tty=/dev/ttyS1)
   append_extra_boot on
-  L "bridge config: ssid='$AP_SSID' channel=$CH airplay_ports=$PORTS"
+  L "bridge config: ssid='$AP_SSID' channel=$CH airplay_ports=$PORTS mode=$(wireless_mode)"
   dhcp_up
-  R_ "===== MFi self-test (read-only) ====="; "$B/iap2bt" mfi-test "$CONF" >> "$LOG" 2>&1
-  R_ "===== receiver identity ====="; "$B/iap2bt" info-test "$CONF" >> "$LOG" 2>&1
+  if [ "$(wireless_mode)" != aa ]; then
+    R_ "===== MFi self-test (read-only) ====="; "$B/iap2bt" mfi-test "$CONF" >> "$LOG" 2>&1
+    R_ "===== receiver identity ====="; "$B/iap2bt" info-test "$CONF" >> "$LOG" 2>&1
+  fi
   start_iap2bt
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null
   start_flight_watch

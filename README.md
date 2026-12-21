@@ -1,8 +1,8 @@
 <div align="center">
 
-# addioCable — Native Wireless CarPlay for Hyundai Gen5W_L
+# addioCable — Native Wireless CarPlay & Android Auto for Hyundai Gen5W_L
 
-**Dongle-free wireless Apple CarPlay for rooted Hyundai/Kia Linux Gen5W_L head units**
+**Dongle-free wireless Apple CarPlay and Wireless Android Auto for rooted Hyundai/Kia Linux Gen5W_L head units**
 
 [![Status](https://img.shields.io/badge/status-working-2ea44f?style=flat-square)](docs/RUNBOOK.md)
 [![Firmware](https://img.shields.io/badge/Gen5W__L-260128%20%7C%20260820-0969da?style=flat-square)](docs/SUPPORTED.md)
@@ -31,7 +31,8 @@
 
 ## Highlights
 
-- **Zero external hardware** — unlocks wireless CarPlay directly on the stock `AppProjection` receiver.
+- **Zero external hardware** — unlocks wireless Apple CarPlay and Wireless Android Auto directly on the stock `AppProjection` receiver (`--carplay`, `--aa`, or `--both`).
+- **Clean-room, zero-`ptrace`, single-daemon architecture** — `iap2bt` handles both iAP2 (CarPlay) and Bluetooth WPP (Android Auto) with a per-MAC phone family cache; `libcpaac.so` warms up `AppProjection` in-process via Qt meta-object calls and injects the native `liblinux-head-unit.so` 5 GHz WPP channel.
 - **Starts at boot** — `om-iap2-boot.service` binds the shim and patches `vbtd` before `AppProjection` launches.
 - **Glitch-free media audio** — AAC-LC 102 decoding via the unit's GStreamer plus an exact-frame playout timeline & per-handle EMA delay smoothing (**0 AirPlay glitches, 0 sample-time jumps**; see [docs/fixAudio.md](docs/fixAudio.md)).
 - **Cluster & HUD navigation** — turn-by-turn directions work on both the instrument cluster and HUD with **Apple Maps** and **Google Maps**.
@@ -44,7 +45,8 @@
 
 | Feature | State | Details |
 |---|:---:|---|
-| Wireless CarPlay at boot | **Working** | Automatic via `om-iap2-boot.service` + autostart |
+| Wireless CarPlay at boot | **Working** | Automatic via `om-iap2-boot.service` + autostart (car-verified on IONIQ 6 & Inster) |
+| Wireless Android Auto & Dual-Mode (`carplay` / `aa` / `both`) | **VM-verified** | Clean-room zero-`ptrace` WPP + native `liblinux-head-unit.so` 5 GHz channel injection; host-tested & live Gen5W_L QEMU VM verified, ready for physical car testing |
 | BT iAP2 pairing & 5 GHz AP | **Working** | Patched `vbtd` + `iap2bt` (auto-named `IONIQ6-CarPlay` / `Inster-CarPlay`, ch149) |
 | Media audio (AAC-LC 102) | **Fixed** | Exact-frame timeline (`frames=1`) + EMA delay (`ema_ms=500`) |
 | Cluster + HUD turn-by-turn | **Working** | Verified on **IONIQ 6** (`3gen`, zero-restart `libhudshim.so` filter + `km`/`m` distances) and **Inster** (`2D`, auto-detected) with **Apple Maps** & **Google Maps** |
@@ -113,9 +115,10 @@ build/iap2-bridge/build_iap2bt.sh
 scripts/build-socketonly-shim.sh
 CPINC=/tmp/cpaac-sock/cpaac.inc build/iap2-bridge/make_bundle.sh
 
-# 3. Assemble the release and arm a FAT/exFAT USB stick
+# 3. Assemble the release and arm a FAT/exFAT USB stick (interactive mode prompt, or pass --carplay / --aa / --both)
 scripts/make-release.sh
 ./install.sh /Volumes/<STICK>
+# or non-interactive: ./install.sh --both /Volumes/<STICK>
 ```
 
 ### 2. Deploy in the car *(parked, no SSH required)*
@@ -148,7 +151,8 @@ Compiled defaults need **zero configuration files** (`frames=1`, `ema_ms=500`). 
 
 | Marker | Reboot? | Effect |
 |---|:---:|---|
-| `disable-ap` / `enable-ap` | Yes | Toggle between stock boot (home Wi-Fi + SSH) and CarPlay AP |
+| `mode-carplay` / `mode-aa` / `mode-both` | Yes | Switch wireless projection mode offline (CarPlay only, Android Auto only, or Both) |
+| `disable-ap` / `enable-ap` | Yes | Toggle between stock boot (home Wi-Fi + SSH) and CarPlay/AA AP |
 | `collect` / `collect-keep` | No | Copy logs + system diagnostics to `collected/` and `diag/` |
 | `hudshim-off` / `hudshim-on` | No / Yes | Disable or re-enable the early `libhudshim.so` cluster TBT filter (on by default) |
 | `flight-box` / `flight-off` | No | Arm persistent non-rebooting in-drive anomaly recorder + snapshotter, or stop it |
@@ -169,7 +173,7 @@ See [usb-control/README.md](usb-control/README.md) for full details.
 
 | Path | Role |
 |---|---|
-| [vendor/cpaac.c](vendor/cpaac.c) | `libcpaac.so` shim — AAC/Opus codecs, `/info` & Bonjour identity, iAP2 tunnel, playout fix |
+| [vendor/cpaac.c](vendor/cpaac.c) / [vendor/aawireless.c](vendor/aawireless.c) | `libcpaac.so` shim — AAC/Opus codecs, `/info` & Bonjour identity, iAP2 tunnel, playout fix, and in-process Android Auto WPP channel injection |
 | [templates/iap2_bridge.sh.in](templates/iap2_bridge.sh.in) | Head-unit orchestration (`boot`, `bootrun`, `on`, `status`, `off`) |
 | [usb-control/payload.sh](usb-control/payload.sh) | Offline USB stick controller (preflight, deploy, rollback, live audio toggles) |
 | [usb-control/probes.sh](usb-control/probes.sh) | Optional read-only UI/rootfs/D-Bus probes *(not required for CarPlay)* |

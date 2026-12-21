@@ -27,3 +27,8 @@ Note: `libCarPlayAppFramework.so` in `260128` and `260820` has byte-identical co
 selects the matching one at runtime.
 
 The Android-based Gen5W/NEMESIS path is out of scope for this installer.
+
+## Projection modes
+
+- **Wireless Apple CarPlay (`carplay`):** car-verified on Hyundai IONIQ 6 and Hyundai Inster (`260128` / `260820`).
+- **Wireless Android Auto (`aa`) & Dual-Mode (`both`):** host-tested and live Gen5W_L QEMU VM verified; ready for physical car testing.
