@@ -316,15 +316,20 @@ conf_24(){
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
 no_vht_wanted(){ [ -f "$OM/iap2/no_vht" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done; return 1; }
-# On European (.EUR.) head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
+# On European head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
 # CEN DSRC 2W road-toll beacon band (ch 161), causing periodic AMPDU puncturing and 3-5 s Wi-Fi
-# stalls under motorway/city toll gantries. Default .EUR. units (or explicit ht40 marker) to 40 MHz
-# HT40 (ch 149+153 = 5735-5775 MHz, 20 MHz clear of DSRC) unless vht80 is explicitly requested.
+# stalls under motorway/city toll gantries. Note: European Gen5W_L rootfs images carry `5W.XXX.`
+# in /etc/version.txt (`5W.XXX.S5W_L.001.001.260128` / `260820`) rather than `.EUR.`, while
+# shipping `/app/bin/AppEURadio` (and `/log_data/backtrace/AppEURadio`). Detect EU units via
+# AppEURadio OR `.EUR.` and default them to 40 MHz HT40 (ch 149+153 = 5735-5775 MHz, 20 MHz clear
+# of DSRC) unless vht80 is explicitly requested.
 ht40_only_wanted(){
   [ -f "$OM/iap2/vht80" ] && return 1
   for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
   [ -f "$OM/iap2/ht40" ] && return 0
   for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 0; done
+  [ -e /app/bin/AppEURadio ] && return 0
+  [ -d /log_data/backtrace/AppEURadio ] && return 0
   grep -q '\.EUR\.' /etc/version.txt 2>/dev/null && return 0
   return 1
 }

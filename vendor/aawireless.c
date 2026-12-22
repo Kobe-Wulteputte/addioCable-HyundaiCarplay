@@ -728,33 +728,69 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	}
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    level == SOL_SOCKET && optname == SO_RCVBUF &&
-	    optval && optlen >= (socklen_t)sizeof(int) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
-		int req = *(const int *)optval;
-		if (req > 0 && req < 262144) {
-			struct sockaddr_storage local;
-			socklen_t llen = sizeof(local);
-			int stype = 0;
-			socklen_t slen = sizeof(stype);
-			if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
-			    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-			    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-			    stype == SOCK_STREAM) {
-				struct sockaddr_storage peer;
-				socklen_t plen = sizeof(peer);
-				int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
-				uint16_t lport = (local.ss_family == AF_INET)
-					? ntohs(((struct sockaddr_in *)&local)->sin_port)
-					: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-				if (is_client && lport == 5288) {
-					__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+	    level == SOL_SOCKET &&
+	    access(AAW_OFF_FLAG, F_OK) != 0) {
+		/* Stock TcpServer::setSocketOption (liblinux-head-unit.so 0x41056) sets
+		 * SO_RCVTIMEO = 5 s on the blocking :5288 client socket, while TcpTransport::readBytes
+		 * (0x5b4c0) treats ANY negative read() return — including EAGAIN/EWOULDBLOCK when the
+		 * phone stops sending video/touch frames while AA is backgrounded on Home/Nav — as a
+		 * fatal TCP error! PeriodicPingChecker already monitors GAL link liveness via PingRequest.
+		 * Widen small (< 30 s) SO_RCVTIMEO on :5288 TCP sockets to 120 s (opt-out: aa.stock_rcvtimeo). */
+		if (optname == SO_RCVTIMEO &&
+		    optval && optlen >= (socklen_t)sizeof(struct timeval) &&
+		    access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+			const struct timeval *tv = (const struct timeval *)optval;
+			if (tv->tv_sec > 0 && tv->tv_sec < 30) {
+				struct sockaddr_storage local;
+				socklen_t llen = sizeof(local);
+				int stype = 0;
+				socklen_t slen = sizeof(stype);
+				if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
+				    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+				    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+				    stype == SOCK_STREAM) {
+					uint16_t lport = (local.ss_family == AF_INET)
+						? ntohs(((struct sockaddr_in *)&local)->sin_port)
+						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+					if (lport == 5288) {
+						struct timeval wide_tv;
+						wide_tv.tv_sec = 120;
+						wide_tv.tv_usec = 0;
+						cpaac_log_ext("aaw: widened :5288 SO_RCVTIMEO %lds -> 120s on fd=%d (prevents idle background disconnect)",
+							      (long)tv->tv_sec, fd);
+						return fn(fd, level, optname, &wide_tv, sizeof(wide_tv));
+					}
 				}
-				apply_aa_tcp_tuning(fn, fd, local.ss_family);
-				cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
-					      fd, req, is_client);
-				return 0;
+			}
+		}
+
+		if (optname == SO_RCVBUF &&
+		    optval && optlen >= (socklen_t)sizeof(int) &&
+		    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
+			int req = *(const int *)optval;
+			if (req > 0 && req < 262144) {
+				struct sockaddr_storage local;
+				socklen_t llen = sizeof(local);
+				int stype = 0;
+				socklen_t slen = sizeof(stype);
+				if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
+				    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+				    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+				    stype == SOCK_STREAM) {
+					struct sockaddr_storage peer;
+					socklen_t plen = sizeof(peer);
+					int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
+					uint16_t lport = (local.ss_family == AF_INET)
+						? ntohs(((struct sockaddr_in *)&local)->sin_port)
+						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+					if (is_client && lport == 5288) {
+						__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+					}
+					apply_aa_tcp_tuning(fn, fd, local.ss_family);
+					cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
+						      fd, req, is_client);
+					return 0;
+				}
 			}
 		}
 	}

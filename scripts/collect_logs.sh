@@ -413,8 +413,9 @@ if command -v dlt-convert >/dev/null 2>&1; then
 				echo "--- DLT: $_df ---"
 				dlt-convert -a "$_df" 2>/dev/null
 			done
-		} | grep -aE ' APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|AAP|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
-		  | tail -n 400 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
+		} | grep -aE ' PRJA | PRJP | AAP | APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|CAAPCtrl|CCarPlayCtrl|PeriodicPing|TcpTransport|TcpServer|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
+		  | grep -avE 'BluetoothAppEngine|BluetoothMedia::GetDefaultPlayer|getNowPlayingIndex|GetExistNowPlayingList|slotControlPlaybackFromASW|handleSatellitesDataFromLM' \
+		  | tail -n 500 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
 
 		{
 			for _df in $_dlt_files; do
