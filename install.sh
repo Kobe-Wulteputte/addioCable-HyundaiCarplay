@@ -267,6 +267,7 @@ ALL_MARKERS=(
 	set-display clear-display display-stock finalize reboot reboot-hu
 	hud-demo capture-cluster pull-libs probe-wifi
 	hudshim-on hudshim-off flight-box flight-off
+	vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off
 )
 
 clear_markers() {

@@ -112,6 +112,15 @@ EOF
   rm -f "$B/libhudshim.so"
 fi
 
+# 3c. vehicle state (off unless the stick says vs-on): LIVI's car description vspi.bplist and iap2vs, which
+# answers the phone, built from the pinned LIVI source; optional - without them vs-on does nothing
+if bash "$D/gen_vspi.sh" "$B/vspi.bplist.new" "$B/iap2vs.new"; then
+  mv -f "$B/vspi.bplist.new" "$B/vspi.bplist"; mv -f "$B/iap2vs.new" "$B/iap2vs"
+else
+  echo "warn: vspi.bplist / iap2vs not generated (cargo/LIVI checkout?) - vs-on will have no effect" >&2
+  rm -f "$B/vspi.bplist.new" "$B/vspi.bplist" "$B/iap2vs.new" "$B/iap2vs"
+fi
+
 # 4. Generate iap2_bridge.sh
 PATCH_260820_INC="$PATCH_260820_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
 chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
@@ -143,6 +152,8 @@ Built $(date '+%Y-%m-%d %H:%M').
 | patched vbtd 260820 (built on unit) | $psha_260820 |
 $( [ -s "$B/libcpaac.so" ] && echo "| libcpaac.so | $(sha256_file "$B/libcpaac.so" | cut -c1-16) |" )
 $( [ -s "$B/libhudshim.so" ] && echo "| libhudshim.so | $(sha256_file "$B/libhudshim.so" | cut -c1-16) |" )
+$( [ -s "$B/vspi.bplist" ] && echo "| vspi.bplist | $(sha256_file "$B/vspi.bplist" | cut -c1-16) |" )
+$( [ -s "$B/iap2vs" ] && echo "| iap2vs | $(sha256_file "$B/iap2vs" | cut -c1-16) |" )
 
 AP: ssid=$SSID  psk=$( [ "$PSK" = "__AUTO_PER_CAR_PSK__" ] && echo "<unique random per car: /rw_data/om/iap2/ap.psk>" || echo "<custom AP.txt>" )
 EOF

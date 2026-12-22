@@ -489,6 +489,10 @@ ap_keeper(){
         fi
       fi
     fi
+    if [ "${vs_restarts:-0}" -lt 5 ] && [ ! -f "$R/bootrun.pid" ] && [ -s "$R/vs.pid" ] && ! kill -0 "$(cat "$R/vs.pid" 2>/dev/null)" 2>/dev/null; then
+      vs_restarts=$((${vs_restarts:-0}+1)); L "iap2vs exited - watchdog restart #$vs_restarts"
+      start_vs
+    fi
   done
 }
 
@@ -708,7 +712,52 @@ port_owner(){
   AWK_H="$h" awk 'NR>1 && $4=="0A" && substr($2,length($2)-4)==ENVIRON["AWK_H"] {f=1} END{exit !f}' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo "?/?"
 }
 
+# iap2vs: answers the phone's vehicle-state requests (climate in CarPlay) with the car's own settings,
+# heard on CAN, over two FIFOs with the shim. It sends nothing to the car unless $OM/iap2/vs_cmd (stick
+# markers cmd-temp / cmd-all) says "temp" or "all": then a tap in CarPlay becomes the stock climate
+# screen's own command, called by a copy of iap2vs named like a program the micom daemon listens to
+# (nothing on the unit is called CANService). vs-cmd in $R is that file for this boot: remove it and
+# nothing leaves any more. vs-climate keeps the last
+# frames for a restart: the car only repeats them when something changes. Only while the vehicle state is on. The shim keeps the FIFOs open for as long as
+# AppProjection runs, so they are made once and never replaced.
+# What the front seats have (heating, ventilation, steps) comes from the car: iap2vs keeps it in $OM/iap2/vs_seats
+# and rewrites cpaac.vspi; vs_info makes the same description at boot, before the car has said anything.
+vs_info(){   # <file>: vspi.bplist, for this car's seats once they are known
+  _vi=$(dirname "$0")/iap2vs; _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
+  if [ -n "$_st" ] && [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
+     { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } && "$B/vs-describe" describe $_st > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then
+    rm -f "$B/vs-describe"; return 0
+  fi
+  rm -f "$B/vs-describe"; cp "$OM/iap2/vspi.bplist" "$1" 2>/dev/null
+}
+start_vs(){
+  [ -f "$R/cpaac.vspi" ] || return 0
+  _vs=$(dirname "$0")/iap2vs
+  if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
+  for p in $(cat "$R/vs.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  for f in cpvs.up cpvs.down; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
+  chmod 666 "$R/cpvs.up" "$R/cpvs.down"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" 2>/dev/null
+  if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
+  chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
+  rm -f "$R/vs-cmd" /tmp/CANService
+  _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
+  if [ -n "$_cmd" ]; then
+    if cp "$_vs" /tmp/CANService && chmod 755 /tmp/CANService; then
+      chsmack -a '_' /tmp/CANService 2>/dev/null; echo "$_cmd" > "$R/vs-cmd"
+    else
+      L "climate commands: cannot stage the sender - read only"; _cmd=
+    fi
+  fi
+  setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" >> "$R/iap2vs.log" 2>&1 < /dev/null &
+  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (the car's climate; commands from CarPlay: ${_cmd:-none})"
+}
+stop_vs(){
+  for p in $(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null); do kill "$p" 2>/dev/null; done
+  rm -f "$R/vs.pid" "$R/vs-cmd" /tmp/CANService
+}
+
 stop_bridge(){
+  stop_vs
   for p in $(cat "$R/pid" 2>/dev/null) $(pidof iap2bt 2>/dev/null); do kill "$p" 2>/dev/null; done
 }
 
@@ -857,6 +906,27 @@ write_ids(){
   # SDK never does. Off with stick iap2_noenabled, or with iap2_notunnel (nothing would carry it).
   ENF=iAPChannel
   for m in $(usb_mounts); do [ -f "$m/iap2_noenabled" ] || [ -f "$m/iap2_notunnel" ] && { ENF=""; L "enabledFeatures: none ($m/iap2_noenabled or iap2_notunnel)"; }; done
+  # CarPlay dock edge (stick marker dock-bottom / dock-default), the shim's DOCK_CONF
+  rm -f "$R/cpaac.dock"
+  if [ -s "$OM/iap2/dock.conf" ] && cp "$OM/iap2/dock.conf" "$R/cpaac.dock" 2>/dev/null; then
+    chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
+    L "CarPlay dock edge: $(head -n 1 "$R/cpaac.dock") (0 auto, 1 bottom, 2 side)"
+  fi
+  # Vehicle state (stick marker vs-on / vs-off): /info describes the car (LIVI's
+  # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
+  # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
+  # car's climate settings, heard on CAN. Nothing goes to the car.
+  rm -f "$R/cpaac.vspi"
+  if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
+    if [ -s "$OM/iap2/vspi.bplist" ] && vs_info "$R/cpaac.vspi.tmp"; then
+      chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
+      mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
+      ENF="$ENF,vehicleStateProtocol"
+      L "vehicle state: ON (vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
+    else
+      L "vehicle state: vs_listen set but $OM/iap2/vspi.bplist missing - off"
+    fi
+  fi
   # /info extendedFeatures as LIVI's; stick iap2_noextfeat = none
   EXF=vocoderInfo,enhancedRequestCarUI
   for m in $(usb_mounts); do [ -f "$m/iap2_noextfeat" ] && { EXF=""; L "extendedFeatures: none ($m/iap2_noextfeat)"; }; done
@@ -1173,6 +1243,7 @@ start_iap2bt(){
   : > "$R/state"
   setsid "$B/iap2bt" run "$CONF" > "$BLOG" 2>&1 < /dev/null &
   echo $! > "$R/pid"; L "iap2bt started, pid $(cat "$R/pid")"
+  start_vs
 }
 
 # ---- start at boot (Owner menu "Start at boot" = $OM/iap2/autostart; unit om-iap2-boot.service) ----
@@ -1344,7 +1415,7 @@ MODE=on
 case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
 [ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait|vs-start|vs-stop) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1755,6 +1826,12 @@ on)
   R_ "     then pair again from the iPhone. Accept the CarPlay prompt."
   R_ "  3. Wait ~1 minute. Note what the phone shows (Wi-Fi icon? '$AP_SSID' ticked in Settings > Wi-Fi?"
   R_ "     CarPlay on the car screen?). Then run iap2_bridge_status.sh and export logs."
+  ;;
+vs-start)   # payload.sh vs-on without a deploy: the vehicle state live
+  start_vs; exit 0
+  ;;
+vs-stop)
+  stop_vs; exit 0
   ;;
 status)
   : > "$LOG"

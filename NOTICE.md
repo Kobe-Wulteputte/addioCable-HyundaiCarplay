@@ -1,7 +1,12 @@
 # Notices and attribution
 
 - **LIVI** — https://github.com/f-io/LIVI (GPL-3.0-or-later): the iAP2 stack used by `iap2bt`
-  (`livi-helper-stack`, `iap2-link`, `iap2-csm`, `iap2-mfi`, `livi-wifi`).
+  (`livi-helper-stack`, `iap2-link`, `iap2-csm`, `iap2-mfi`, `livi-wifi`), and the car description
+  `vspi.bplist` (vehicleStateProtocolInfo) and `iap2vs`, which `build/iap2-bridge/gen_vspi.sh` builds from LIVI's
+  `livi-cp` vehicle-state source at the same revision. Based on LIVI by Lasse Heitgres
+  (https://github.com/f-io/LIVI).
+- **carplay-ultra-lite-gen5w** (SafariForest, GPL-3.0, Android Gen5W): reference for the
+  vehicle-state approach (which SETUP/`/info` entries iOS needs); no code copied.
 - **ioniq5-mods iap2-bridge share** (by **cloudpapi**) — upstream base for the orchestration script, the patched `vbtd`
   approach, the `cpaac` shim concept and the Owner-menu deploy; `templates/iap2_bridge.sh.in` and
   `vendor/cpaac.c` are modified copies from it. The cleaned source copy (2026-12-01,

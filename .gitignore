@@ -46,3 +46,8 @@ core.*
 
 # the head-unit bench lives in the private repo LocalPaperAI/ioniq6-hu
 harness/
+
+# vehicle-state description generator (build/iap2-bridge/gen_vspi.sh)
+build/iap2-bridge/out/vspi-gen/
+build/iap2-bridge/out/vspi.bplist
+build/iap2-bridge/out/iap2vs
