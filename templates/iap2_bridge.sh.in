@@ -1379,9 +1379,9 @@ popup_unbind(){
 bt_ui_bind(){
   _wm=$(wireless_mode)
   case "$_wm" in
-    aa)   _icn="imagePath.img_projection_android_n"; _ics="imagePath.img_projection_android_s" ;;
-    both) _icn="imagePath.img_projection_nor"; _ics="imagePath.img_projection_sel" ;;
-    *)    _icn="imagePath.img_projection_ios_n"; _ics="imagePath.img_projection_ios_s" ;;
+    aa)   _dp="android" ;;
+    both) _dp="" ;;
+    *)    _dp="ios" ;;
   esac
   for th in eco3.0 new2.0 genesis; do
     f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
@@ -1389,13 +1389,14 @@ bt_ui_bind(){
     grep -q " $f " /proc/mounts 2>/dev/null && continue
     if [ "$th" = genesis ]; then _pre="imagePath.preIMG_btn_bt_popup_138"; else _pre="imagePath.preIMG_mess_bt_bottom"; fi
     out="$R/bt_ui_$th.qml"
-    AWK_ICN="$_icn" AWK_ICS="$_ics" AWK_PRE="$_pre" awk '
+    AWK_DP="$_dp" AWK_WM="$_wm" AWK_PRE="$_pre" awk '
       /\/\/Icon Drag/ && !done {
         print "    //Wireless Projection Switcher (addioCable)"
         print "    General_IconButton{"
         print "        id: idIconWirelessCP"
         print "        z: 2"
         print "        property string targetMac: (typeof address !== \"undefined\" && address !== \"\") ? address : ((typeof deviceAdr !== \"undefined\") ? deviceAdr : \"\")"
+        print "        property string devProto: \"" ENVIRON["AWK_DP"] "\""
         print "        property bool switching: false"
         print "        x: idIconHandsfree.visible ? (idIconHandsfree.x - 141) : (idIconmusic.visible ? (idIconmusic.x - 141) : (imageEdit.visible ? 1016 : 1109))"
         print "        anchors.verticalCenter: parent.verticalCenter"
@@ -1404,10 +1405,27 @@ bt_ui_bind(){
         print "        preImagePath: " ENVIRON["AWK_PRE"]
         print "        visible: !idIconphone.visible && targetMac !== \"\""
         print "        selected: switching"
-        print "        iconN: " ENVIRON["AWK_ICN"]
-        print "        iconP: " ENVIRON["AWK_ICS"]
-        print "        iconS: " ENVIRON["AWK_ICS"]
-        print "        Timer { id: swResetTimer; interval: 2000; onTriggered: idIconWirelessCP.switching = false }"
+        print "        iconN: devProto === \"ios\" ? imagePath.img_projection_ios_d : (devProto === \"android\" ? imagePath.img_projection_android_d : imagePath.img_projection_nor)"
+        print "        iconP: devProto === \"ios\" ? imagePath.img_projection_ios_s : (devProto === \"android\" ? imagePath.img_projection_android_s : imagePath.img_projection_nor)"
+        print "        iconS: devProto === \"ios\" ? imagePath.img_projection_ios_s : (devProto === \"android\" ? imagePath.img_projection_android_s : imagePath.img_projection_nor)"
+        print "        function refreshProto() {"
+        print "            if (\"" ENVIRON["AWK_WM"] "\" !== \"both\" || targetMac === \"\") return;"
+        print "            var px = new XMLHttpRequest();"
+        print "            px.onreadystatechange = function() {"
+        print "                if (px.readyState === XMLHttpRequest.DONE && px.status === 200) {"
+        print "                    var t = px.responseText.trim();"
+        print "                    if (t === \"ios\" || t === \"android\") { idIconWirelessCP.devProto = t; }"
+        print "                    else if (!protoRetryTimer.running && !idIconWirelessCP.protoRetried) { idIconWirelessCP.protoRetried = true; protoRetryTimer.start(); }"
+        print "                }"
+        print "            };"
+        print "            px.open(\"GET\", \"http://127.0.0.1:7099/proto?addr=\" + encodeURIComponent(targetMac), true);"
+        print "            px.send();"
+        print "        }"
+        print "        property bool protoRetried: false"
+        print "        Timer { id: protoRetryTimer; interval: 2500; onTriggered: idIconWirelessCP.refreshProto() }"
+        print "        Component.onCompleted: refreshProto()"
+        print "        onTargetMacChanged: { protoRetried = false; refreshProto(); }"
+        print "        Timer { id: swResetTimer; interval: 2000; onTriggered: { idIconWirelessCP.switching = false; idIconWirelessCP.refreshProto(); } }"
         print "        onBtnClicked: {"
         print "            switching = true;"
         print "            swResetTimer.restart();"

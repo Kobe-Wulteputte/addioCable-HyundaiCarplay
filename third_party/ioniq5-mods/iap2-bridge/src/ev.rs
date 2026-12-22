@@ -383,7 +383,13 @@ pub fn status_value(
     map.insert("batteryMinWh".into(), serde_json::json!(0));
     map.insert("batteryMaxWh".into(), serde_json::json!(profile.battery_wh));
 
-    let soc = fixed_soc.or(tel.soc_pct).filter(|p| (0.0..=100.0).contains(p));
+    // Hyundai/Kia instrument clusters and EV screens truncate 0.5% BMS Display SoC half-steps
+    // (`72.5% -> 72%`), whereas iOS rounds half-up (`72.5% -> 73%`), which could make Apple Maps
+    // display a starting/arrival SoC 1% higher than the speedometer. Floor live CAN SoC to the
+    // cluster's displayed integer percent while keeping explicit `fixed_soc` overrides exact.
+    let soc = fixed_soc
+        .or_else(|| tel.soc_pct.map(f64::floor))
+        .filter(|p| (0.0..=100.0).contains(p));
     if let Some(soc) = soc {
         let e3 = (soc * 1000.0).round() as u32;
         let wh = (profile.battery_wh as u64 * e3 as u64 / 100_000) as u32;
@@ -682,6 +688,9 @@ pub async fn follow_live(
                             let mut dirty = false;
                             let mut last_push: Option<Instant> = None;
                             let mut first_fix_deadline: Option<Instant> = None;
+                            let mut disk_fallback_deadline: Option<Instant> =
+                                (fixed_soc.is_none() && tel.soc_pct.is_none() && last_persisted_soc.is_some())
+                                    .then(|| Instant::now() + Duration::from_secs(3));
                             let mut had_soc = tel.soc_pct.is_some();
                             let mut last_logged_soc: Option<f64> = None;
                             let mut last_logged_chg: Option<bool> = None;
@@ -696,7 +705,7 @@ pub async fn follow_live(
                                         Some(base + FOLLOW_EVERY)
                                     }
                                 } else {
-                                    None
+                                    disk_fallback_deadline
                                 };
 
                                 let mut do_push = false;
@@ -770,6 +779,16 @@ pub async fn follow_live(
                                             std::future::pending::<()>().await;
                                         }
                                     } => {
+                                        if !dirty {
+                                            disk_fallback_deadline = None;
+                                            if !had_soc && tel.soc_pct.is_none() {
+                                                if let Some(saved) = last_persisted_soc {
+                                                    tel.soc_pct = Some(saved);
+                                                    dirty = true;
+                                                    log!("ev: no live CAN SoC after 3 s - seeding saved fallback {saved:.1}% from {soc_file}");
+                                                }
+                                            }
+                                        }
                                         do_push = true;
                                     }
                                 }
@@ -783,6 +802,7 @@ pub async fn follow_live(
                                         last_push = Some(Instant::now());
                                         if tel.soc_pct.is_some() {
                                             had_soc = true;
+                                            disk_fallback_deadline = None;
                                         }
                                         if let Some(soc) = tel.soc_pct {
                                             write_soc_atomic(TMP_SOC_FILE, soc);
@@ -799,14 +819,16 @@ pub async fn follow_live(
                                         let should_log = last_logged_soc.is_none()
                                             || cur_chg != last_logged_chg
                                             || match (tel.soc_pct, last_logged_soc) {
-                                                (Some(s), Some(p)) => (s - p).abs() >= 1.0,
+                                                (Some(s), Some(p)) => (s - p).abs() >= 0.5,
                                                 _ => false,
                                             };
                                         if should_log {
+                                            let clu_soc = tel.soc_pct.map(|s| s.floor() as u32);
                                             log!(
-                                                "ev: can {} -> soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={})",
+                                                "ev: can {} -> raw_soc={:?}% cluster_soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={})",
                                                 can_iface.trim(),
                                                 tel.soc_pct,
+                                                clu_soc,
                                                 tel.range_km,
                                                 tel.is_charging(),
                                                 tel.charging,
@@ -968,6 +990,33 @@ pub fn with_models_for(models: &EvModels, frame: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Format outgoing `0xA101` (`VehicleStatusUpdate`) EV parameters for transparent diagnostic logging.
+pub fn summarize_status_update(frame: &[u8]) -> String {
+    if frame.len() < 6 {
+        return "short".to_string();
+    }
+    let mut range_km: Option<u16> = None;
+    let mut wh: Option<u32> = None;
+    let mut max_wh: Option<u32> = None;
+    let mut pct_e3: Option<u32> = None;
+    let mut chg: Option<bool> = None;
+    let mut conn: Option<u8> = None;
+    for (id, val) in split_params(&frame[6..]) {
+        match (id, val) {
+            (3 | 11, [a, b]) => range_km = Some(u16::from_be_bytes([*a, *b])),
+            (22, [a, b, c, d]) => wh = Some(u32::from_be_bytes([*a, *b, *c, *d])),
+            (23, [a, b, c, d]) => max_wh = Some(u32::from_be_bytes([*a, *b, *c, *d])),
+            (24, [a, b, c, d]) => pct_e3 = Some(u32::from_be_bytes([*a, *b, *c, *d])),
+            (25, [b]) => chg = Some(*b != 0),
+            (28, [b]) => conn = Some(*b),
+            _ => {}
+        }
+    }
+    format!(
+        "pctE3={pct_e3:?} wh={wh:?}/{max_wh:?} range={range_km:?}km chg={chg:?} conn={conn:?}"
+    )
+}
+
 /// a 0xA101 with the charging and consumption models appended; other frames unchanged
 #[allow(dead_code)]
 pub fn with_models(frame: Vec<u8>) -> Vec<u8> {
@@ -1015,10 +1064,11 @@ impl<C: ControlChannel + Send> ControlChannel for EvChannel<C> {
                 }
                 STATUS_UPDATE => {
                     let out = with_models_for(&self.models, frame);
+                    let summary = summarize_status_update(&out);
                     self.last_status = Some(out.clone());
                     self.last_status_at = Some(tokio::time::Instant::now());
                     log!(
-                        "ev: vehicle status -> phone ({} bytes, with the charging + consumption models)",
+                        "ev: vehicle status -> phone ({} bytes, {summary})",
                         out.len()
                     );
                     out
@@ -1613,6 +1663,39 @@ mod tests {
     #[test]
     fn greencar_initial_request_dbus_signature_is_ay() {
         assert_eq!(<(&[u8],) as zbus::zvariant::Type>::SIGNATURE, "ay");
+    }
+
+    #[test]
+    fn cluster_integer_soc_alignment_and_outgoing_a101_summary() {
+        let eu = test_profile(false, BATTERY_WH, PLUGS, false);
+        let tel = EvTelemetry {
+            soc_pct: Some(72.5),
+            range_km: Some(262),
+            low_soc_warn: Some(false),
+            charging: Some(false),
+            has_disp_soc: true,
+            has_vcu_dte: true,
+            ..Default::default()
+        };
+        // Live CAN 72.5% floors to 72% (matching Kia/Hyundai speedometer) -> 72_000 e3, 55_728 Wh
+        let v = status_value(&eu, &tel, None, None);
+        assert_eq!(v["batteryPercentE3"], serde_json::json!(72_000));
+        assert_eq!(v["batteryWh"], serde_json::json!(55_728));
+
+        // Explicit fixed_soc override stays exact
+        let v_fixed = status_value(&eu, &tel, Some(72.5), None);
+        assert_eq!(v_fixed["batteryPercentE3"], serde_json::json!(72_500));
+
+        let mut st = VehicleStatus::default();
+        st.merge(&v);
+        let frame = with_models_for(
+            &EvModels::for_profile(&eu),
+            st.update(Fuels { electric: true, ..Default::default() }).encode(),
+        );
+        let summary = summarize_status_update(&frame);
+        assert!(summary.contains("pctE3=Some(72000)"), "summary={summary}");
+        assert!(summary.contains("wh=Some(55728)/Some(77400)"), "summary={summary}");
+        assert!(summary.contains("range=Some(262)km"), "summary={summary}");
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

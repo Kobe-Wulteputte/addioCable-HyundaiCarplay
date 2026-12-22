@@ -486,7 +486,7 @@ while :; do
 		append_telemetry_row
 		trim_ram_logs
 
-		cur_glitch=$(grep 'glitches +' "$R/cpaac.log" 2>/dev/null | grep -v 'glitches +0 ' | tail -n 1)
+		cur_glitch=$(grep 'glitches +' "$R/cpaac.log" 2>/dev/null | grep -v 'glitches +0 ' | grep -v ', 0 below zero,' | tail -n 1)
 		if [ -n "$cur_glitch" ] && [ "$cur_glitch" != "$prev_glitch" ]; then
 			save_session_logs
 			record_event "AUDIO_GLITCH" "$cur_glitch"

@@ -1,6 +1,8 @@
 //! Wireless Android Auto WPP RFCOMM bridge, protocol classifier, and per-MAC phone cache.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +24,14 @@ const WPP_POST_INFO_IDLE: Duration = Duration::from_secs(4);
 pub enum SppProto {
     CarPlay,
     AndroidAuto,
+}
+
+pub fn proto_tag(proto: Option<SppProto>) -> &'static str {
+    match proto {
+        Some(SppProto::CarPlay) => "ios",
+        Some(SppProto::AndroidAuto) => "android",
+        None => "unknown",
+    }
 }
 
 /// Classify an RFCOMM `SerialPort` D-Bus object by its UUIDs and service name.
@@ -217,10 +227,12 @@ pub fn extract_mac(s: &str) -> Option<String> {
     None
 }
 
-/// Persistent `MAC -> SppProto` cache so dual-mode reconnects dial the right protocol immediately.
+/// Persistent `MAC -> SppProto` cache so dual-mode reconnects dial the right protocol immediately,
+/// paired with a lock-free/RwLock in-memory map served to BluetoothHMI over `127.0.0.1:7099/proto`.
 pub struct PhoneCache {
     path: String,
     entries: Vec<(String, SppProto)>,
+    live: Arc<StdRwLock<HashMap<String, SppProto>>>,
 }
 
 impl PhoneCache {
@@ -251,7 +263,16 @@ impl PhoneCache {
             let drop_n = entries.len() - MAX_CACHE_ENTRIES;
             entries.drain(..drop_n);
         }
-        Self { path: path.to_string(), entries }
+        let map: HashMap<String, SppProto> = entries.iter().cloned().collect();
+        Self {
+            path: path.to_string(),
+            entries,
+            live: Arc::new(StdRwLock::new(map)),
+        }
+    }
+
+    pub fn shared_map(&self) -> Arc<StdRwLock<HashMap<String, SppProto>>> {
+        self.live.clone()
     }
 
     pub fn get(&self, mac_or_path: &str) -> Option<SppProto> {
@@ -263,6 +284,9 @@ impl PhoneCache {
         let Some(mac) = extract_mac(mac_or_path) else {
             return;
         };
+        if let Ok(mut guard) = self.live.write() {
+            guard.insert(mac.clone(), proto);
+        }
         if self.entries.last().is_some_and(|(m, p)| m == &mac && *p == proto) {
             return;
         }
@@ -589,8 +613,12 @@ mod tests {
         let path = p.to_str().unwrap();
 
         let mut cache = PhoneCache::load(path);
+        let shared = cache.shared_map();
         cache.record("aa:bb:cc:dd:ee:01", SppProto::CarPlay);
         cache.record("/dev_aa_bb_cc_dd_ee_02", SppProto::AndroidAuto);
+        assert_eq!(proto_tag(shared.read().unwrap().get("AA:BB:CC:DD:EE:01").copied()), "ios");
+        assert_eq!(proto_tag(shared.read().unwrap().get("AA:BB:CC:DD:EE:02").copied()), "android");
+        assert_eq!(proto_tag(None), "unknown");
 
         let reloaded = PhoneCache::load(path);
         assert_eq!(reloaded.get("AA:BB:CC:DD:EE:01"), Some(SppProto::CarPlay));

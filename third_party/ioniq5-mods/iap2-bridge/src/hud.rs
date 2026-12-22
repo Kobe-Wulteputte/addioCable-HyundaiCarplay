@@ -630,6 +630,7 @@ pub struct Hud {
     tz_min: i32,
     last_rx: Option<Instant>,
     arrived_at: Option<Instant>,
+    arrived_latched: bool,
     sent: Frames,
     active: bool,
     aa_guiding: bool,
@@ -780,6 +781,7 @@ impl Hud {
             tz_min: 0,
             last_rx: None,
             arrived_at: None,
+            arrived_latched: false,
             sent: Frames::default(),
             active: false,
             aa_guiding: false,
@@ -889,6 +891,16 @@ impl Hud {
     }
 
     fn guidance(&mut self, m: RouteGuidanceUpdate) {
+        if matches!(m.state, Some(s) if s != 2) {
+            self.arrived_latched = false;
+        }
+        let next_state = m.state.or(self.route.state);
+        if self.arrived_latched && matches!(next_state, None | Some(2)) {
+            // Once ARRIVED_HOLD (10 s) has finished and blanked the cluster, ignore repeated 1 Hz
+            // `state == Some(2)` arrival keepalives from iOS until a new active route begins.
+            self.last_rx = Some(Instant::now());
+            return;
+        }
         let r = &mut self.route;
         if m.state == Some(0) {
             *r = Route::default();
@@ -961,6 +973,7 @@ impl Hud {
             self.end("no guidance from the phone");
         } else if self.arrived_at.is_some_and(|t| t.elapsed() > ARRIVED_HOLD) {
             self.end("arrived");
+            self.arrived_latched = true;
         } else if self.last_refresh.elapsed() >= REFRESH {
             self.render(Refresh::All);
         } else if self.last_fast.elapsed() >= REFRESH_FAST {
@@ -1024,6 +1037,7 @@ impl Hud {
         }
         match status {
             1 => {
+                self.arrived_latched = false;
                 if !self.aa_guiding {
                     self.route = Route::default();
                     self.aa_guiding = true;
@@ -1146,9 +1160,14 @@ impl Hud {
             );
         }
         if event == 19 && self.route.dist_to_maneuver == Some(0) {
+            if self.arrived_latched {
+                self.last_rx = Some(Instant::now());
+                return;
+            }
             self.route.state = Some(2);
             self.arrived_at.get_or_insert_with(Instant::now);
         } else {
+            self.arrived_latched = false;
             self.route.state = Some(1);
             self.arrived_at = None;
         }
@@ -1189,8 +1208,17 @@ impl Hud {
             .and_then(|m| m.maneuver_type)
             .is_some_and(|t| t == 12);
         if is_dest && d_m == 0 {
+            if self.arrived_latched {
+                self.last_rx = Some(Instant::now());
+                return;
+            }
             self.route.state = Some(2);
             self.arrived_at.get_or_insert_with(Instant::now);
+        } else if d_m > 0 {
+            self.arrived_latched = false;
+            if self.route.state.is_none() || matches!(self.route.state, Some(0) | Some(2)) {
+                self.route.state = Some(1);
+            }
         } else if self.route.state.is_none() || self.route.state == Some(0) {
             self.route.state = Some(1);
         }
@@ -1202,6 +1230,7 @@ impl Hud {
     pub fn end(&mut self, why: &str) {
         self.route = Route::default();
         self.arrived_at = None;
+        self.arrived_latched = false;
         self.aa_guiding = false;
         if !self.active {
             return;
@@ -1259,6 +1288,9 @@ impl Hud {
 
     /// What the cluster/HUD should show now; None while there is nothing to guide.
     pub fn frames(&self) -> Option<Frames> {
+        if self.arrived_latched {
+            return None;
+        }
         let r = &self.route;
         match r.state {
             Some(1) | Some(2) | Some(3) | Some(5) | Some(6) => {}
@@ -2770,5 +2802,42 @@ mod tests {
             detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/app/bin/AppHomeScreen", "-et:16"])]),
             Some("-et:16 (PHEV)")
         );
+    }
+
+    #[test]
+    fn arrived_hold_ends_once_without_11s_oscillation_and_resumes_on_new_route() {
+        let mut h = Hud::new_for_car("", "2d", "Elantra");
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.state = Some(2);
+        u.distance_to_maneuver = Some(0);
+        u.distance_remaining = Some(0);
+        let arrived_pkt = u.encode();
+
+        // First arrival update starts HUD guidance with the arrived flag (0x71).
+        h.on_frame(&arrived_pkt);
+        assert!(h.active);
+        assert!(!h.arrived_latched);
+        let f = h.frames().expect("arrived frame during 10s hold");
+        assert_eq!(f.can[0].1[0], 0x71);
+
+        // Simulate ARRIVED_HOLD (10 s) expiring -> guidance ends cleanly and latches arrival.
+        h.arrived_at = Some(Instant::now() - ARRIVED_HOLD - Duration::from_millis(50));
+        h.tick();
+        assert!(!h.active, "HUD must deactivate after ARRIVED_HOLD");
+        assert!(h.arrived_latched, "arrival latch must prevent duplicate state=2 oscillation");
+
+        // Subsequent 1 Hz `state = Some(2)` keepalives from iOS must NOT restart guidance.
+        for _ in 0..5 {
+            h.on_frame(&arrived_pkt);
+            assert!(!h.active, "duplicate post-arrival state=2 must stay quiescent");
+            assert!(h.frames().is_none());
+        }
+
+        // Starting a new route (`state = Some(1)` or `Some(3)`) immediately clears the latch.
+        u.state = Some(3);
+        h.on_frame(&u.encode());
+        assert!(!h.arrived_latched);
+        assert!(h.active);
+        assert!(h.frames().is_some());
     }
 }

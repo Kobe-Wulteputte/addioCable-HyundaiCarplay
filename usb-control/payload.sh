@@ -268,7 +268,7 @@ if [ -f "$usb_root/pull-libs" ]; then
 fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
-if has_marker collect || has_marker logs || has_marker collect-keep; then
+if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has_marker deploy && ! has_marker deploy-all; then
 	if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
 		sh "$usb_root/scripts/collect_logs.sh" "$usb_root"
 		log "collect: ran usb scripts/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"

@@ -246,20 +246,31 @@ async fn wait_for_adapter(conn: &Connection) -> Vec<vbtd::Obj> {
     }
 }
 
-/// Parse `GET /switch?addr=AA%3ABB%3A... HTTP/1.1` from the BluetoothHMI QML switcher button.
-fn parse_switch_addr(req: &str) -> Option<String> {
+/// Parse `GET /<endpoint>?addr=AA%3ABB%3A... HTTP/1.1` from the BluetoothHMI QML switcher button.
+fn parse_http_query_addr(req: &str, prefix: &str) -> Option<String> {
     let line = req.lines().next()?;
     let path = line.split_whitespace().nth(1)?;
-    let query = path.strip_prefix("/switch?")?;
+    let query = path.strip_prefix(prefix)?;
     for pair in query.split('&') {
         if let Some(raw) = pair.strip_prefix("addr=") {
             let decoded = raw.replace("%3A", ":").replace("%3a", ":").trim().to_string();
-            if decoded.len() >= 12 && decoded.len() <= 24 && decoded.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'-') {
+            if decoded.len() >= 12
+                && decoded.len() <= 24
+                && decoded.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'-' || b == b'_')
+            {
                 return Some(decoded);
             }
         }
     }
     None
+}
+
+fn parse_switch_addr(req: &str) -> Option<String> {
+    parse_http_query_addr(req, "/switch?")
+}
+
+fn parse_proto_addr(req: &str) -> Option<String> {
+    parse_http_query_addr(req, "/proto?").and_then(|a| aa::extract_mac(&a))
 }
 
 fn mac_eq(a: &str, b: &str) -> bool {
@@ -275,9 +286,13 @@ fn mac_eq(a: &str, b: &str) -> bool {
     }
 }
 
-/// Loopback HTTP trigger (`127.0.0.1:7099/switch?addr=<MAC>`) called by BluetoothHMI's QML
-/// CarPlay button so the driver can switch wireless CarPlay between paired iPhones from the HU.
-fn spawn_switch_server(tx: mpsc::Sender<String>) {
+/// Loopback HTTP trigger (`127.0.0.1:7099/switch?addr=<MAC>` and `/proto?addr=<MAC>`) called by
+/// BluetoothHMI's QML projection button so the driver sees the right per-device CarPlay / AA icon
+/// and can switch wireless projection between paired phones from the head unit.
+fn spawn_switch_server(
+    tx: mpsc::Sender<String>,
+    proto_map: Arc<std::sync::RwLock<HashMap<String, aa::SppProto>>>,
+) {
     tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:7099").await {
             Ok(l) => {
@@ -302,7 +317,7 @@ fn spawn_switch_server(tx: mpsc::Sender<String>) {
                         );
                     }
                 }
-                log!("switch: listening on 127.0.0.1:7099 for BluetoothHMI CarPlay switcher");
+                log!("switch: listening on 127.0.0.1:7099 for BluetoothHMI projection switcher + /proto");
                 l
             }
             Err(e) => {
@@ -313,6 +328,7 @@ fn spawn_switch_server(tx: mpsc::Sender<String>) {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { continue };
             let tx = tx.clone();
+            let proto_map = proto_map.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 512];
                 let n = match tokio::time::timeout(Duration::from_secs(1), sock.read(&mut buf)).await {
@@ -323,6 +339,9 @@ fn spawn_switch_server(tx: mpsc::Sender<String>) {
                 let body = if let Some(addr) = parse_switch_addr(&req) {
                     let _ = tx.try_send(addr);
                     "OK"
+                } else if let Some(mac) = parse_proto_addr(&req) {
+                    let p = proto_map.read().ok().and_then(|g| g.get(&mac).copied());
+                    aa::proto_tag(p)
                 } else {
                     "NO"
                 };
@@ -541,19 +560,17 @@ async fn connect_spp_clean(
     r
 }
 
-/// Resolve a paired phone's wireless projection protocol from `PhoneCache` or vbtd `Device`
-/// attributes (`UUIDs`, `EirUuid128`, `VendorId`, `Modalias`).
+/// Resolve a paired phone's wireless projection protocol from authoritative vbtd `Device`
+/// attributes (`UUIDs`, `EirUuid128`, `VendorId`, `Modalias`) FIRST, falling back to `PhoneCache`
+/// only when vbtd has not populated identifying attributes yet. This guarantees a stale or
+/// misclassified cache entry can never override Apple `VendorId` (`0x004C`/`0x05AC`) or SDP UUIDs.
 async fn resolve_phone_proto(
     conn: &Connection,
     d: &vbtd::Obj,
     mac: Option<&str>,
     phone_cache: &mut aa::PhoneCache,
 ) -> Option<aa::SppProto> {
-    if let Some(m) = mac {
-        if let Some(p) = phone_cache.get(m) {
-            return Some(p);
-        }
-    }
+    let cached = mac.and_then(|m| phone_cache.get(m));
     let uuids = if d.has("getUUIDsAttribute") {
         vbtd::attr_vec(conn, d, "getUUIDsAttribute").await.unwrap_or_default()
     } else {
@@ -575,17 +592,40 @@ async fn resolve_phone_proto(
         None
     };
     if let Some(p) = aa::classify_device_attrs(&uuids, &eir, vid, modalias.as_deref()) {
-        log!(
-            "detected {p:?} for {} from vbtd attributes (vid={vid:?}, modalias={modalias:?}, uuids={})",
-            d.path,
-            uuids.len() + eir.len()
-        );
+        if cached != Some(p) {
+            log!(
+                "detected {p:?} for {} from vbtd attributes (vid={vid:?}, modalias={modalias:?}, uuids={}, cached={cached:?})",
+                d.path,
+                uuids.len() + eir.len()
+            );
+        }
         if let Some(m) = mac {
             phone_cache.record(m, p);
         }
         return Some(p);
     }
-    None
+    cached
+}
+
+/// Pre-seed `PhoneCache` (and `/proto` UI icon map) from vbtd `Device` attributes for all paired
+/// phones so iPhones (`VendorId 0x004C`/`0x05AC`, `iAP2` UUIDs) and Android phones (`AA` UUIDs)
+/// have accurate per-device icons and protocol classification before any connection attempt.
+async fn refresh_paired_device_protos(
+    conn: &Connection,
+    devs: &[vbtd::Obj],
+    phone_cache: &mut aa::PhoneCache,
+) {
+    for d in devs {
+        let mac = if d.has("getAddressAttribute") {
+            vbtd::attr(conn, d, "getAddressAttribute")
+                .await
+                .and_then(|a| aa::extract_mac(&a))
+        } else {
+            None
+        }
+        .or_else(|| aa::extract_mac(&d.path));
+        let _ = resolve_phone_proto(conn, d, mac.as_deref(), phone_cache).await;
+    }
 }
 
 /// Infer the active Bluetooth phone's MAC from vbtd's `SerialPort` or connected `Device` objects
@@ -622,8 +662,8 @@ async fn infer_active_mac(conn: &Connection) -> Option<String> {
     None
 }
 
-/// Resolve the connected Bluetooth peer's wireless projection protocol from `PhoneCache` or
-/// vbtd `Device` attributes (`VendorId`, `Modalias`, `UUIDs`, `EirUuid128`).
+/// Resolve the connected Bluetooth peer's wireless projection protocol from vbtd `Device`
+/// attributes (`VendorId`, `Modalias`, `UUIDs`, `EirUuid128`) first, then `PhoneCache`.
 async fn resolve_connected_peer_proto(
     conn: &Connection,
     hint_mac: Option<&str>,
@@ -633,13 +673,9 @@ async fn resolve_connected_peer_proto(
     if mac.is_none() {
         mac = infer_active_mac(conn).await;
     }
-    if let Some(m) = mac.as_deref() {
-        if let Some(p) = phone_cache.get(m) {
-            return (Some(p), mac);
-        }
-    }
     let Some(pid) = vbtd::vbtd_pid() else {
-        return (None, mac);
+        let cached = mac.as_deref().and_then(|m| phone_cache.get(m));
+        return (cached, mac);
     };
     let devs: Vec<vbtd::Obj> = vbtd::discover(conn, pid)
         .await
@@ -690,7 +726,8 @@ async fn resolve_connected_peer_proto(
         let proto = resolve_phone_proto(conn, &d, mac.as_deref(), phone_cache).await;
         return (proto, mac);
     }
-    (None, mac)
+    let cached = mac.as_deref().and_then(|m| phone_cache.get(m));
+    (cached, mac)
 }
 
 /// Fallback protocol when an inbound RFCOMM channel stays silent and neither `SerialPort` UUIDs
@@ -780,29 +817,13 @@ async fn dial_device_projection(
         *last_outbound = Some((proto, mac.clone(), Instant::now()));
         let r = connect_spp_clean(conn, d, uuid, svc, cleanup_uuids, rec_rx, chan_tx, known_ports).await;
         if matches!(r, Ok(0)) {
-            if let Some(m) = mac.as_deref() {
-                phone_cache.record(m, proto);
-            }
+            // Note: vbtd's ConnectSPP returns Ok(0) asynchronously when the SDP/RFCOMM request is
+            // queued, BEFORE verifying the remote phone supports `uuid`. Do NOT persist `proto` in
+            // `PhoneCache` here; verified iAP2/WPP handshakes and vbtd attributes record the cache.
             return DialOutcome::Connected(proto);
         }
     }
     DialOutcome::Failed
-}
-
-/// Car-side SPP connection: ConnectSPP on every vbtd Device object.
-async fn connect_phone(
-    conn: &Connection,
-    uuid: &str,
-    service_name: &str,
-    cleanup_uuids: &[&str],
-    rec_rx: &mut mpsc::UnboundedReceiver<fifo::Rec>,
-    chan_tx: &watch::Sender<Option<u16>>,
-    known_ports: &mut Vec<String>,
-) {
-    let Some(pid) = vbtd::vbtd_pid() else { return };
-    for d in vbtd::discover(conn, pid).await.iter().filter(|o| o.has("ConnectSPP")) {
-        let _ = connect_spp_clean(conn, d, uuid, service_name, cleanup_uuids, rec_rx, chan_tx, known_ports).await;
-    }
 }
 
 async fn serial_ports(conn: &Connection) -> Vec<String> {
@@ -1088,8 +1109,9 @@ async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str
 
 async fn run(mut c: conf::Conf) {
     state("start");
+    let mut phone_cache = aa::PhoneCache::load(&c.phone_cache_file);
     let (switch_tx, mut switch_rx) = mpsc::channel::<String>(8);
-    spawn_switch_server(switch_tx);
+    spawn_switch_server(switch_tx, phone_cache.shared_map());
     let (aa_nav_tx, mut aa_nav_rx) = mpsc::unbounded_channel::<String>();
     if c.mode.has_aa() {
         spawn_aa_nav_reader(&c.aa_nav_sock, aa_nav_tx);
@@ -1123,11 +1145,22 @@ async fn run(mut c: conf::Conf) {
     // Apple Maps EV routing: what the phone gets when it asks for the vehicle status (ev.rs)
     let vehicle = Arc::new(Vehicle::default());
     if c.ev {
-        // a fixed charge from the config, else the car's last cached/saved one, then live CAN
+        // When live SocketCAN is enabled, only pre-seed immediately from same-boot tmpfs
+        // (`/run/iap2bt/ev-soc`) or a fixed config override so a stale `/rw_data/om/ev-soc`
+        // (persisted on >=5% steps) never sends a higher previous-drive SoC before micom answers
+        // `SetGreenCarInitialRequest` (~160 ms). `follow_live` falls back to `ev_soc_file` after 3 s
+        // only if no live CAN fix arrives.
+        let can_on = {
+            let s = c.ev_can_iface.trim();
+            !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+        };
         let live = c
             .ev_soc
             .is_none()
-            .then(|| ev::read_soc("/run/iap2bt/ev-soc").or_else(|| ev::read_soc(&c.ev_soc_file)))
+            .then(|| {
+                ev::read_soc("/run/iap2bt/ev-soc")
+                    .or_else(|| (!can_on).then(|| ev::read_soc(&c.ev_soc_file)).flatten())
+            })
             .flatten();
         let init_tel = ev::EvTelemetry {
             soc_pct: live,
@@ -1141,8 +1174,9 @@ async fn run(mut c: conf::Conf) {
             c.ev_can_iface,
             match (c.ev_soc, live) {
                 (Some(_), _) => "fixed from the config".to_string(),
-                (None, Some(_)) => format!("cached/saved ({})", c.ev_soc_file),
-                (None, None) => format!("awaiting live CAN ({})", c.ev_can_iface),
+                (None, Some(_)) => "cached in tmpfs (/run/iap2bt/ev-soc)".to_string(),
+                (None, None) if can_on => format!("awaiting live CAN ({}, 3s saved fallback)", c.ev_can_iface),
+                (None, None) => format!("saved file ({})", c.ev_soc_file),
             }
         );
         if c.ev_soc.or(live).is_some() {
@@ -1234,7 +1268,6 @@ async fn run(mut c: conf::Conf) {
     let mut aid = 0u64;
     let mut aa_was_active = false;
     let mut aa_poll_ticks = 0u8;
-    let mut phone_cache = aa::PhoneCache::load(&c.phone_cache_file);
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
     let mut pending_uipc_ch: Option<(u16, Instant)> = None;
@@ -1266,6 +1299,9 @@ async fn run(mut c: conf::Conf) {
     // idle thereafter so newly paired phones or walk-away reconnects are caught.
     let is_dev = |o: &vbtd::Obj| o.has("ConnectSPP") && o.has("getConnectedAttribute");
     let mut bt_devs: Vec<vbtd::Obj> = objs.iter().filter(|o| is_dev(o)).cloned().collect();
+    if !bt_devs.is_empty() {
+        refresh_paired_device_protos(&conn, &bt_devs, &mut phone_cache).await;
+    }
     let mut bt_watch = BtReconnectWatch::new(c.connect_after_bt);
     let mut bt_poll = tokio::time::interval(Duration::from_millis(500));
     bt_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1415,7 +1451,7 @@ async fn run(mut c: conf::Conf) {
         let bt_armed = bt_watch.is_enabled(sid + aid, tun_n);
         let bt_due = bt_watch.pending_at();
         let pending_deadline = pending_uipc_ch
-            .map(|(_, at)| tokio::time::Instant::from_std(at + Duration::from_millis(250)));
+            .map(|(_, at)| tokio::time::Instant::from_std(at + Duration::from_millis(PENDING_PROTO_WAIT_MS)));
         let sess_deadline = if tun.is_none() {
             session.as_ref().map(|s| {
                 let limit = if s.start_sent {
@@ -1937,7 +1973,7 @@ async fn run(mut c: conf::Conf) {
                             p.unwrap_or_else(|| fallback_after_inbound_silence(c.mode))
                         }
                     };
-                    log!("Both mode: 250 ms silence on ch={pch} -> starting {chosen:?}");
+                    log!("Both mode: {PENDING_PROTO_WAIT_MS} ms silence on ch={pch} -> starting {chosen:?}");
                     match chosen {
                         aa::SppProto::CarPlay => {
                             sid += 1;
@@ -2100,8 +2136,19 @@ async fn run(mut c: conf::Conf) {
                             if active_bt_mac.is_none() {
                                 active_bt_mac = infer_active_mac(&conn).await;
                             }
-                            if let Some(m) = active_bt_mac.as_deref() {
-                                phone_cache.record(m, aa::SppProto::AndroidAuto);
+                            let (verified_proto, resolved_mac) = resolve_connected_peer_proto(
+                                &conn,
+                                active_bt_mac.as_deref(),
+                                &mut phone_cache,
+                            )
+                            .await;
+                            if active_bt_mac.is_none() {
+                                active_bt_mac = resolved_mac;
+                            }
+                            if verified_proto != Some(aa::SppProto::CarPlay) {
+                                if let Some(m) = active_bt_mac.as_deref() {
+                                    phone_cache.record(m, aa::SppProto::AndroidAuto);
+                                }
                             }
                         } else if !active && aa_was_active {
                             log!("Android Auto wireless projection ended");
@@ -2204,6 +2251,7 @@ async fn run(mut c: conf::Conf) {
                         if changed {
                             log!("{} device object(s) {:.1} s after ListenSPP", fresh_devs.len(),
                                  listened.elapsed().as_secs_f32());
+                            refresh_paired_device_protos(&conn, &fresh_devs, &mut phone_cache).await;
                         }
                         bt_devs = fresh_devs;
                     }
@@ -2269,7 +2317,8 @@ async fn run(mut c: conf::Conf) {
                         early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
                         continue;
                     }
-                    let mut any_ready = false;
+                    let mut dialed_ok = false;
+                    let mut any_attempted = false;
                     if let Some(pid) = vbtd::vbtd_pid() {
                         let devs: Vec<_> = vbtd::discover(&conn, pid)
                             .await
@@ -2277,9 +2326,7 @@ async fn run(mut c: conf::Conf) {
                             .filter(|o| o.has("ConnectSPP"))
                             .collect();
                         for d in &devs {
-                            if d.has("getPairedAttribute")
-                                && vbtd::attr_bool(&conn, d, "getPairedAttribute").await == Some(false)
-                            {
+                            if device_ready_for_auto_spp(&conn, d).await != Some(true) {
                                 continue;
                             }
                             let mac = if d.has("getAddressAttribute") {
@@ -2305,32 +2352,70 @@ async fn run(mut c: conf::Conf) {
                             )
                             .await;
                             if outcome != DialOutcome::NotReady {
-                                any_ready = true;
+                                any_attempted = true;
                             }
                             if matches!(outcome, DialOutcome::Connected(_)) {
+                                dialed_ok = true;
                                 break;
                             }
                         }
                     }
-                    if any_ready {
+                    if dialed_ok {
                         early.remove(0);
                         log!("no SPP connection from the phone {} s after ListenSPP - dialed from the car",
                              listened.elapsed().as_secs());
                         state("connect_early");
+                    } else if listened.elapsed() < Duration::from_secs(EARLY_MAX_WINDOW_SECS) {
+                        let retry_secs = if any_attempted { 3 } else { BT_DEFER_SECS };
+                        early[0] = tokio::time::Instant::now() + Duration::from_secs(retry_secs);
                     } else {
-                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
+                        early.remove(0);
+                        log!("connect_early window ({EARLY_MAX_WINDOW_SECS} s) expired without active BT peer - handing off to bt_watch/connect_tick");
                     }
                 } else {
                     early.clear();
                 }
             }
             _ = connect_tick.tick(), if session.is_none() && tun.is_none() && aa_sess.is_none() && !aa_was_active && c.connect_out => {
-                let (uuid, svc, proto) = match c.mode {
-                    conf::WirelessMode::AndroidAuto => (c.aa_phone_uuid.as_str(), "Android Auto", aa::SppProto::AndroidAuto),
-                    _ => (c.phone_uuid.as_str(), "iAP2", aa::SppProto::CarPlay),
-                };
-                last_outbound = Some((proto, None, Instant::now()));
-                connect_phone(&conn, uuid, svc, &cleanup_uuids, &mut rec_rx, &chan_tx, &mut known_ports).await;
+                if !adapter_is_discoverable(&conn, &adapters).await {
+                    if let Some(pid) = vbtd::vbtd_pid() {
+                        let devs: Vec<_> = vbtd::discover(&conn, pid)
+                            .await
+                            .into_iter()
+                            .filter(|o| o.has("ConnectSPP"))
+                            .collect();
+                        for d in &devs {
+                            if device_ready_for_auto_spp(&conn, d).await != Some(true) {
+                                continue;
+                            }
+                            let mac = if d.has("getAddressAttribute") {
+                                vbtd::attr(&conn, d, "getAddressAttribute")
+                                    .await
+                                    .and_then(|a| aa::extract_mac(&a))
+                            } else {
+                                None
+                            }
+                            .or_else(|| aa::extract_mac(&d.path));
+                            let outcome = dial_device_projection(
+                                &conn,
+                                &c,
+                                d,
+                                mac,
+                                0,
+                                &mut phone_cache,
+                                &mut last_outbound,
+                                &cleanup_uuids,
+                                &mut rec_rx,
+                                &chan_tx,
+                                &mut known_ports,
+                            )
+                            .await;
+                            if matches!(outcome, DialOutcome::Connected(_)) {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             _ = receiver_tick.tick(), if c.mode.has_carplay() && !have_receiver && session.is_none() && tun.is_none() => {
                 have_receiver = fill_receiver(&mut cp, &c.airplay_ports, &c.wifi_iface, &c.shim_identity, &mut last_rx_err).await;
@@ -2350,6 +2435,8 @@ const BT_RETRY_MAX: u8 = 4;
 const BT_RETRY_INTERVAL_SECS: u64 = 5;
 const BT_DEFER_SECS: u64 = 1;
 const BT_PREFERRED_SECS: u64 = 30;
+const PENDING_PROTO_WAIT_MS: u64 = 400;
+const EARLY_MAX_WINDOW_SECS: u64 = 45;
 
 /// Tracks Bluetooth device connection transitions so the bridge issues bounded car-side
 /// `ConnectSPP` attempts (up to `BT_RETRY_MAX` per BT connection episode, spaced by
@@ -2933,6 +3020,11 @@ mod tests {
         );
         assert_eq!(super::parse_switch_addr("GET /other?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n"), None);
         assert_eq!(super::parse_switch_addr("GET /switch?addr=bad! HTTP/1.1\r\n"), None);
+        assert_eq!(
+            super::parse_proto_addr("GET /proto?addr=aa%3Abb%3Acc%3Add%3Aee%3Aff HTTP/1.1\r\n"),
+            Some("AA:BB:CC:DD:EE:FF".to_string())
+        );
+        assert_eq!(super::parse_proto_addr("GET /proto?addr=invalid HTTP/1.1\r\n"), None);
         assert!(super::mac_eq("AA:BB:CC:DD:EE:FF", "aabbccddeeff"));
         assert!(super::mac_eq("aa-bb-cc-dd-ee-ff", "AA:BB:CC:DD:EE:FF"));
         assert!(!super::mac_eq("AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:00"));
