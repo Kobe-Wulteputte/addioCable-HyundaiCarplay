@@ -21,7 +21,7 @@
 // a time (car test of 2026-12-22; 2 does not switch it off). 0 = off, as for AUTO and A/C next to it.
 //
 // A tap is a goal: send, wait for the car to say on CAN that it did it, try again a few times, give up.
-use crate::climate_can::Frames;
+use crate::climate_can::{self, Frames};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,21 @@ fn set(id: u16, byte: usize, value: u8) -> Frame {
 
 const OFF: u8 = 0x0F;
 const DEFROST: u8 = 0xF7;
+
+/// (heating, ventilation) steps of the seat this key is about
+fn steps(key: &str, frames: &Frames) -> Option<(i64, i64)> {
+    let seat = ["driverSeatHeating", "passengerSeatHeating"].iter().position(|k| *k == key)?;
+    Some(climate_can::seat_steps(frames.seat_options()[seat].unwrap_or(7)))
+}
+
+/// a two-step seat's second step is the car's "high", which is 3 for command()
+fn on_the_car(key: &str, target: &Value, frames: &Frames) -> Value {
+    match (steps(key, frames), target.as_i64()) {
+        (Some((2, _)), Some(2)) => json!(3),
+        (Some((_, 2)), Some(-2)) => json!(-3),
+        _ => target.clone(),
+    }
+}
 
 /// the frames for "make `key` `target`", given what the car shows now; `step`: a setpoint one notch at a time
 fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
@@ -266,6 +281,8 @@ impl Commands {
                 Some("the car has not shown this value yet")
             } else if !apart && !(target == json!(true) && matches!(key, "on" | "maxDefrost")) && car.get("on") != Some(&json!(true)) {
                 Some("the climate is off")
+            } else if steps(key, frames).zip(target.as_i64()).is_some_and(|((heat, vent), l)| l > heat || l < -vent) {
+                Some("this seat does not have it")
             } else if command(key, &target, &now, false).is_none() {
                 Some("no command for it")
             } else {
@@ -336,7 +353,7 @@ impl Commands {
             }
             // the direct setpoint did not work: the arrows of the stock screen
             g.step |= g.total > 0 && (TEMPERATURES.contains(&g.key) || g.key == "maxDefrost");
-            let Some(out) = command(g.key, &g.target, &g.seen, g.step) else { continue };
+            let Some(out) = command(g.key, &on_the_car(g.key, &g.target, frames), &g.seen, g.step) else { continue };
             g.sent = Some(now);
             g.tries += 1;
             g.total += 1;
@@ -667,7 +684,7 @@ mod tests {
 
     fn write(c: &mut Commands, values: Value, f: &Frames, at: Instant) -> Vec<String> {
         let phone = values.as_object().unwrap().clone();
-        let keys = ["driverTargetC", "ac", "auto", "maxAc", "frontWindowHeating", "rearWindowHeating"];
+        let keys = ["driverTargetC", "ac", "auto", "maxAc", "frontWindowHeating", "rearWindowHeating", "driverSeatHeating"];
         let written: Vec<_> = keys.into_iter().filter(|k| phone.contains_key(*k)).collect();
         c.ask(Allowed::All, &written, &phone, f, at)
     }
@@ -752,6 +769,26 @@ mod tests {
             assert!(out.iter().all(known));
             assert_eq!(h(&out), [format!("04 9F 08 FF FF FF FF {byte} FF FF FF"), "04 9F 08 FF FF FF FF FF FF FF FF".into()]);
             assert!(c.next(to, t + GAP).0.is_empty() && c.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_what_the_seat_has() {
+        let climate = "E038001#0000001112131401 E038201#0000000100020900 E038301#0000001000000000 E038401#0000000400000003";
+        let t = Instant::now();
+        // (option, level asked for, the first frame's d4 or nothing sent), driver off before
+        for (option, level, d4) in [
+            (0, 1, None), (1, 3, None), (1, 2, Some("8F")), (1, 1, Some("6F")), (1, -1, None),
+            (2, 3, Some("8F")), (2, -3, None), (3, -2, Some("5F")), (3, 1, None), (4, -3, Some("5F")),
+            (5, -1, Some("3F")), (5, 2, Some("8F")), (6, -2, Some("4F")), (6, 2, Some("7F")), (7, -1, None),
+        ] {
+            let mut f = Frames::default();
+            f.load(&format!("{climate} 496#{:02X} 475#16", 2 << 3 | option));
+            let mut c = Commands::default();
+            write(&mut c, json!({"driverSeatHeating": level}), &f, t);
+            let sent = c.next(&f, t).0;
+            let want = d4.map(|d| format!("04 A2 08 FF FF FF FF {d} FF FF FF"));
+            assert_eq!(h(&sent).first().cloned(), want, "option {option} level {level}");
         }
     }
 }

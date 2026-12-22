@@ -18,6 +18,49 @@
 // turns the A/C on and the blower up; seen 2026-12-22). 10 is one more stop of the direction button, between 4
 // and 1, without defrost: which outlets it means is not known, so the vents are left alone.
 use serde_json::{Map, Value, json};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// What each front seat has (driver, passenger): the car's SeatOptSta, numbered as the stock climate screen's
+/// E_REAT_SEAT_OPTION. Not heard yet: heating only, so that no car is offered a ventilation it does not have.
+const UNKNOWN: u8 = 7;
+static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
+
+/// (heating steps, ventilation steps)
+pub fn seat_steps(option: u8) -> (i64, i64) {
+    match option {
+        0 => (0, 0),
+        1 => (2, 0),
+        2 => (3, 0),
+        3 => (0, 2),
+        4 => (0, 3),
+        5 => (2, 2),
+        6 => (3, 3),
+        _ => (3, 0),
+    }
+}
+pub fn seats() -> [u8; 2] {
+    [SEATS[0].load(Ordering::Relaxed), SEATS[1].load(Ordering::Relaxed)]
+}
+/// true when this is news
+pub fn set_seats(options: [u8; 2]) -> bool {
+    let news = seats() != options;
+    SEATS[0].store(options[0], Ordering::Relaxed);
+    SEATS[1].store(options[1], Ordering::Relaxed);
+    news
+}
+/// for LIVI's seat services (gen_vspi.sh): 1025 driver, 1029 passenger
+fn service_steps(iid: i64) -> (i64, i64) {
+    seat_steps(seats()[usize::from(iid != 1025)])
+}
+pub fn has_seat(iid: i64) -> bool {
+    service_steps(iid) != (0, 0)
+}
+pub fn seat_lowest(iid: i64) -> f64 {
+    -service_steps(iid).1 as f64
+}
+pub fn seat_highest(iid: i64) -> f64 {
+    service_steps(iid).0 as f64
+}
 
 pub const IDS: [u32; 7] = [0x0E03_8001, 0x0E03_8201, 0x0E03_8301, 0x0E03_8401, 0x496, 0x475, 0x414];
 /// the blower's last step on the panel, as the car sends it
@@ -42,6 +85,10 @@ fn temperature(raw: u8) -> Option<f64> {
         6..=26 => Some(14.0 + f64::from(raw) / 2.0),
         _ => None,
     }
+}
+
+fn two_steps(option: Option<u8>) -> bool {
+    matches!(option, Some(1 | 3 | 5))
 }
 
 impl Frames {
@@ -94,6 +141,15 @@ impl Frames {
             return None;
         }
         Some(shown.is_some_and(|t| t != 0 && t != 255) || blower.is_some_and(|b| b > 0))
+    }
+
+    /// SeatOptSta, driver and passenger; None for a seat not heard, and for all as long as the climate frames
+    /// of a third-generation car are missing (the 11-bit ids may be something else on another car)
+    pub fn seat_options(&self) -> [Option<u8>; 2] {
+        if self.raw[1].is_none() || self.raw[2].is_none() {
+            return [None, None];
+        }
+        [4, 5].map(|n| self.field(n, 0, 0, 3).filter(|o| *o != UNKNOWN))
     }
 
     /// the values for VehicleState::set_climate; only what the car said
@@ -153,6 +209,9 @@ impl Frames {
         for (n, key) in [(4, "driverSeatHeating"), (5, "passengerSeatHeating")] {
             put(key, match self.field(n, 0, 3, 4) {
                 Some(2) => Some(json!(0)),
+                // a two-step seat only knows high and low (the stock screen's button goes 8, 6, off)
+                Some(s @ 6..=8) if two_steps(self.field(n, 0, 0, 3)) => Some(json!(if s == 6 { 1 } else { 2 })),
+                Some(s @ 3..=5) if two_steps(self.field(n, 0, 0, 3)) => Some(json!(if s == 3 { -1 } else { -2 })),
                 Some(s @ 6..=8) => Some(json!(s - 5)),
                 Some(s @ 3..=5) => Some(json!(2 - i32::from(s))),
                 _ => None,
@@ -351,5 +410,17 @@ mod tests {
         for (raw, level) in [("16", 0), ("1E", -1), ("26", -2), ("2E", -3), ("36", 1), ("46", 3)] {
             assert_eq!(frames(&format!("496#{raw}")).climate()["driverSeatHeating"], json!(level), "{raw}");
         }
+    }
+
+    #[test]
+    fn seat_options_and_two_steps() {
+        let climate = "E038201#0000000100020900 E038301#0000001000000000";
+        assert_eq!(frames(&format!("{climate} 496#16 475#12")).seat_options(), [Some(6), Some(2)]);
+        assert_eq!(frames("496#16 475#12").seat_options(), [None, None]);
+        assert_eq!(frames(&format!("{climate} 496#17")).seat_options(), [None, None]);
+        for (raw, level) in [("45", 2), ("35", 1), ("15", 0), ("2D", -2), ("1D", -1)] {
+            assert_eq!(frames(&format!("496#{raw}")).climate()["driverSeatHeating"], json!(level), "{raw}");
+        }
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(seat_steps), [(0, 0), (2, 0), (3, 0), (0, 2), (0, 3), (2, 2), (3, 3), (3, 0)]);
     }
 }

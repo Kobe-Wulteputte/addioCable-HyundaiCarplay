@@ -40,9 +40,11 @@ rm -f "$W/src/vehicle_state/tests.rs"
 sed -i.bak 's/^const CLIMATE_KEYS: /pub const CLIMATE_KEYS: /' "$W/src/vehicle_state.rs" && rm -f "$W/src/vehicle_state.rs.bak"
 grep -q '^pub const CLIMATE_KEYS: ' "$W/src/vehicle_state.rs" || { echo "gen_vspi: CLIMATE_KEYS not found" >&2; exit 1; }
 # the seat service is iOS's CAFSeatHeatingCooling, one signed level: below 0 is ventilation. LIVI only declares
-# heating 0..2; the car has three steps of each
-sed -i.bak '/0x3100_0021/s/\.up_to(2)/.between(-3.0, 3.0, 1.0)/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
-grep -q '0x3100_0021.*between(-3.0, 3.0, 1.0)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat level not found" >&2; exit 1; }
+# heating 0..2; here each seat gets the steps the car says it has (climate_can.rs), and no service if it has none
+sed -i.bak '/0x3100_0021/s/\.up_to(2)/.between(crate::climate_can::seat_lowest(iid), crate::climate_can::seat_highest(iid), 1.0)/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
+grep -q '0x3100_0021.*between(crate::climate_can::seat_lowest(iid)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat level not found" >&2; exit 1; }
+sed -i.bak 's/^    services\.extend(BELTS/    services.retain(|s| crate::climate_can::has_seat(s.iid));\n&/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
+grep -q 'has_seat(s.iid)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat services not found" >&2; exit 1; }
 sed -i.bak 's/Value::Bool(\*level > 0)/Value::Bool(*level != 0)/' "$W/src/vehicle_state/rules.rs" && rm -f "$W/src/vehicle_state/rules.rs.bak"
 grep -q 'Value::Bool(\*level != 0)' "$W/src/vehicle_state/rules.rs" || { echo "gen_vspi: seat on/off rule not found" >&2; exit 1; }
 # LIVI's plist writer is unsigned and turns -3 into 0; as a wrapped u64 it writes the 8-byte two's complement plists use

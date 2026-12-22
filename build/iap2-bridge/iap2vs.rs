@@ -14,11 +14,13 @@
 // that a fault here cannot take the Bluetooth bridge (iap2bt) down.
 // Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI), GPL-3.0-or-later.
 //
-//   iap2vs describe        the /info vehicleStateProtocolInfo entry, as a binary plist on stdout
-//   iap2vs run <up> <down> [<copy> [<allow> <sender>]]  serve (up: shim -> us, down: us -> shim;
+//   iap2vs describe [<driver> <passenger>]  the /info vehicleStateProtocolInfo entry, as a binary plist on
+//                          stdout, for seats with these options (climate_can.rs; without: heating only)
+//   iap2vs run <up> <down> [<copy> [<allow> <sender> [<info> <seats>]]]  serve (up: shim -> us, down: us -> shim;
 //                          copy: the last CAN frames, on a RAM disk, read back when this program
 //                          restarts; sender: a copy of this program under a name the micom daemon
-//                          listens to)
+//                          listens to; info: the shim's copy of that entry, rewritten when the car says
+//                          what its seats have; seats: where that is kept for the next boot)
 //   iap2vs call <11 bytes> one climate command to the micom daemon (what the sender is run with)
 //   iap2vs decode <ID#hex>...  what those CAN frames mean, as JSON
 #![allow(dead_code, unused_imports, unused_variables)]
@@ -72,6 +74,51 @@ fn next_message(up: &mut File) -> io::Result<(u8, u32, Vec<u8>)> {
         up.read_exact(&mut head[HEADER - 1..])?;
         skipped += 1;
     }
+}
+
+/// The phone reads the description when it connects, often before the car has said a word after a boot: what the
+/// seats have is kept, and the entry is written again as soon as it is known.
+fn seats_known(info: &str, saved: &str) {
+    let [d, p] = climate_can::seats();
+    let text = format!("{d} {p}\n");
+    let kept = std::fs::read_to_string(saved).is_ok_and(|s| s == text) || std::fs::write(saved, &text).is_ok();
+    let result = replace(info, &bplist::encode(&car().info_entry().1));
+    println!(
+        "[iap2vs] {} seats (heating, ventilation steps): driver {:?}, passenger {:?}; description {}, {}",
+        uptime(),
+        climate_can::seat_steps(d),
+        climate_can::seat_steps(p),
+        result.map_or_else(|e| format!("not written: {e}"), |()| "written".into()),
+        if kept { "kept" } else { "not kept" },
+    );
+}
+
+/// The shim may be reading it: a new file moved over the old one, with the old one's Smack label.
+fn replace(path: &str, data: &[u8]) -> io::Result<()> {
+    let new = format!("{path}.new");
+    std::fs::write(&new, data)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    #[cfg(target_os = "linux")]
+    {
+        let c = |s: &str| std::ffi::CString::new(s).map_err(io::Error::other);
+        let (old, to, name) = (c(path)?, c(&new)?, c("security.SMACK64")?);
+        let mut label = [0u8; 256];
+        unsafe {
+            let n = libc::getxattr(old.as_ptr(), name.as_ptr(), label.as_mut_ptr().cast(), label.len());
+            if n > 0 && libc::setxattr(to.as_ptr(), name.as_ptr(), label.as_ptr().cast(), n as usize, 0) != 0 {
+                let e = io::Error::last_os_error();
+                let _ = std::fs::remove_file(&new);
+                return Err(e);
+            }
+        }
+    }
+    std::fs::rename(&new, path)
+}
+
+fn parse_seats(text: &str) -> Option<[u8; 2]> {
+    let v: Vec<u8> = text.split_whitespace().map_while(|w| w.parse().ok()).collect();
+    <[u8; 2]>::try_from(v).ok().filter(|o| o.iter().all(|o| *o <= 7))
 }
 
 enum Event {
@@ -160,7 +207,7 @@ fn sender(program: String) -> Sender<Vec<Frame>> {
     to
 }
 
-fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>) -> io::Result<()> {
+fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>, info: Option<(&str, &str)>) -> io::Result<()> {
     let allowed = || {
         commands
             .and_then(|(allow, _)| std::fs::read_to_string(allow).ok())
@@ -176,6 +223,12 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>)
     if let Some(text) = copy.and_then(|c| std::fs::read_to_string(c).ok()) {
         frames.load(&text);
         println!("[iap2vs] {} from before the restart: {}", uptime(), frames.dump());
+    }
+    if let Some((info, saved)) = info {
+        if let Some(options) = std::fs::read_to_string(saved).ok().as_deref().and_then(parse_seats) {
+            climate_can::set_seats(options);
+            seats_known(info, saved);
+        }
     }
     let (to, events) = channel();
     let car_events = to.clone();
@@ -217,6 +270,12 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>)
                 }
                 if let Some(c) = copy {
                     let _ = std::fs::write(c, frames.dump());
+                }
+                // both seats in one go; a running session keeps what the phone was told, the next one is right
+                if let ([Some(d), Some(p)], Some((info, saved))) = (frames.seat_options(), info)
+                    && climate_can::set_seats([d, p])
+                {
+                    seats_known(info, saved);
                 }
                 }
             }
@@ -281,7 +340,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["describe"] => {
+        ["describe", ref seats @ ..] if matches!(seats.len(), 0 | 2) => {
+            if let Some(options) = parse_seats(&seats.join(" ")) {
+                climate_can::set_seats(options);
+            }
             let (key, value) = car().info_entry();
             eprintln!("key {key}");
             io::stdout().write_all(&bplist::encode(&value)).unwrap();
@@ -291,9 +353,9 @@ fn main() {
             frames.load(&list.join(" "));
             println!("{}", serde_json::Value::Object(frames.climate()));
         }
-        ["run", up, down, ref rest @ ..] if matches!(rest.len(), 0 | 1 | 3) => {
+        ["run", up, down, ref rest @ ..] if matches!(rest.len(), 0 | 1 | 3 | 5) => {
             let commands = rest.get(1).copied().zip(rest.get(2).copied());
-            if let Err(e) = run(up, down, rest.first().copied(), commands) {
+            if let Err(e) = run(up, down, rest.first().copied(), commands, rest.get(3).copied().zip(rest.get(4).copied())) {
                 println!("[iap2vs] {} stopped: {e}", uptime());
                 std::process::exit(1);
             }
@@ -311,7 +373,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: iap2vs describe | run <up fifo> <down fifo> [<copy> [<allow> <sender>]] | decode <ID#hex>...");
+            eprintln!("usage: iap2vs describe [<driver> <passenger>] | run <up fifo> <down fifo> [<copy> [<allow> <sender> [<info> <seats>]]] | decode <ID#hex>...");
             std::process::exit(2);
         }
     }

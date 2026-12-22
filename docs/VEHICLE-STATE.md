@@ -95,13 +95,27 @@ good and still receives, and a socket bound to it reads `ENETDOWN` (the failure 
 - Not covered by that test: the passenger seat levels (only "off" was received), a climate write from CarPlay falling
   back to the car's value, and the defrost code (5 instead of 10), corrected afterwards.
 - LIVI's description has 7 fan steps, the car 8: the top one shows as 7.
-- LIVI declares the seats as heating 0..2. iOS's level is signed (below 0 is ventilation), so `gen_vspi.sh` declares
-  -3..3 and patches LIVI for it: negative numbers in the plist, "on" for any level but 0, and iOS's one-byte -1
+- LIVI declares the seats as heating 0..2. iOS's level is signed (below 0 is ventilation), so `gen_vspi.sh` patches
+  LIVI for it: each seat's own range (below), negative numbers in the plist, "on" for any level but 0, and iOS's one-byte -1
   (`0x07`), without which the message is dropped.
 - These frames come **only when something changes**. AppHomeScreen asks the MICOM for them at every start,
   after `iap2vs` is up (about 12 s of uptime), so it should hear them; until then CarPlay shows the climate as
   off. `/run/iap2bt/vs-climate` keeps the last ones for a restart of `iap2vs`.
 - `iap2vs decode E038001#0000001112131401 ...` prints what frames mean; every change is in `iap2vs.log`.
+
+### What each seat has
+
+Bits 0.0-0.2 of `0x496` / `0x475` are the car's `SeatOptSta`, numbered as the stock climate screen's
+`E_REAT_SEAT_OPTION`: 0 none, 1 / 2 heating with 2 / 3 steps, 3 / 4 ventilation with 2 / 3 steps, 5 / 6 both with
+2 / 3 steps. The IONIQ 6 of these tests sends 6 on both seats.
+
+- CarPlay is only offered what the seat has: `iap2vs` rewrites the description (`cpaac.vspi`) when it hears the
+  options and keeps them in `/rw_data/om/iap2/vs_seats`, so that the next boot starts with them. Without this, iOS's
+  button would go on to a ventilation that is not there and could stay stuck before it.
+- Not heard yet (the very first boot): heating only, 3 steps. A change counts from the next phone connection.
+- A level the seat does not have is never sent.
+- Two-step seats: high and low, the stock screen's order (heating 8, 6; ventilation 5, 3).
+- Only option 6 exists on a car we can test; the others are checked with unit tests and a simulated car.
 
 ## Commands to the car (`cmd-temp` / `cmd-all`, `climate_cmd.rs`)
 
