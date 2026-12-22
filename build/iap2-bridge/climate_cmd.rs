@@ -8,7 +8,8 @@
 //   0x4A0  d0 driver, d6 passenger set temperature (raw = (C - 14) * 2)   d3.2 SYNC (1 off, 2 on)
 //   0x49F  d0.6 driver, d0.4 passenger one step (1 up, 2 down)   d1.4 blower (panel step + 1)
 //          d3.4 vent mode   d4.6 AUTO   d5.6 A/C
-//   0x4A2  d4.4 driver, d4.0 passenger seat (2 off, 6/7/8 = 1/2/3), all FF again 120 ms later
+//   0x4A2  d4.4 driver, d4.0 passenger seat (2 off, 6/7/8 = heating 1/2/3, 3/4/5 =
+//          ventilation 1/2/3: the voice control's "on" is 8 and 5), all FF again 120 ms later
 // On, off and front defrost come from the stock voice control instead (AppVH, VH_ThirdHighVehicleManager,
 // read in its code, its field table gives the same bytes as above for blower, vents, AUTO and A/C):
 //   0x49F  d1.4 = 0 off   d4.6 = 1 (AUTO) on   d5.2 = 1 air to the windshield, all FF again afterwards
@@ -122,6 +123,7 @@ fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Fra
             let state = match target.as_i64()? {
                 0 => 2,
                 l @ 1..=3 => l as u8 + 5,
+                l @ -3..=-1 => (2 - l) as u8,
                 _ => return None,
             };
             let value = if key == "driverSeatHeating" { state << 4 | 0x0F } else { 0xF0 | state };
@@ -505,7 +507,7 @@ pub fn known(f: &Frame) -> bool {
             // rear window heating only: d0 and d3 of this id move the side windows
             (0x4A1, [(1, 0x3F | 0x7F)]) => true,
             (0x4A2, [(4, v)]) => {
-                let s = |n: u8| matches!(n, 2 | 6..=8);
+                let s = |n: u8| matches!(n, 2..=8);
                 (v & 0x0F == 0x0F && s(v >> 4)) || (v >> 4 == 0x0F && s(v & 0x0F))
             }
             _ => false,
@@ -550,20 +552,22 @@ mod tests {
             ("ventMode", json!(2), json!(1), false, vec!["04 9F 08 FF FF FF 2F FF FF FF FF"]),
             ("driverSeatHeating", json!(0), json!(1), false, vec!["04 A2 08 FF FF FF FF 2F FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
             ("driverSeatHeating", json!(3), json!(1), false, vec!["04 A2 08 FF FF FF FF 8F FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
+            ("driverSeatHeating", json!(-1), json!(0), false, vec!["04 A2 08 FF FF FF FF 3F FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
+            ("passengerSeatHeating", json!(-3), json!(1), false, vec!["04 A2 08 FF FF FF FF F5 FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
             ("passengerSeatHeating", json!(1), json!(0), false, vec!["04 A2 08 FF FF FF FF F6 FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
         ] {
             let out = command(key, &target, &now, step).unwrap();
             assert_eq!(h(&out), want, "{key} {target}");
             assert!(out.iter().all(known));
         }
-        for (key, target) in [("fanLevel", json!(0)), ("fanLevel", json!(9)), ("ventMode", json!(5)), ("driverSeatHeating", json!(4))] {
+        for (key, target) in [("fanLevel", json!(0)), ("fanLevel", json!(9)), ("ventMode", json!(5)), ("driverSeatHeating", json!(4)), ("driverSeatHeating", json!(-4))] {
             assert!(command(key, &target, &json!(1), false).is_none(), "{key}");
         }
     }
 
     #[test]
     fn nothing_else_can_be_called() {
-        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x3F), (0x4A2, 5, 0x2F)] {
+        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x1F), (0x4A2, 4, 0x9F), (0x4A2, 3, 0x3F), (0x4A2, 5, 0x2F)] {
             assert!(!known(&set(id, byte, v)), "{id:X} {byte} {v:X}");
         }
         let mut two = set(0x4A0, 0, 18);

@@ -39,6 +39,19 @@ rm -f "$W/src/vehicle_state/tests.rs"
 # the key <-> characteristic table is private in LIVI; iap2vs looks up what the phone wrote in it
 sed -i.bak 's/^const CLIMATE_KEYS: /pub const CLIMATE_KEYS: /' "$W/src/vehicle_state.rs" && rm -f "$W/src/vehicle_state.rs.bak"
 grep -q '^pub const CLIMATE_KEYS: ' "$W/src/vehicle_state.rs" || { echo "gen_vspi: CLIMATE_KEYS not found" >&2; exit 1; }
+# the seat service is iOS's CAFSeatHeatingCooling, one signed level: below 0 is ventilation. LIVI only declares
+# heating 0..2; the car has three steps of each
+sed -i.bak '/0x3100_0021/s/\.up_to(2)/.between(-3.0, 3.0, 1.0)/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
+grep -q '0x3100_0021.*between(-3.0, 3.0, 1.0)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat level not found" >&2; exit 1; }
+sed -i.bak 's/Value::Bool(\*level > 0)/Value::Bool(*level != 0)/' "$W/src/vehicle_state/rules.rs" && rm -f "$W/src/vehicle_state/rules.rs.bak"
+grep -q 'Value::Bool(\*level != 0)' "$W/src/vehicle_state/rules.rs" || { echo "gen_vspi: seat on/off rule not found" >&2; exit 1; }
+# LIVI's plist writer is unsigned and turns -3 into 0; as a wrapped u64 it writes the 8-byte two's complement plists use
+sed -i.bak 's/bplist::Value::Int(u64::try_from(\*n).unwrap_or(0))/bplist::Value::Int(*n as u64)/' "$W/src/vehicle_state/wire.rs" && rm -f "$W/src/vehicle_state/wire.rs.bak"
+grep -q 'bplist::Value::Int(\*n as u64)' "$W/src/vehicle_state/wire.rs" || { echo "gen_vspi: plist integers not found" >&2; exit 1; }
+# iOS writes -1 (ventilation 1) as the one byte 0x07; LIVI's reader does not know it and drops the whole message
+sed -i.bak 's/^\( *\)0x30\.\.=0x33 => {/\10x07 => Value::Int(-1),\n&/' "$W/src/opack.rs"
+rm -f "$W/src/opack.rs.bak"
+grep -q '0x07 => ' "$W/src/opack.rs" || { echo "gen_vspi: opack integers not found" >&2; exit 1; }
 cat > "$W/Cargo.toml" <<'EOF'
 [package]
 name = "iap2vs"

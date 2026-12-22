@@ -12,7 +12,8 @@
 //   0x496 driver seat, 0x475 passenger seat:  0.0 3 option  0.3 4 state
 //   0x414  7.0 2 rear defogger relay, 1 = on (from AppVH's IntelIcu05)
 // Temperature: 14 + raw / 2 C, 6..26 = 17..27 C, 1 = LO, 254 = HI, 0 = blank (climate off).
-// Blower: 0 off, else the panel's step + 1. Intake: 1 recirculation, 2 fresh air. Seat: 2 off, 6/7/8 = 1/2/3.
+// Blower: 0 off, else the panel's step + 1. Intake: 1 recirculation, 2 fresh air. Seat: 2 off, 6/7/8 = heating 1/2/3,
+// 3/4/5 = ventilation 1/2/3 (shown as -1/-2/-3, iOS's signed heating/cooling level).
 // Vent mode: 1 face, 2 face + feet, 3 feet, 4 feet + windshield, 0 automatic, 5 front defrost (the car
 // turns the A/C on and the blower up; seen 2026-12-22). 10 is one more stop of the direction button, between 4
 // and 1, without defrost: which outlets it means is not known, so the vents are left alone.
@@ -153,6 +154,7 @@ impl Frames {
             put(key, match self.field(n, 0, 3, 4) {
                 Some(2) => Some(json!(0)),
                 Some(s @ 6..=8) => Some(json!(s - 5)),
+                Some(s @ 3..=5) => Some(json!(2 - i32::from(s))),
                 _ => None,
             });
         }
@@ -342,5 +344,12 @@ mod tests {
         assert_eq!(frames(&off.dump()), off);
         assert_eq!(frames(&off.dump()).climate()["driverTargetC"], json!(22.5));
         assert_eq!(off.climate()["on"], json!(false));
+    }
+
+    #[test]
+    fn seat_ventilation_is_negative() {
+        for (raw, level) in [("16", 0), ("1E", -1), ("26", -2), ("2E", -3), ("36", 1), ("46", 3)] {
+            assert_eq!(frames(&format!("496#{raw}")).climate()["driverSeatHeating"], json!(level), "{raw}");
+        }
     }
 }

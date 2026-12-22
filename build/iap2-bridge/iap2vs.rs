@@ -134,6 +134,8 @@ fn written(message: &[u8]) -> Vec<&'static str> {
     values
         .iter()
         .filter_map(|(k, _)| k.as_int())
+        // a seat's on/off button: LIVI's rules have already moved the level that goes with it
+        .map(|iid| if matches!(iid, 1027 | 1031) { iid - 1 } else { iid })
         .filter_map(|iid| vehicle_state::CLIMATE_KEYS.iter().find(|(_, i)| *i == iid).map(|(k, _)| *k))
         .collect()
 }

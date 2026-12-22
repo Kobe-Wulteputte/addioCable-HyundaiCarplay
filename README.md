@@ -290,7 +290,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
 | `ht40-on` / `vht80-on` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on `.EUR.` units to avoid `5795–5815 MHz` DSRC toll interference) or 80 MHz `VHT80` |
 | `vs-on` / `vs-off` | No | Experimental vehicle state (climate in CarPlay): describe the car to iOS, log what the phone sends and answer it with the **car's own climate settings**, heard on CAN (third-generation cars, IONIQ 6); nothing is sent to the car without `cmd-*` (off by default, see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
-| `cmd-temp` / `cmd-all` / `cmd-off` | No | Experimental, off by default, with `vs-on` (IONIQ 6): climate changes made in CarPlay go to the car as the stock screen's own commands. `cmd-temp`: the two set temperatures only; `cmd-all`: also blower, AUTO, A/C, SYNC, vents, seat heating; `cmd-off`: nothing is sent any more. **Known issue: CarPlay may disconnect after 1-2 minutes; try it parked.** See `docs/VEHICLE-STATE.md` |
+| `cmd-temp` / `cmd-all` / `cmd-off` | No | Experimental, off by default, with `vs-on` (IONIQ 6): climate changes made in CarPlay go to the car as the stock screen's own commands. `cmd-temp`: the two set temperatures only; `cmd-all`: also blower, AUTO, A/C, SYNC, vents, seat heating and ventilation; `cmd-off`: nothing is sent any more. **Known issue: CarPlay may disconnect after 1-2 minutes; try it parked.** See `docs/VEHICLE-STATE.md` |
 | `dock-bottom` / `dock-default` | No | Experimental: CarPlay dock at the bottom of the screen, where iOS shows the climate / back to the stock dock |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
@@ -365,7 +365,7 @@ Then insert the stick in the car, remove it while the screen reboots, turn the c
 | `vs-on` | CarPlay shows the car's real climate settings |
 | `dock-bottom` | dock at the bottom, where iOS shows the climate |
 | `cmd-temp` | CarPlay can change the two temperatures |
-| `cmd-all` | also on/off, blower, A/C, AUTO, SYNC, recirculation, MAX A/C, defrost, air direction and seat heating |
+| `cmd-all` | also on/off, blower, A/C, AUTO, SYNC, recirculation, MAX A/C, defrost, air direction, seat heating and seat ventilation (CarPlay shows ventilation 1 and 2 one level too high) |
 
 Without `cmd-temp` or `cmd-all` nothing is sent to the car. `cmd-all` also has climate on/off, the front and rear window buttons and MAX A/C (17 °C,
 A/C and full blower, then back to your settings). Siri can set the temperature.

@@ -85,7 +85,7 @@ good and still receives, and a socket bound to it reads `ENETDOWN` (the failure 
 | `0x496` / `0x475` | driver / passenger seat: 0.0 3 option, 0.3 4 state |
 
 - Temperature `14 + raw / 2` C (6..26 = 17..27, 1 = LO, 254 = HI, 0 = blank). Blower 0 or step + 1. Intake
-  1 recirculation, 2 fresh. Seat 2 off, 6/7/8 = 1/2/3. The unit's DLT logs of 2026-12-11 agree
+  1 recirculation, 2 fresh. Seat 2 off, 6/7/8 = heating 1/2/3, 3/4/5 = ventilation 1/2/3. The unit's DLT logs of 2026-12-11 agree
   (18 / 18, AUTO 1, intake 2, SYNC 1; seat 6 then 2), and so does the capture of 2026-12-21 (climate off).
 - Vent mode: 1 face, 2 face + feet, 3 feet, 4 feet + windshield, 0 automatic, 5 front defrost (A/C on, blower up).
   10 is a stop of the direction button between 4 and 1; its outlets are not known.
@@ -94,7 +94,10 @@ good and still receives, and a socket bound to it reads `ENETDOWN` (the failure 
   recirculation, vent direction, driver seat 3-2-1-off and climate off/on were received and shown.
 - Not covered by that test: the passenger seat levels (only "off" was received), a climate write from CarPlay falling
   back to the car's value, and the defrost code (5 instead of 10), corrected afterwards.
-- LIVI's description has 7 fan steps and 2 seat levels, the car 8 and 3: the top ones show as 7 and 2.
+- LIVI's description has 7 fan steps, the car 8: the top one shows as 7.
+- LIVI declares the seats as heating 0..2. iOS's level is signed (below 0 is ventilation), so `gen_vspi.sh` declares
+  -3..3 and patches LIVI for it: negative numbers in the plist, "on" for any level but 0, and iOS's one-byte -1
+  (`0x07`), without which the message is dropped.
 - These frames come **only when something changes**. AppHomeScreen asks the MICOM for them at every start,
   after `iap2vs` is up (about 12 s of uptime), so it should hear them; until then CarPlay shows the climate as
   off. `/run/iap2bt/vs-climate` keeps the last ones for a restart of `iap2vs`.
@@ -126,7 +129,7 @@ emulator; the unit tests compare with them.
 | MAX A/C (*) | the car has none: 17 °C (its panel has no LO), A/C on, blower 8; off: the settings from before | `cmd-all` |
 | recirculation off/on (**) | `49F` d4 = `F3`/`F7`, then all `FF` 300 ms later | `cmd-all` |
 | SYNC off/on | `4A0` d3 = `F7`/`FB` | `cmd-all` |
-| seat heating off, 1..3 | `4A2` d4 = 2, 6..8 in the high (driver) or low (passenger) half, then all `FF` 120 ms later | `cmd-all` |
+| seat off, heating 1..3, ventilation 1..3 | `4A2` d4 = 2, 6..8, 3..5 in the high (driver) or low (passenger) half, then all `FF` 120 ms later | `cmd-all` |
 
 (*) First version aimed at LO and gave up at 17 °C, so the button went out again (car log of 2026-12-22); the 17 °C
 version is confirmed on CAN: 17 °C, A/C and blower 8 within 0.6 s, then back to 22 °C and AUTO. Rear window (both ways, state on `0x414`) and Siri with AUTO: confirmed in that log. On, off and front defrost were confirmed on CAN on 2026-12-22 (within 0.3 s).
@@ -247,7 +250,16 @@ Step 1 works: iOS accepts the description and opens both lanes. CarPlay itself s
   known. A smaller scale (`display.conf` `n5=344 n6=129` instead of 292 x 110) shrank everything and the overlap
   stayed, so it is not a lack of width.
 
+## In-car result, seat ventilation (2026-12-23)
+
+- One iOS button does both: heating 3-2-1-off, then ventilation 3-2-1-off. The whole cycle was sent and done by the
+  car on the driver's seat, one frame per step, in about 0.15 s. Levels set in the car reach the phone.
+- Passenger seat: heating 3-2-1-off seen; ventilation not tried.
+- Known display fault: CarPlay shows ventilation 2 as 3 and 1 as 2. The phone itself writes -2 and -1 and gets the
+  same values back, so the level is right and only iOS's drawing is off. No workaround known.
+
 ## Next steps
 
-1. Fix the dock overlap (not the scale, see above).
+1. The dock overlap: neither the scale (see above) nor a safe area inset helps. An inset of 160 px on each side
+   crops all of CarPlay and makes the dock narrower still. No setting on the car's side is known to fix it.
 2. Find the cause of the disconnects (see "Known issue").
