@@ -45,7 +45,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 
 | Feature | Status | Notes |
 |---|:---:|---|
-| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster, Kia EV6 & i30 Sedan N) |
+| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster, Kia EV6, EU Elantra `CN7_PE` & AU i30 Sedan N `CN7N_PE`) |
 | **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
@@ -317,7 +317,7 @@ scripts/make-release.sh
 
 | | |
 |---|---|
-| **Vehicles** | **Hyundai IONIQ 6** (verified), **Hyundai Inster** (verified), **Hyundai IONIQ 5** (verified imperial HUD / Gen3 cluster) — Linux Gen5W_L |
+| **Vehicles** | **Hyundai IONIQ 6** (verified), **Hyundai IONIQ 5** (verified), **Hyundai Inster** (verified), **Kia EV6** (verified), **Hyundai Elantra / i30 Sedan `CN7_PE` / `CN7N_PE`** (verified) — Linux Gen5W_L |
 | **Firmware** | `S5W_L.001.001.260128` / `S5W_L.001.001.260820` (universal bundle) |
 | **SoC / OS** | Intel Atom A3930 · Linux 4.1 · glibc 2.25 |
 | **Wi-Fi / BT** | Broadcom BCM4359 (`bcmdhd` PCIe/SDIO, 5 GHz VHT80) · `vbtd-51` |
@@ -338,5 +338,6 @@ Built on `ioniq5-mods` by **cloudpapi** and [LIVI](https://github.com/f-io/LIVI)
 - **Early zero-restart `libhudshim.so` compass filter, Gen3 next-maneuver & `< 1 km` cluster TBT distance fixes, `Gen3`/`2d` profile diagnosis, and IONIQ 6 EV routing & CAN-FD captures:** **[Kelyaenn](https://github.com/kelyaenn)**
 - **Imperial miles/yards Gen3 cluster TBT support & per-model AP SSID auto-naming (verified on IONIQ 5):** **[Will Wilson (@thewillwilson)](https://github.com/thewillwilson)**
 - **Linux host build support & Wireless Android Auto / multi-device feedback:** **[Lucy (@GooseyTheLucy)](https://github.com/GooseyTheLucy)**
+- **First-boot `dhcp_up` / `write_conf` ordering diagnosis & EU 2024 Hyundai Elantra (`CN7_PE`, `260820`) verification:** **[@Adrixop95](https://github.com/Adrixop95)**
 
 See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Proprietary Hyundai/LG binaries, Wi-Fi passwords (`AP.txt`), and unit logs are strictly excluded and never committed.

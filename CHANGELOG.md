@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.8`: Fix first-boot DHCP server startup ordering & `ap_keeper` DHCP self-healing; verify EU 2024 Hyundai Elantra `CN7_PE`)
+
+- **First-boot `dhcp_up` before `write_conf` ordering fix & DHCP watchdog (`templates/iap2_bridge.sh.in` — diagnosed & reported by `@Adrixop95` in Issue #2 on EU 2024 Hyundai Elantra facelift `CN7_PE`, `260820`):**
+  - On the very first boot after USB installation (before `/rw_data/om/iap2/boot.conf` exists, so `BR=""`), `bootrun` previously invoked `dhcp_up` before `write_conf` created `/rw_data/om/b/iap2bt.conf`, causing `iap2bt dhcpd` to exit immediately with `No such file or directory`. Without DHCPv4 answers on `wlan0`, iOS established CarPlay over IPv6 link-local (`fe80::`) and then timed out DHCPv4 every `~60.2 s` (`WLC_E_DISASSOC_IND reason 8`), briefly dropping and reconnecting the session until the second cold boot (and preventing IPv4-based Wireless Android Auto on the first boot).
+  - Moved `dhcp_up` in `bootrun` so `$CONF` (and `10.42.0.1/24` on `wlan0`) is always written before `iap2bt dhcpd` starts (and before `start_iap2bt` hands Wi-Fi credentials to the phone on first boot), and added UDP port 67 (`:0043`) watchdog self-healing in `ap_keeper` so `dhcpd` is automatically restarted if ever absent while the AP is on air.
+- **Verified European 2024 Hyundai Elantra facelift (`CN7_PE`, `5W.XXX.S5W_L.001.001.260820`, Broadcom PCIe `0x43ef` 5 GHz VHT80 ch 149):**
+  - Confirmed Wireless CarPlay, `Elantra-CarPlay` SSID auto-naming, non-EV (`-et:0`) auto-detection, `libhudshim.so` early load, and `2D` (`0x115`) cluster Turn-by-Turn guidance working on EU `CN7_PE` (`README.md`, `CHANGELOG.md` — thanks to `@Adrixop95`).
+
 ## 2026-12-22 (`v1.1.7`: Universal `2D` vs `3Gen` cluster TBT auto-detection via `CANService`, i30 Sedan N / Elantra `CN7_PE` support, and Google Maps iAP2 `0x5201` resilience)
 
 - **Universal OEM `2D` vs `3Gen` cluster Turn-by-Turn auto-detection (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed from `@mysteryguy2107-svg`'s Issue #10 2024 Hyundai i30 Sedan N AU `CN7N_PE.AUS.S5W_L.001.001.260820` `addioCable-bugreport.txt` & `/navi2/Bin/AppNavi` disassembly):**

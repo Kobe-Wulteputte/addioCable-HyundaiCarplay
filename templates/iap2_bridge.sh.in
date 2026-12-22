@@ -432,7 +432,7 @@ chan_mon(){
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
 # Three failed restarts in a row on 5 GHz -> back to the proven 2.4 GHz config.
 ap_keeper(){
-  LOG=$APLOG; n=0; fails=0; bt_restarts=0
+  LOG=$APLOG; n=0; fails=0; bt_restarts=0; dhcp_restarts=0
   L "keeper start: $(ap_brief) conf $(cat "$R/ap_conf" 2>/dev/null)"
   while :; do
     sleep 5
@@ -446,6 +446,16 @@ ap_keeper(){
         case "$(cat "$R/ap_conf" 2>/dev/null)" in *5g-*)
           [ $fails -ge 3 ] && { conf_24 > "$R/ap_conf"; L "5 GHz failed $fails times - falling back to 2.4 GHz"; fails=0; } ;;
         esac
+      fi
+    fi
+    if [ ! -f "$R/bootrun.pid" ] && [ -s "$CONF" ] && ap_on_air && ! dhcp_listening; then
+      if [ "$dhcp_restarts" -lt 10 ]; then
+        dhcp_restarts=$((dhcp_restarts+1))
+        L "dhcpd not listening on UDP 67 - watchdog start #$dhcp_restarts"
+        dhcp_up
+      elif [ "$dhcp_restarts" -eq 10 ]; then
+        dhcp_restarts=11
+        L "dhcpd watchdog cap reached (10 restarts) - stopping retries"
       fi
     fi
     if [ ! -f "$R/bootrun.pid" ] && [ -s "$R/pid" ] && [ -s "$CONF" ]; then
@@ -632,10 +642,12 @@ ap_finish(){
 
 # Our DHCP server, unless something on the unit already answers on UDP 67.
 DLOG=$OM/iap2-dhcp.log
+dhcp_listening(){ awk 'NR>1 && substr($2,length($2)-4)==":0043"{f=1} END{exit !f}' /proc/net/udp 2>/dev/null; }
 dhcp_up(){
-  if awk 'NR>1 && substr($2,length($2)-4)==":0043"{f=1} END{exit !f}' /proc/net/udp 2>/dev/null; then
+  if dhcp_listening; then
     L "DHCP: something already listens on UDP 67 - not starting ours"; return
   fi
+  ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
   setsid "$B/iap2bt" dhcpd "$CONF" > "$DLOG" 2>&1 < /dev/null &
   echo $! > "$R/dhcpd.pid"; sleep 0.2
   if kill -0 "$(cat "$R/dhcpd.pid")" 2>/dev/null; then L "DHCP: our server runs on wlan0 (pid $(cat "$R/dhcpd.pid"))"
@@ -1564,12 +1576,18 @@ connect_early=20"
   else L "full AP setup"; ap_up; fi
   write_ids   # again, now that wlan0 (the deviceID) exists
   ensure_ll6
-  dhcp_up
   CH=$(ap_chan); CH=${CH:-6}
-  if [ -z "$BR" ]; then write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
+  if [ -z "$BR" ]; then
+    write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot
+    dhcp_up
+    start_iap2bt
   elif [ "$AP_SSID" != "$(sed -n 's/^ssid=//p' "$CONF")" ] || [ "$AP_PSK" != "$(sed -n 's/^passphrase=//p' "$CONF")" ]; then
     L "the AP that came up differs from the saved config - restarting iap2bt with it"
-    stop_bridge; sleep 1; write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot; start_iap2bt
+    stop_bridge; sleep 1; write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot
+    dhcp_up
+    start_iap2bt
+  else
+    dhcp_up
   fi
   if boot_check; then
     echo 0 > "$TRIAL"
