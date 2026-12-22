@@ -90,3 +90,27 @@ workflow publishes `usb-wifi-source.tar.gz` with the USB packages. For manual
 redistribution, build the same archive on Linux with
 `scripts/package-usb-wifi.sh dist/wifi-check dist/usb-wifi-source.tar.gz`
 and provide it alongside the downloads. See [NOTICE.md](../NOTICE.md).
+
+## Optional EV6 Bluetooth and receiver check
+
+Build with `scripts/make-profile-check.sh` using the bridge's Zig and Rust
+musl toolchain. Extract `dist/EV6-Profile-Check.zip` at the root of a
+dedicated test stick. This replaces any previous `payload.sh`. Keep a backup.
+
+With the car parked and fully booted, leave NDG off and let the paired Android
+phone connect over normal Bluetooth. Insert the stick and allow a minute.
+The Wi-Fi dongle is optional. Read `EV6-PROFILE.log` on the stick. The check
+uses temporary storage, verifies the stock 63 process, samples twice and
+leaves services and autostart alone. It never requests pairing or projection.
+
+* Look for `vbtd63_unchanged=1` and no `STOP`. The completion marker also
+  appears on an early stop.
+* `ProfileManager1=true` with a positive powered count identifies a candidate
+  [BlueZ profile interface](https://bluez.readthedocs.io/en/latest/profile-api/).
+  Registration and socket delivery remain untested. `aa_local_uuid` counts
+  adapters listing the Android Auto service. `no_running_bluez` applies
+  only to the sampled bus. An unknown result is inconclusive.
+* Vendor methods are observations of currently visible objects. Serial port
+  objects may appear only during a connection. The socket and TCP 5288 checks
+  report existing listeners. A receiver can wait until handover to listen,
+  and a TCP listener alone cannot establish that projection works.
