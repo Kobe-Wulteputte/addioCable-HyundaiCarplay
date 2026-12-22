@@ -837,7 +837,7 @@ impl Hud {
                      m.junction_element_angles, m.after_maneuver_road_name, m.distance_between, m.linked_lane_guidance);
                 self.route.maneuvers.insert(i, m);
                 while self.route.maneuvers.len() > MAX_MANEUVERS {
-                    let cur = self.route.current.first().copied();
+                    let cur = self.route.current.last().copied();
                     let evict_first = self.route.maneuvers.keys().next().copied()
                         .is_some_and(|first| cur.is_some_and(|c| first < c));
                     if evict_first {
@@ -846,7 +846,7 @@ impl Hud {
                         self.route.maneuvers.pop_last();
                     }
                 }
-                let relevant = match self.route.current.first().copied() {
+                let relevant = match self.route.current.last().copied() {
                     Some(c) => i >= c && i <= c.saturating_add(2),
                     None => i <= 2 && self.route.dist_to_maneuver.is_some(),
                 };
@@ -1283,7 +1283,10 @@ impl Hud {
             return Some(f);
         }
         let arrived = r.state == Some(2);
-        let cur = r.current.first().copied().or_else(|| {
+        // Apple Maps sends two indexes while one maneuver hands over to the next (`[1, 2]`, then
+        // `[3]`): the last one is the maneuver it shows first and counts down to (IONIQ 6,
+        // 2026-12-22: with the first, the cluster showed #2 as "next" and hid the roundabout #3).
+        let cur = r.current.last().copied().or_else(|| {
             (!arrived && r.dist_to_maneuver.is_some())
                 .then(|| r.maneuvers.keys().next().copied())
                 .flatten()
@@ -1921,6 +1924,41 @@ mod tests {
         want.extend(wire_tp(0x6E7, &text_list(&[0x43], "Landlyst Vænge")));
         want.extend(wire_tp(0x680, &[0xF1; 3]));
         assert_eq!(got, want, "everything written, in order");
+    }
+
+    #[test]
+    fn two_current_maneuvers_use_the_last() {
+        // Apple Maps, IONIQ 6 2026-12-22: current [1, 2] while counting down to #2 (right turn),
+        // #3 a roundabout 150 m after it. The cluster's next entry must be the roundabout.
+        let m = |i: u16, kind: u8, angle: Option<i16>, between: u32| RouteGuidanceManeuverUpdate {
+            display_component_id: Some(0),
+            index: Some(i),
+            description: None,
+            maneuver_type: Some(kind),
+            after_maneuver_road_name: Some("R".into()),
+            distance_between: Some(between),
+            distance_between_display: None,
+            distance_between_units: None,
+            driving_side: Some(0),
+            junction_type: None,
+            junction_element_angles: Vec::new(),
+            exit_angle: angle,
+            linked_lane_guidance: None,
+            exit_info: None,
+        };
+        let mut h = hud();
+        h.on_frame(&m(1, 2, Some(90), 1500).encode());
+        h.on_frame(&m(2, 2, Some(90), 1000).encode());
+        h.on_frame(&m(3, 28, Some(90), 150).encode());
+        h.on_frame(&m(4, 2, Some(90), 1000).encode());
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.current_maneuver_list = Some([1u16.to_be_bytes(), 2u16.to_be_bytes()].concat());
+        u.distance_to_maneuver = Some(712);
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        // right turn now, then the roundabout (0x63) 150 m later, then the right turn
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0x43, 0x63, 0x43]));
+        assert_eq!(f.can[1], (0x63E, [0x00, 0x00, 0xC8, 0x02, 0x96, 0x00, 0x01, 0x00])); // 712 m, 150 m, 1 km
     }
 
     #[test]
