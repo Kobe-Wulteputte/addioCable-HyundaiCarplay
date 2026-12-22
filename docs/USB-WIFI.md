@@ -114,3 +114,32 @@ leaves services and autostart alone. It never requests pairing or projection.
   objects may appear only during a connection. The socket and TCP 5288 checks
   report existing listeners. A receiver can wait until handover to listen,
   and a TCP listener alone cannot establish that projection works.
+
+## Optional Android Auto bench transport
+
+Build with `scripts/make-bluez-bench.sh`. This produces
+`dist/bluez-bench.tar.gz` separately from the six USB packages. There is
+no USB payload, installer or autostart entry in this archive. The default
+bridge build does not enable the Rust `bluez-aa` feature.
+
+On an isolated test system with the stock 260128 Bluetooth daemon, extract
+the archive and run `sh bluez-bench/bluez-aa-bench.sh` in the foreground.
+The wrapper requires the addioCable USB AP and DHCP worker to be up,
+the AA receiver to be ready and a single powered system BlueZ adapter
+with no local AA profile. It refuses an active NDG provider. The included
+`ndg63.sh` supplies stock identity checks. No NDG process is needed.
+
+BlueZ controls authentication and authorization. The transport accepts
+one stream from the registered service owner and relays the handshake to
+the existing receiver socket. It closes the stream on disconnect or after
+45 seconds. The wrapper stops the process if prerequisites disappear.
+Stop with Ctrl-C. This is a bench test, not a complete vehicle launcher.
+
+Run `cargo test --locked --all-targets --features bluez-aa` in
+`third_party/ioniq5-mods/iap2-bridge`. The ignored `private_bus_handoff`
+test requires an isolated VM with an empty, writable `/run` for the
+fixture paths and a private D-Bus daemon listening at
+`unix:path=/run/addio-test-bus`. Run the test binary with
+`--include-ignored --test-threads=1` there. It simulates profile registration,
+file descriptor delivery, competing connections, disconnect and release.
+See [remaining EV6 checks](../todo.md) before considering deployment.
