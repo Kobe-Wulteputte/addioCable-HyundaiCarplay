@@ -73,6 +73,7 @@ fi
 
 mkdir -p "$OUT/usb/iap2" "$OUT/usb/scripts" "$OUT/docs"
 install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/payload.sh"
+install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/iap2/payload.sh"
 install -m 755 "$B/iap2bt" "$OUT/usb/iap2/iap2bt"
 install -m 755 "$B/iap2_bridge.sh" "$OUT/usb/iap2/iap2_bridge.sh"
 if [ -s "$B/libcpaac.so" ]; then install -m 755 "$B/libcpaac.so" "$OUT/usb/iap2/libcpaac.so"; else echo "warn: no libcpaac.so (video-only bundle)"; fi
@@ -104,6 +105,8 @@ sha256_run() {
 		return 1
 	fi
 }
+( cd "$OUT/usb/iap2" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+( cd "$OUT/usb/iap2" && sha256_run -c SHA256SUMS >/dev/null )
 ( cd "$OUT/usb" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
 ( cd "$OUT" && find usb -type f | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
 echo "release: $OUT"
@@ -142,7 +145,9 @@ if [ "$MAKE_ZIPS" = 1 ]; then
 		fi
 	fi
 
-	# Recompute and verify SHA256SUMS for the clean public usb/ tree
+	# Recompute and verify SHA256SUMS for the clean public usb/ tree (iap2/ first, then root)
+	( cd "$PUBTMP/usb/iap2" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+	( cd "$PUBTMP/usb/iap2" && sha256_run -c SHA256SUMS >/dev/null )
 	( cd "$PUBTMP/usb" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
 	( cd "$PUBTMP/usb" && sha256_run -c SHA256SUMS >/dev/null )
 
@@ -173,8 +178,12 @@ HOW TO INSTALL OR UPDATE (NO COMPUTER TOOLS NEEDED):
 
 HOW TO UNINSTALL LATER (100% BACK TO FACTORY):
   - Download 'addioCable-USB-Uninstall.zip', copy its files onto your USB stick, and
-    plug it into the car (OR just create an empty file named 'uninstall.txt' on your
-    USB stick and plug it into the car).
+    plug it into the car (OR just create a file named 'uninstall-carplay.txt' or
+    'uninstall.txt' on your USB stick and plug it into the car).
+
+COEXISTENCE WITH IONIQ TOOLS (ioniqApp):
+  - If you also use IONIQ Tools (ioniqApp), unzip both packages directly onto the
+    same USB stick in either order (click Replace if asked — no file renaming needed!).
 
 Source code & full documentation (GPL-3.0-or-later):
   https://github.com/LocalPaperAI/addioCable-HyundaiCarplay
@@ -184,8 +193,12 @@ UNINSTALL_README = f"""addioCable ({ver}) — 1-Step Factory Uninstall USB Packa
 ===========================================================
 
 HOW TO UNINSTALL (BACK TO 100% FACTORY STOCK):
-  1. Copy ALL files from this zip ('payload.sh' and 'uninstall') directly onto the
-     main (top) folder of your FAT32/exFAT USB stick (click Replace if asked).
+  1. Copy ALL files from this zip ('payload.sh' and 'uninstall-carplay') directly onto
+     the main (top) folder of your FAT32/exFAT USB stick (click Replace if asked).
+     - Using 'uninstall-carplay' (included) removes ONLY addioCable while keeping
+       IONIQ Tools (ioniqApp) intact if you also use it on the same USB stick.
+     - To remove everything (both addioCable and IONIQ Tools), create 'uninstall-all.txt'
+       (or 'uninstall.txt') instead.
   2. Turn your car ON (parked) and wait for the screen to finish loading.
   3. Plug the USB stick into the car's front USB data port.
   4. Wait 10-20 seconds — the screen will reboot automatically.
@@ -258,7 +271,7 @@ uninst_path = os.path.join(zips_dir, "addioCable-USB-Uninstall.zip")
 with zipfile.ZipFile(uninst_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     add_text(zf, "README-FIRST.txt", UNINSTALL_README)
     add_file(zf, "payload.sh", os.path.join(usb_dir, "payload.sh"), exec_bit=True)
-    add_text(zf, "uninstall", "1\n")
+    add_text(zf, "uninstall-carplay", "1\n")
     for doc in ("LICENSE", "NOTICE.md"):
         p = os.path.join(repo_dir, doc)
         if os.path.isfile(p):

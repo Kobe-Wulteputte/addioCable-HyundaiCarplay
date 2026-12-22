@@ -45,6 +45,9 @@ jobs:
           ./scripts/build-socketonly-shim.sh
           PUBLIC_RELEASE=1 CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
           ./scripts/make-release.sh --zips-dir dist/zips
+          git clone --depth 1 https://github.com/LocalPaperAI/ioniqApp.git /tmp/ioniqApp-src
+          make -C /tmp/ioniqApp-src release
+          ./scripts/make-aio.sh --ioniqapp-dir /tmp/ioniqApp-src --zips-dir dist/zips
 
       - name: Verify zero-secret & SHA256SUMS integrity inside generated USB zips
         run: |
@@ -61,33 +64,59 @@ jobs:
             test -f "$T/iap2/libcpaac.so"
             test -f "$T/iap2/libhudshim.so"
             test -f "$T/iap2/iap2_bridge.sh"
+            test -f "$T/iap2/payload.sh"
             grep -q '^SSID=Hyundai-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$T/iap2/iap2_bridge.sh"
+            ( cd "$T/iap2" && sha256sum -c SHA256SUMS >/dev/null )
             ( cd "$T" && sha256sum -c SHA256SUMS >/dev/null )
             rm -rf "$T"
+          done
+          for z in \
+            dist/zips/IONIQ-AIO-USB-Install.zip \
+            dist/zips/IONIQ-AIO-USB-Install-CarPlay-Only.zip \
+            dist/zips/IONIQ-AIO-USB-Install-AndroidAuto-Only.zip; do
+            TA=$(mktemp -d)
+            python3 -m zipfile -e "$z" "$TA"
+            test -f "$TA/payload.sh"
+            test -f "$TA/deploy-all"
+            test -f "$TA/iap2/payload.sh"
+            test -f "$TA/ioniqapp/payload.sh"
+            test ! -d "$TA/ioniqapp/qml"
+            grep -q '^SSID=Hyundai-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$TA/iap2/iap2_bridge.sh"
+            ( cd "$TA/iap2" && sha256sum -c SHA256SUMS >/dev/null )
+            ( cd "$TA/ioniqapp" && sha256sum -c SHA256SUMS >/dev/null )
+            ( cd "$TA" && sha256sum -c SHA256SUMS >/dev/null )
+            rm -rf "$TA"
           done
           TU=$(mktemp -d)
           python3 -m zipfile -e dist/zips/addioCable-USB-Uninstall.zip "$TU"
           test -f "$TU/payload.sh"
-          test -f "$TU/uninstall"
+          test -f "$TU/uninstall-carplay"
           rm -rf "$TU"
+          TAU=$(mktemp -d)
+          python3 -m zipfile -e dist/zips/IONIQ-AIO-USB-Uninstall.zip "$TAU"
+          test -f "$TAU/payload.sh"
+          test -f "$TAU/uninstall-all"
+          rm -rf "$TAU"
           TC=$(mktemp -d)
           python3 -m zipfile -e dist/zips/addioCable-USB-Collect-Logs.zip "$TC"
           test -f "$TC/payload.sh"
           test -f "$TC/collect"
           test -f "$TC/scripts/collect_logs.sh"
           rm -rf "$TC"
-          ( cd dist/zips && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt )
+          TAC=$(mktemp -d)
+          python3 -m zipfile -e dist/zips/IONIQ-AIO-USB-Collect-Logs.zip "$TAC"
+          test -f "$TAC/payload.sh"
+          test -f "$TAC/collect"
+          rm -rf "$TAC"
+          ( cd dist/zips && sha256sum *.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt )
 
       - name: Upload USB zip artifacts
         uses: actions/upload-artifact@v4
         with:
           name: addioCable-USB-Packages
           path: |
-            dist/zips/addioCable-USB-Install.zip
-            dist/zips/addioCable-USB-Install-CarPlay-Only.zip
-            dist/zips/addioCable-USB-Install-AndroidAuto-Only.zip
-            dist/zips/addioCable-USB-Uninstall.zip
-            dist/zips/addioCable-USB-Collect-Logs.zip
+            dist/zips/addioCable-USB-*.zip
+            dist/zips/IONIQ-AIO-USB-*.zip
             dist/zips/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -102,10 +131,12 @@ jobs:
           Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit with Broadcom Wi-Fi (**Hyundai IONIQ 6**, **Hyundai IONIQ 5**, **Hyundai Inster**, **Kia EV6**, **Hyundai i30 Sedan / Elantra `CN7_PE`**).
 
           ### Which file should I download?
-          - **`addioCable-USB-Install.zip`** *(Recommended for most people)* — Enables **Both Wireless Apple CarPlay & Wireless Android Auto** (also updates any existing installation in-place).
-          - **`addioCable-USB-Install-CarPlay-Only.zip`** — Wireless Apple CarPlay only.
-          - **`addioCable-USB-Install-AndroidAuto-Only.zip`** — Wireless Android Auto only.
-          - **`addioCable-USB-Uninstall.zip`** — Completely removes addioCable and returns your car 100% to factory stock.
+          - **`addioCable-USB-Install.zip`** *(Recommended — Wireless Projection only)* — Enables **Both Wireless Apple CarPlay & Wireless Android Auto** (also updates any existing installation in-place).
+          - **`IONIQ-AIO-USB-Install.zip`** *(Recommended — All-in-One Bundle)* — Installs **Both `addioCable` (Wireless CarPlay & Android Auto) + [`IONIQ Tools`](https://github.com/LocalPaperAI/ioniqApp)** (native `IONIQ Control` touchscreen app + `Terminal`) together in **1 single USB plug-in**!
+          - **`addioCable-USB-Install-CarPlay-Only.zip`** / **`IONIQ-AIO-USB-Install-CarPlay-Only.zip`** — Wireless Apple CarPlay only (standalone or with IONIQ Tools).
+          - **`addioCable-USB-Install-AndroidAuto-Only.zip`** / **`IONIQ-AIO-USB-Install-AndroidAuto-Only.zip`** — Wireless Android Auto only (standalone or with IONIQ Tools).
+          - **`addioCable-USB-Collect-Logs.zip`** / **`IONIQ-AIO-USB-Collect-Logs.zip`** — 1-step privacy-redacted diagnostic report collector (no reboot).
+          - **`addioCable-USB-Uninstall.zip`** / **`IONIQ-AIO-USB-Uninstall.zip`** — Completely removes addioCable (or both addioCable + IONIQ Tools) back to 100% factory stock.
 
           ### 3-Step Install / Update
           1. Download **`addioCable-USB-Install.zip`**, unzip it, and copy **all files inside** directly onto the top folder of your FAT32/exFAT jailbreak USB stick *(click **Replace** if asked about `payload.sh`; make sure `payload.sh`, `iap2`, `scripts`, and `deploy` sit directly on the USB drive, not inside a subfolder)*.

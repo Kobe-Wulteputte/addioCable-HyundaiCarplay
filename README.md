@@ -154,6 +154,12 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 ## Frequently Asked Questions
 
 <details>
+<summary><strong>Can I use addioCable together with IONIQ Tools (ioniqApp) on the same USB stick?</strong></summary>
+
+**Yes — zero file renaming required!** Both projects support bidirectional coexistence: unzip `addioCable-USB-Install.zip` and `IONIQ-Tools-USB-Install.zip` onto the same USB stick in **either order** (click **Replace** if asked), or use the combined **All-in-One (`IONIQ-AIO-USB-Install.zip`)** package (or `./install.sh --aio`).
+</details>
+
+<details>
 <summary><strong>Do I have to keep the USB stick plugged into my car?</strong></summary>
 
 **No!** Once the screen finishes rebooting after installation, unplug the USB stick and store it in your glovebox. addioCable runs straight from the car's internal storage (`/rw_data`). Keep the USB stick handy in case you ever want to update, switch modes, grab logs, or uninstall.

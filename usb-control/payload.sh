@@ -83,13 +83,15 @@ consume_marker() {
 
 log "=== control start usb_root=[$usb_root] bb=[$BB]"
 
+if [ "${IONIQAIO_FROM_IQ:-0}" != "1" ] && [ -f "$usb_root/ioniqapp/payload.sh" ]; then
+	log "coexistence: running ioniqapp/payload.sh before addioCable handlers"
+	IONIQAIO_NO_CHAIN=1 /bin/sh "$usb_root/ioniqapp/payload.sh" "$usb_root"
+fi
+
 # ---- Uninstall (top priority: works even if deploy/collect is still on the stick) ----------
-# Accepts `uninstall` or `uninstall.txt` in any case (e.g. Windows "New -> Text Document").
-UNINST_MARK=""
-for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do
-	[ -f "$_um" ] && { UNINST_MARK="$_um"; break; }
-done
-if [ -n "$UNINST_MARK" ]; then
+# Accepts `uninstall-carplay`, `uninstall-all`, or `uninstall` (with optional .txt, any case).
+# Does NOT fire on `uninstall-ioniqapp`.
+if has_marker uninstall-carplay || has_marker uninstall-all || has_marker uninstall; then
 	mount -o remount,rw / 2>/dev/null || true
 	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
 	rm -f /etc/systemd/system/om-iap2-boot.service
@@ -101,13 +103,19 @@ if [ -n "$UNINST_MARK" ]; then
 	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio /rw_data/om/history /rw_data/om/flight-last-session
 	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/flight-recorder.log /rw_data/om/iap2-*.log
 	rmdir /rw_data/om 2>/dev/null || true
-	rm -f "$usb_root/deploy" "$usb_root/collect" "$usb_root/collect-keep" "$usb_root/flight-box" 2>/dev/null
+	rm -f "$usb_root/deploy" "$usb_root/deploy-all" "$usb_root/collect" "$usb_root/collect-keep" "$usb_root/flight-box" 2>/dev/null
+	consume_marker uninstall-carplay
+	consume_marker uninstall-all
+	consume_marker uninstall
 	for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do
 		[ -f "$_um" ] && mv -f "$_um" "$usb_root/uninstall.done" 2>/dev/null
 	done
 	echo "addioCable uninstalled cleanly at $(date 2>/dev/null) - rebooting to stock." > "$usb_root/UNINSTALLED.txt" 2>/dev/null
 	log "uninstall: boot unit + autostart + bundle + logs removed (UNINSTALLED.txt written) - rebooting to stock"
-	{ [ -f "$usb_root/payload.sh.before-carplay" ] && mv -f "$usb_root/payload.sh.before-carplay" "$usb_root/payload.sh" 2>/dev/null || true; reboot_hu; exit 0; }
+	if [ ! -f "$usb_root/ioniqapp/payload.sh" ] && [ -f "$usb_root/payload.sh.before-carplay" ]; then
+		mv -f "$usb_root/payload.sh.before-carplay" "$usb_root/payload.sh" 2>/dev/null || true
+	fi
+	reboot_hu; exit 0
 fi
 
 # Optional read-only reverse-engineering probes (only if placed on the stick).
@@ -134,9 +142,20 @@ if [ -f "$usb_root/flight-box" ]; then
 			fi
 		fi
 		# Refresh iap2_bridge.sh in place (no reboot) if SHA256SUMS passes so next boot rotates history & autostarts watcher
-		if [ -f "$usb_root/iap2/iap2_bridge.sh" ] && [ -f "$usb_root/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
-			grep ' iap2/iap2_bridge.sh$' "$usb_root/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
-			if [ -s /tmp/fb.sum ] && ( cd "$usb_root" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
+		if [ -f "$usb_root/iap2/iap2_bridge.sh" ] && command -v sha256sum >/dev/null 2>&1; then
+			_fb_ok=0
+			if [ -f "$usb_root/iap2/SHA256SUMS" ]; then
+				grep ' iap2_bridge.sh$' "$usb_root/iap2/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
+				if [ -s /tmp/fb.sum ] && ( cd "$usb_root/iap2" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
+					_fb_ok=1
+				fi
+			elif [ -f "$usb_root/SHA256SUMS" ]; then
+				grep ' iap2/iap2_bridge.sh$' "$usb_root/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
+				if [ -s /tmp/fb.sum ] && ( cd "$usb_root" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
+					_fb_ok=1
+				fi
+			fi
+			if [ "$_fb_ok" -eq 1 ]; then
 				if ! cmp -s "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh 2>/dev/null; then
 					cp "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh.new && \
 					chmod 755 /rw_data/om/iap2/iap2_bridge.sh.new && \
@@ -163,8 +182,8 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
-		[ -f "$usb_root/$_m" ] && { _more=1; break; }
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
 fi
@@ -201,7 +220,7 @@ if [ -f "$usb_root/hud-demo" ]; then
 fi
 
 if [ -f "$usb_root/capture-cluster" ]; then
-	if [ -f "$usb_root/deploy" ]; then
+	if has_marker deploy || has_marker deploy-all; then
 		log "capture-cluster: deploy pending - starts after the deploy reboot"
 	else
 		if [ -f "$usb_root/scripts/capture-cluster.sh" ]; then
@@ -322,7 +341,9 @@ if has_marker collect || has_marker logs || has_marker collect-keep; then
 		consume_marker logs
 		log "collect done (no reboot)"
 	fi
-	[ -f "$usb_root/deploy" ] && log "collect done - deploy follows in this insert"
+	if has_marker deploy || has_marker deploy-all; then
+		log "collect done - deploy follows in this insert"
+	fi
 fi
 
 # ---- Live audio A/B switches (no reboot) ---------------------------------------------------
@@ -338,7 +359,7 @@ if [ -f "$usb_root/rt-on" ] || [ -f "$usb_root/rt-off" ]; then
 		log "rt: $( [ -f "$usb_root/rt-on" ] && echo FIFO-30 || echo other-0 ) on tid $tid -> $(chrt -p "$tid" 2>&1 | tr '\n' ' ')"
 		mv "$usb_root/rt-on" "$usb_root/rt-on.done" 2>/dev/null
 		mv "$usb_root/rt-off" "$usb_root/rt-off.done" 2>/dev/null
-		[ -f "$usb_root/rt-on.done" ] && : > "$usb_root/collect" && log "rt: collect armed for next insert"
+		[ -f "$usb_root/rt-on.done" ] && printf '1\n' > "$usb_root/collect" && log "rt: collect armed for next insert"
 	fi
 	exit 0
 fi
@@ -438,7 +459,7 @@ for m in lane-release:0 lane-off:1 lane-warn:2 lane-assist:3 lane-info:4; do
 	[ -f "$usb_root/$f" ] && { LANE_N=$n; LANE_MARK="$usb_root/$f"; break; }
 done
 if [ -n "$LANE_N" ]; then
-	if [ -f "$usb_root/deploy" ]; then
+	if has_marker deploy || has_marker deploy-all; then
 		log "lane: a deploy is pending - marker kept for the next insert"
 	else
 		cp /usr/bin/busctl /tmp/AppHomeScreen 2>/dev/null && chmod 755 /tmp/AppHomeScreen
@@ -454,7 +475,7 @@ if [ -n "$LANE_N" ]; then
 fi
 
 # ---- Deploy (preflight-gated, integrity-checked) -------------------------------------------
-if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
+if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; then
 	if [ ! -f "$usb_root/scripts/preflight.sh" ]; then
 		log "deploy: REFUSED - missing scripts/preflight.sh on the stick (fail-closed)"
 		exit 1
@@ -466,28 +487,35 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 	fi
 	log "deploy: preflight OK (INSTALL.log)"
 
-	# Verify bundle integrity (fail closed: SHA256SUMS must exist and list iap2/ entries).
-	if [ ! -f "$usb_root/SHA256SUMS" ]; then
-		log "deploy: REFUSED - missing SHA256SUMS on the stick (fail-closed)"
-		exit 1
-	fi
+	# Verify bundle integrity (fail closed: prefer self-contained iap2/SHA256SUMS, fall back to root SHA256SUMS).
 	if ! command -v sha256sum >/dev/null 2>&1; then
 		log "deploy: REFUSED - missing sha256sum on unit (fail-closed)"
 		exit 1
 	fi
-	grep ' iap2/' "$usb_root/SHA256SUMS" > /tmp/iap2.sums 2>/dev/null || true
-	if [ ! -s /tmp/iap2.sums ]; then
+	if [ -f "$usb_root/iap2/SHA256SUMS" ]; then
+		if ! ( cd "$usb_root/iap2" && sha256sum -c SHA256SUMS >> "$usb_root/INSTALL.log" 2>&1 ); then
+			log "deploy: iap2/SHA256SUMS verification FAILED - unit untouched (see INSTALL.log)"
+			exit 1
+		fi
+		log "deploy: iap2/SHA256SUMS verified"
+	elif [ -f "$usb_root/SHA256SUMS" ]; then
+		grep ' iap2/' "$usb_root/SHA256SUMS" > /tmp/iap2.sums 2>/dev/null || true
+		if [ ! -s /tmp/iap2.sums ]; then
+			rm -f /tmp/iap2.sums
+			log "deploy: REFUSED - no iap2/ entries in SHA256SUMS (fail-closed)"
+			exit 1
+		fi
+		if ! ( cd "$usb_root" && sha256sum -c /tmp/iap2.sums >> "$usb_root/INSTALL.log" 2>&1 ); then
+			rm -f /tmp/iap2.sums
+			log "deploy: SHA256SUMS verification FAILED - unit untouched (see INSTALL.log)"
+			exit 1
+		fi
 		rm -f /tmp/iap2.sums
-		log "deploy: REFUSED - no iap2/ entries in SHA256SUMS (fail-closed)"
+		log "deploy: SHA256SUMS verified"
+	else
+		log "deploy: REFUSED - missing iap2/SHA256SUMS and SHA256SUMS on the stick (fail-closed)"
 		exit 1
 	fi
-	if ! ( cd "$usb_root" && sha256sum -c /tmp/iap2.sums >> "$usb_root/INSTALL.log" 2>&1 ); then
-		rm -f /tmp/iap2.sums
-		log "deploy: SHA256SUMS verification FAILED - unit untouched (see INSTALL.log)"
-		exit 1
-	fi
-	rm -f /tmp/iap2.sums
-	log "deploy: SHA256SUMS verified"
 
 	for f in iap2_bridge.sh iap2bt libcpaac.so; do
 		if [ ! -f "$usb_root/iap2/$f" ]; then
@@ -598,8 +626,9 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		chsmack -a '_' /rw_data/om/iap2/autostart /rw_data/om/iap2/boot.trial 2>/dev/null || true
 		log "boot unit installed + autostart on (trial 0)"
 	fi
-	mv "$usb_root/deploy" "$usb_root/deploy.done" 2>/dev/null
-	: > "$usb_root/collect"
+	consume_marker deploy
+	consume_marker deploy-all
+	printf '1\n' > "$usb_root/collect"
 	log "deploy done - rebooting (collect armed for next insert)"
 	reboot_hu
 	exit 0

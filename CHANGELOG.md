@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.9`: Gen3 3D roundabout cluster view, All-in-One `IONIQ-AIO-USB-*.zip` packages & zero-rename coexistence with `IONIQ Tools`)
+
+- **Gen3 3D roundabout cluster view (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #11):**
+  - Within `400 m` of a right-hand-traffic roundabout on `Gen3` (`IONIQ 6`, `IONIQ 5`, `EV6`), sends `0x4CC` near mode `0x20` with the exit angle in `arrow` and `0x640` as `ff ff ff 00 ff ff ff <bar>` (matching built-in Hyundai Nav captures byte-for-byte), unlocking the native **3D roundabout view** on the cluster during CarPlay / Android Auto guidance.
+- **All-in-One (`addioCable` + `IONIQ Tools`) USB packages & `./install.sh --aio` (`scripts/make-aio.sh`, `.github/workflows/release.yml`, `install.sh`):**
+  - Added 1-command `scripts/make-aio.sh` (and automated CI publishing in `.github/workflows/release.yml`) producing ready-to-unzip **`IONIQ-AIO-USB-Install.zip`** (`CarPlay-Only` & `AndroidAuto-Only` variants), **`IONIQ-AIO-USB-Collect-Logs.zip`**, and **`IONIQ-AIO-USB-Uninstall.zip`** so non-technical users can install, update, collect logs, or factory-uninstall both suites in one single USB plug-in.
+- **Zero-rename any-order coexistence on shared USB sticks (`usb-control/payload.sh`, `scripts/make-release.sh`, `scripts/collect_logs.sh`, `install.sh`):**
+  - Staged self-contained `iap2/payload.sh` + `iap2/SHA256SUMS` and bidirectional `ioniqapp/payload.sh` handoff (`IONIQAIO_NO_CHAIN` / `IONIQAIO_FROM_IQ`), eliminating manual `payload.sh -> payload.carplay.sh` renaming and root `SHA256SUMS` collisions regardless of which zip or `./install.sh` is applied first.
+  - Added `deploy-all`, `uninstall-carplay` (used by `addioCable-USB-Uninstall.zip` so removing `addioCable` preserves `IONIQ Tools`), and `uninstall-all`, ensured all USB markers are non-empty 2-byte files for Linux 4.1 exFAT safety, and unified combined `collect` popups into a single `"addioCable + IONIQ Tools - Logs Ready"` notification.
+
 ## 2026-12-22 (`v1.1.8`: Fix first-boot DHCP server startup ordering & `ap_keeper` DHCP self-healing; verify EU 2024 Hyundai Elantra `CN7_PE`)
 
 - **First-boot `dhcp_up` before `write_conf` ordering fix & DHCP watchdog (`templates/iap2_bridge.sh.in` — diagnosed & reported by `@Adrixop95` in Issue #2 on EU 2024 Hyundai Elantra facelift `CN7_PE`, `260820`):**

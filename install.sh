@@ -14,6 +14,10 @@ D=$(cd "$(dirname "$0")" && pwd)
 MODE=install
 WMODE=""
 REBUILD=0
+WITH_AIO=0
+NO_AIO=0
+GUIDED=0
+IONIQAPP_DIR="${IONIQAPP_DIR:-$D/../ioniqApp}"
 V=""
 
 usage() {
@@ -24,6 +28,7 @@ Usage:
   ./install.sh                                   Guided install or update (auto-detects USB stick)
   ./install.sh /path/to/USB                      Install or update onto a specific USB stick
   ./install.sh --both /path/to/USB               Choose mode without prompt (--carplay, --aa, or --both)
+  ./install.sh --aio [/path/to/USB]              All-in-One: stage BOTH addioCable & IONIQ Tools (ioniqApp)
   ./install.sh --rebuild [/path/to/USB]          Force a fresh build before copying to the USB stick
   ./install.sh --collect [/path/to/USB]          Prepare the USB stick to collect privacy-redacted logs (no reboot)
   ./install.sh --uninstall [/path/to/USB]        Prepare the USB stick to completely uninstall addioCable
@@ -207,6 +212,10 @@ while [ $# -gt 0 ]; do
 			MODE=collect; shift ;;
 		--rebuild)
 			REBUILD=1; shift ;;
+		--aio|--with-ioniqtools)
+			WITH_AIO=1; shift ;;
+		--no-aio)
+			NO_AIO=1; shift ;;
 		--carplay)
 			WMODE=carplay; shift ;;
 		--aa|--android-auto)
@@ -232,6 +241,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$V" ]; then
+	GUIDED=1
 	if [ "$MODE" = "uninstall" ]; then
 		pick_usb_stick "UNINSTALL addioCable"
 	elif [ "$MODE" = "collect" ]; then
@@ -246,7 +256,7 @@ fi
 { [ -f "$V/sinon-busybox" ] || [ -f "$V/busybox" ]; } || echo "Note: no static busybox on the stick (that's fine — the car's built-in busybox will be used)."
 
 ALL_MARKERS=(
-	deploy uninstall
+	deploy deploy-all uninstall uninstall-carplay uninstall-all
 	mode-carplay mode-aa mode-both
 	enable-ap disable-ap wiredboot wireless
 	collect collect-keep
@@ -261,11 +271,15 @@ ALL_MARKERS=(
 
 clear_markers() {
 	local m
-	for m in "${ALL_MARKERS[@]}"; do rm -f "$V/$m"; done
+	for m in "${ALL_MARKERS[@]}"; do
+		rm -f "$V/$m" "$V/$m.done"
+	done
 	rm -f "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt] "$V/UNINSTALLED.txt"
+	rm -f "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll]-[Cc][Aa][Rr][Pp][Ll][Aa][Yy].[Tt][Xx][Tt]
+	rm -f "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll]-[Aa][Ll][Ll].[Tt][Xx][Tt]
+	rm -f "$V"/[Dd][Ee][Pp][Ll][Oo][Yy].[Tt][Xx][Tt] "$V"/[Dd][Ee][Pp][Ll][Oo][Yy]-[Aa][Ll][Ll].[Tt][Xx][Tt]
 	rm -f "$V"/[Cc][Oo][Ll][Ll][Ee][Cc][Tt].[Tt][Xx][Tt] "$V"/[Cc][Oo][Ll][Ll][Ee][Cc][Tt]-[Kk][Ee][Ee][Pp].[Tt][Xx][Tt]
 	rm -f "$V"/[Ll][Oo][Gg][Ss] "$V"/[Ll][Oo][Gg][Ss].[Tt][Xx][Tt] "$V/LOGS-READY.txt"
-	rm -f "$V"/*.done
 }
 
 if [ "$MODE" = "collect" ]; then
@@ -316,7 +330,7 @@ if [ "$MODE" = "uninstall" ]; then
 		echo "Copied uninstall payload onto $V"
 	fi
 	clear_markers
-	: > "$V/uninstall"
+	printf '1\n' > "$V/uninstall-carplay"
 	sync
 	echo ""
 	echo "================================================================"
@@ -374,15 +388,59 @@ fi
 [ -f "$SRC/payload.sh" ] || { echo "broken release: $SRC/payload.sh missing" >&2; exit 1; }
 [ -f "$SRC/scripts/preflight.sh" ] || { echo "broken release: $SRC/scripts/preflight.sh missing" >&2; exit 1; }
 
+if [ "$GUIDED" -eq 1 ] && [ "$WITH_AIO" -eq 0 ] && [ "$NO_AIO" -eq 0 ] && [ ! -d "$V/ioniqapp" ] && [ -t 0 ] && [ -d "$IONIQAPP_DIR/deploy" ]; then
+	echo ""
+	printf 'Also detected IONIQ Tools (%s). Install BOTH addioCable & IONIQ Tools (AIO)? [y/N] ' "$IONIQAPP_DIR"
+	read -r _aio_ans || _aio_ans=""
+	case "$_aio_ans" in
+		[yY]|[yY][eE][sS]) WITH_AIO=1 ;;
+	esac
+fi
+
 if [ -f "$V/payload.sh" ] && ! cmp -s "$V/payload.sh" "$SRC/payload.sh"; then
-	cp -p "$V/payload.sh" "$V/payload.sh.before-carplay"
-	echo "Backed up your previous payload.sh -> payload.sh.before-carplay"
+	if grep -q 'deploy-ioniqapp' "$V/payload.sh" 2>/dev/null && [ ! -f "$V/ioniqapp/payload.sh" ] && [ -d "$V/ioniqapp" ]; then
+		cp -p "$V/payload.sh" "$V/ioniqapp/payload.sh"
+		echo "Migrated existing IONIQ Tools payload.sh -> ioniqapp/payload.sh (bidirectional coexistence)"
+	elif [ ! -f "$V/ioniqapp/payload.sh" ]; then
+		cp -p "$V/payload.sh" "$V/payload.sh.before-carplay"
+		echo "Backed up your previous payload.sh -> payload.sh.before-carplay"
+	fi
 fi
 rm -rf "$V/iap2" "$V/scripts"
 cp -R "$SRC"/. "$V"/
+
+if [ "$WITH_AIO" -eq 1 ]; then
+	[ -d "$IONIQAPP_DIR" ] || { echo "error: IONIQ Tools directory not found: $IONIQAPP_DIR" >&2; exit 1; }
+	if [ ! -d "$IONIQAPP_DIR/build/release/ioniqapp" ]; then
+		echo "Building IONIQ Tools release in $IONIQAPP_DIR..."
+		make -C "$IONIQAPP_DIR" release
+	fi
+	rm -rf "$V/ioniqapp"
+	cp -R "$IONIQAPP_DIR/build/release/ioniqapp" "$V/ioniqapp"
+	if [ -f "$IONIQAPP_DIR/deploy/payload.sh" ]; then
+		cp "$IONIQAPP_DIR/deploy/payload.sh" "$V/ioniqapp/payload.sh"
+	fi
+	( cd "$V/ioniqapp" && find . -type f ! -name SHA256SUMS ! -name '._*' | sed 's|^\./||' | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+	echo "Staged IONIQ Tools (ioniqapp/) alongside addioCable!"
+fi
+
 clear_markers
-: > "$V/deploy"
-: > "$V/mode-$WMODE"
+if [ "$WITH_AIO" -eq 1 ]; then
+	printf '1\n' > "$V/deploy-all"
+else
+	printf '1\n' > "$V/deploy"
+fi
+printf '1\n' > "$V/mode-$WMODE"
+
+if [ -d "$V/ioniqapp" ]; then
+	( cd "$V" && {
+		find iap2 scripts ioniqapp -type f ! -name '._*' ! -name '*.log' ! -name '*.done' 2>/dev/null
+		[ -f payload.sh ] && echo payload.sh
+	} | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
+fi
+if [ -f "$V/iap2/SHA256SUMS" ]; then
+	( cd "$V/iap2" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (iap2/SHA256SUMS) failed on $V" >&2; exit 1; }
+fi
 if [ -f "$V/SHA256SUMS" ]; then
 	( cd "$V" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (SHA256SUMS) failed on $V" >&2; exit 1; }
 fi

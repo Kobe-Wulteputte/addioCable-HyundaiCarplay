@@ -416,6 +416,7 @@ sync 2>/dev/null || true
 
 # ---- 9. Best-effort native head-unit popup (non-blocking, max 2s timeout) ------------------
 show_popup() {
+	[ "${COLLECT_NO_POPUP:-0}" = "1" ] && return 0
 	command -v dbus-send >/dev/null 2>&1 || return 0
 	[ -f /tmp/session_appmgr.env ] && . /tmp/session_appmgr.env 2>/dev/null || true
 	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/session_appmgr 2>/dev/null)
@@ -429,8 +430,13 @@ show_popup() {
 	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
 	export DBUS_SESSION_BUS_ADDRESS
 
-	_T="addioCable - Logs Ready"
-	_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+	if [ -s "$USB/ioniqApp-bugreport.txt" ]; then
+		_T="addioCable + IONIQ Tools - Logs Ready"
+		_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+	else
+		_T="addioCable - Logs Ready"
+		_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+	fi
 	_MS=10000
 	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }
 	_bytes() { printf %s "$1" | od -An -v -tu1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
