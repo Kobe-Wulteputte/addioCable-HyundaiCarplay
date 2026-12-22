@@ -26,6 +26,9 @@ done
 [ -s "$SVC" ] || { echo "missing $SVC" >&2; exit 1; }
 
 stale_reasons=()
+for f in iap2vs climate_can climate_cmd; do
+  if [ -s "$B/iap2vs" ] && [ "$D/build/iap2-bridge/$f.rs" -nt "$B/iap2vs" ]; then stale_reasons+=("iap2vs is older than $f.rs"); fi
+done
 IAP_SHARE="$D/third_party/ioniq5-mods/iap2-bridge"
 if [ -n "$(find "$IAP_SHARE/src" "$IAP_SHARE/Cargo.toml" -newer "$B/iap2bt" 2>/dev/null | head -1)" ]; then
 	stale_reasons+=("iap2bt is older than Rust sources")
@@ -78,6 +81,8 @@ install -m 755 "$B/iap2bt" "$OUT/usb/iap2/iap2bt"
 install -m 755 "$B/iap2_bridge.sh" "$OUT/usb/iap2/iap2_bridge.sh"
 if [ -s "$B/libcpaac.so" ]; then install -m 755 "$B/libcpaac.so" "$OUT/usb/iap2/libcpaac.so"; else echo "warn: no libcpaac.so (video-only bundle)"; fi
 if [ -s "$B/libhudshim.so" ]; then install -m 755 "$B/libhudshim.so" "$OUT/usb/iap2/libhudshim.so"; fi
+if [ -s "$B/vspi.bplist" ]; then install -m 644 "$B/vspi.bplist" "$OUT/usb/iap2/vspi.bplist"; fi
+if [ -s "$B/iap2vs" ]; then install -m 755 "$B/iap2vs" "$OUT/usb/iap2/iap2vs"; fi
 install -m 644 "$SVC" "$OUT/usb/iap2/om-iap2-boot.service"
 HSVC="$D/build/iap2-bridge/out/om-hudshim-early.service"
 if [ -s "$HSVC" ] && [ -s "$B/libhudshim.so" ]; then install -m 644 "$HSVC" "$OUT/usb/iap2/om-hudshim-early.service"; fi

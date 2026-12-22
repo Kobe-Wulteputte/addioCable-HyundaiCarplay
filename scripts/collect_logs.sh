@@ -496,6 +496,18 @@ done
 if [ -f "$USB/collect-pcap" ] && [ -f "$RW_OM/iap2-udp.pcap" ]; then
 	cp "$RW_OM/iap2-udp.pcap" "$USB/collected/iap2-udp.pcap" 2>/dev/null || true
 fi
+# Vehicle state (vs-on): what the phone sent (decode with scripts/vs-decode.py), and the
+# shim's lines about it from the whole cpaac.log (cpaac-run.log above only has its tail). The .bin files
+# are raw, so they stay out of the shareable report and archive.
+for _vf in "$RUN_DIR/vs-0.bin" "$RUN_DIR/vs-1.bin"; do
+	[ -f "$_vf" ] && cp "$_vf" "$USB/collected/${_vf##*/}" 2>/dev/null || true
+done
+if [ -f "$RW_OM/iap2/vs_listen" ] && [ -f "$RUN_DIR/cpaac.log" ]; then
+	grep -a -A 1 -E 'vehicle state|dock:|enabledFeatures|SETUP |/info reply|data stream|pairing:|cpaac loaded|teardown' "$RUN_DIR/cpaac.log" 2>/dev/null \
+		| head -n 1500 | redact_stream > "$USB/collected/vehicle-state.log"
+fi
+# iap2vs: what the phone asked for and set, and the fixed answers
+[ -f "$RUN_DIR/iap2vs.log" ] && head -n 5000 "$RUN_DIR/iap2vs.log" 2>/dev/null | redact_stream > "$USB/collected/iap2vs.log"
 cp "$STAGE/01-summary.txt" "$USB/diag/system.txt" 2>/dev/null || true
 
 sync 2>/dev/null || true

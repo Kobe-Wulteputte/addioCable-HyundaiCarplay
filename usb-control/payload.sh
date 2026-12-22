@@ -22,6 +22,15 @@
 #   finalize       reset audio config to compiled defaults, re-arm autostart, dump state
 #   diag-on/off    enable/disable heavy DLT/channel/shim diagnostics (off by default)
 #   sniff-on/off   enable/disable 15-min UDP pcap capture at boot (off by default)
+#   vs-on/off      vehicle state (climate in CarPlay), test: describe the car to iOS, log what the phone
+#                  sends and answer it with the car's own climate (heard on CAN; nothing is sent to the car without cmd-*); live from
+#                  the next phone connection, kept across boots (off by default)
+#   cmd-temp       with vs-on: the two set temperatures changed in CarPlay go to the car, as the stock
+#                  climate screen's own commands (off by default; kept across boots)
+#   cmd-all        same, plus blower, AUTO, A/C, SYNC, vents and seat heating
+#   cmd-off        nothing goes to the car any more (at once + next boots)
+#   dock-bottom    CarPlay dock at the bottom of the screen (iOS shows the climate there); same rules
+#   dock-default   back to the stock dock
 #   frames-on/off  live exact-frame playout timeline toggle (default: on)
 #   delay-on/off   live snd_pcm_delay EMA smoothing toggle (default: 500 ms)
 #   set-display    install custom iap2_display.conf -> reboot
@@ -208,7 +217,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -312,6 +321,9 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 		done
 		[ -f /run/iap2bt/cpaac.log ] && { cp /run/iap2bt/cpaac.log "$usb_root/collected/cpaac-run.log"; log "collected cpaac-run.log"; }
 		[ -f /run/iap2bt/hud-shim.log ] && { cp /run/iap2bt/hud-shim.log "$usb_root/collected/hud-shim.log"; log "collected hud-shim.log"; }
+		for f in /run/iap2bt/vs-0.bin /run/iap2bt/vs-1.bin; do
+			[ -f "$f" ] && { cp "$f" "$usb_root/collected/${f##*/}"; log "collected ${f##*/}"; }
+		done
 		for f in /run/iap2bt/iap2-chanmon.log /rw_data/om/iap2-chanmon.log; do
 			[ -f "$f" ] && { cp "$f" "$usb_root/collected/chanmon.log"; log "collected chanmon.log"; break; }
 		done
@@ -411,6 +423,72 @@ if [ -f "$usb_root/delay-off" ] || [ -f "$usb_root/delay-on" ]; then
 	open_smack /run/iap2bt/cpaac.delay
 	log "delay: ema_ms=$DV written live (run + persistent)"
 	for m in delay-off delay-on; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	exit 0
+fi
+
+# Vehicle state and CarPlay dock, standalone (with deploy it is handled in the deploy block): kept in
+# /rw_data/om/iap2/vs_listen for the next boots and applied live for the next phone connection
+# (/run/iap2bt/cpaac.vspi = on for the shim; enabledFeatures in cpaac.ids for the SETUP reply; iap2vs
+# answers the phone)
+VSB=/rw_data/om/iap2/iap2_bridge.sh
+if { [ -f "$usb_root/dock-bottom" ] || [ -f "$usb_root/dock-default" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
+	mkdir -p /rw_data/om/iap2
+	if [ -f "$usb_root/dock-default" ]; then
+		rm -f /rw_data/om/iap2/dock.conf /run/iap2bt/cpaac.dock
+		log "dock-default: stock CarPlay dock (from the next phone connection + next boots)"
+	else
+		echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
+		if [ -d /run/iap2bt ]; then echo 1 > /run/iap2bt/cpaac.dock; open_smack /run/iap2bt/cpaac.dock; fi
+		log "dock-bottom: CarPlay dock at the bottom (from the next phone connection + next boots)"
+	fi
+	for m in dock-bottom dock-default; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || [ -f "$usb_root/cmd-temp" ] || [ -f "$usb_root/cmd-all" ] || [ -f "$usb_root/cmd-off" ] || exit 0
+fi
+# CarPlay's climate taps to the car (the vehicle state must be on): cmd-temp = the two set temperatures
+# only, cmd-all = also blower, AUTO, A/C, SYNC, vents, seat heating; cmd-off = read only again, at once.
+set_cmd() {
+	_c=""
+	[ -f "$usb_root/cmd-temp" ] && _c=temp
+	[ -f "$usb_root/cmd-all" ] && _c=all
+	[ -f "$usb_root/cmd-off" ] && _c=off
+	[ -n "$_c" ] || return 1
+	mkdir -p /rw_data/om/iap2
+	if [ "$_c" = off ]; then
+		rm -f /rw_data/om/iap2/vs_cmd /run/iap2bt/vs-cmd /tmp/CANService
+		log "cmd-off: nothing goes to the car any more (at once + next boots)"
+	else
+		echo "$_c" > /rw_data/om/iap2/vs_cmd; open_smack /rw_data/om/iap2/vs_cmd
+		log "cmd-$_c: CarPlay climate commands to the car allowed ($_c)"
+	fi
+	for m in cmd-temp cmd-all cmd-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	return 0
+}
+if ! has_marker deploy && ! has_marker deploy-all && set_cmd; then
+	[ "$_c" != off ] && [ -f "$VSB" ] && sh "$VSB" vs-start
+	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || exit 0
+fi
+if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
+	mkdir -p /rw_data/om/iap2
+	if [ -f "$usb_root/vs-off" ]; then
+		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi
+		[ -f /run/iap2bt/cpaac.ids ] && sed -i 's/,vehicleStateProtocol//' /run/iap2bt/cpaac.ids
+		[ -f "$VSB" ] && sh "$VSB" vs-stop
+		log "vs-off: vehicle state off (live + next boots)"
+	elif [ ! -s /rw_data/om/iap2/vspi.bplist ]; then
+		log "vs-on: /rw_data/om/iap2/vspi.bplist missing (deploy a bundle that has it) - nothing changed"
+	else
+		: > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen
+		if [ -d /run/iap2bt ]; then
+			cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
+			if [ -f /run/iap2bt/cpaac.ids ] && grep -q '^enabledFeatures=..*' /run/iap2bt/cpaac.ids && \
+			   ! grep -q 'vehicleStateProtocol' /run/iap2bt/cpaac.ids; then
+				sed -i 's/^\(enabledFeatures=..*\)$/\1,vehicleStateProtocol/' /run/iap2bt/cpaac.ids
+			fi
+		fi
+		[ -f "$VSB" ] && sh "$VSB" vs-start
+		log "vs-on: vehicle state on, the car's climate read only (live from the next phone connection + next boots)"
+	fi
+	for m in vs-on vs-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
 fi
 
@@ -586,7 +664,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	mkdir -p /rw_data/om/iap2 || { log "deploy: FAILED creating /rw_data/om/iap2 - aborting"; exit 1; }
 	chsmack -a '_' /rw_data/om /rw_data/om/iap2 2>/dev/null || true
 	rm -f /rw_data/om/iap2/hudshim_on
-	for f in iap2_bridge.sh iap2bt libcpaac.so libhudshim.so flight_watch.sh collect_logs.sh; do
+	for f in iap2_bridge.sh iap2bt iap2vs libcpaac.so libhudshim.so flight_watch.sh collect_logs.sh; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if ! ( cp "$usb_root/iap2/$f" "/rw_data/om/iap2/$f.new" && chmod 755 "/rw_data/om/iap2/$f.new" && mv -f "/rw_data/om/iap2/$f.new" "/rw_data/om/iap2/$f" ); then
 			rm -f "/rw_data/om/iap2/$f.new"
@@ -604,7 +682,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 			log "deployed collect_logs.sh (from scripts/)"
 		fi
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -623,8 +701,14 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if has_marker ht40-off; then rm -f /rw_data/om/iap2/ht40; consume_marker ht40-off; log "ht40-off with deploy"; fi
 	if has_marker vht80-on; then rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80; consume_marker vht80-on; log "vht80-on with deploy (5 GHz 80 MHz ch 149/80)"; fi
 	if has_marker vht80-off; then rm -f /rw_data/om/iap2/vht80; consume_marker vht80-off; log "vht80-off with deploy"; fi
+	if [ -f "$usb_root/vs-on" ]; then : > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-on" "$usb_root/vs-on.done"; log "vs-on with deploy (vehicle state, read only)"; fi
+	if [ -f "$usb_root/vs-off" ]; then rm -f /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-off" "$usb_root/vs-off.done"; log "vs-off with deploy"; fi
+	set_cmd
+	if [ -f "$usb_root/dock-bottom" ]; then echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-bottom" "$usb_root/dock-bottom.done"; log "dock-bottom with deploy"; fi
+	if [ -f "$usb_root/dock-default" ]; then rm -f /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-default" "$usb_root/dock-default.done"; log "dock-default with deploy"; fi
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
 	if [ -f "$usb_root/wireless" ]; then rm -f /rw_data/om/iap2/wiredboot; mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null; log "wiredboot flag removed (deploy)"; fi
+	if [ -f "$usb_root/clear-display" ]; then rm -f /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock; mv "$usb_root/clear-display" "$usb_root/clear-display.done" 2>/dev/null; log "clear-display with deploy: default size again"; fi
 	if [ -f "$usb_root/display-stock" ]; then rm -f /rw_data/om/iap2/display.conf; : > /rw_data/om/iap2/display_stock; open_smack /rw_data/om/iap2/display_stock; mv "$usb_root/display-stock" "$usb_root/display-stock.done" 2>/dev/null; log "display-stock flag set (deploy)"; fi
 	if [ -f "$usb_root/hudshim-off" ]; then
 		: > /rw_data/om/iap2/nohudshim; open_smack /rw_data/om/iap2/nohudshim

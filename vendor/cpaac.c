@@ -50,6 +50,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -625,6 +626,247 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 	return st;
 }
 
+/* ---- vehicle state (climate in CarPlay, experimental) ----
+ * iOS 26+ offers "vehicleStateProtocol" in the session SETUP (seen on this car: iOS 27.3). A receiver
+ * that describes the car in /info (vehicleStateProtocolInfo: climate, seats, ...; LIVI's description,
+ * build/iap2-bridge/gen_vspi.sh) and accepts the feature gets the phone's vehicle-state data streams
+ * (type 130, the two clientTypeUUIDs below), where it reads and writes the car's values. The shim logs
+ * what the phone sends and passes it to iap2vs (build/iap2-bridge/iap2vs.rs), which answers with fixed
+ * values; without its FIFOs the shim only listens. Nothing goes to the car either way. On while the
+ * bridge script has put VS_INFO in place (stick marker vs-on, docs); the bridge also adds
+ * vehicleStateProtocol to enabledFeatures then. Removing VS_INFO turns it off live. */
+#define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
+#define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
+#define VS_DUMP_MAX (1u << 20)
+#define VS_LOG_PKGS 80
+#define VS_UUID_NORMAL "3E2F3C61-AAD0-42CB-A8AA-BF22186DA62E"
+#define VS_UUID_HIGH "FF4A6720-F2BE-4F56-A3E1-DB3B4E37D634"
+#define VS_INFO_MAX (512 * 1024)
+static int vs_on(void) { return access(VS_INFO, R_OK) == 0; }
+
+/* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one) */
+static void vs_info(void *info)
+{
+	typedef void *(*PlistParseFn)(void *alloc, const void *data, unsigned long opts, long *format, void **err);
+	PlistParseFn parse = (PlistParseFn)dlsym(RTLD_DEFAULT, "CFPropertyListCreateWithData");
+	void *(*mkdata)(void *, const void *, long) = (void *(*)(void *, const void *, long))dlsym(RTLD_DEFAULT, "CFDataCreate");
+	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
+	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	static int said;
+	if (!parse || !mkdata || !str || !get || !set || !rel) {
+		if (!said++) L("vehicle state: CoreUtils functions missing - /info left as is");
+		return;
+	}
+	int fd = open(VS_INFO, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;
+	off_t n = lseek(fd, 0, SEEK_END);
+	unsigned char *buf = (n > 8 && n <= VS_INFO_MAX) ? malloc((size_t)n) : NULL;
+	ssize_t got = (buf && lseek(fd, 0, SEEK_SET) == 0) ? read(fd, buf, (size_t)n) : -1;
+	close(fd);
+	void *data = (got == n && memcmp(buf, "bplist00", 8) == 0) ? mkdata(NULL, buf, (long)n) : NULL;
+	free(buf);
+	void *plist = data ? parse(NULL, data, 0, NULL, NULL) : NULL;
+	if (data) rel(data);
+	void *k = str(NULL, "vehicleStateProtocolInfo", 0x08000100);
+	if (!plist || !k) {
+		if (!said++) L("vehicle state: %s unreadable (%ld bytes) - /info left as is", VS_INFO, (long)n);
+	} else if (get(info, k)) {
+		if (!said++) L("vehicle state: /info already has vehicleStateProtocolInfo - left as is");
+	} else {
+		set(info, k, plist);
+		static int added;
+		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes) added to /info", (long)n);
+	}
+	if (plist) rel(plist);
+	if (k) rel(k);
+}
+
+/* CoreUtils' CF calls for building the display entries below; all of them or nothing */
+struct cfl {
+	void *(*str)(void *, const char *, uint32_t);
+	void *(*mdict)(void *, long, const void *, const void *);
+	void *(*mdcopy)(void *, long, const void *);
+	void *(*marr)(void *, long, const void *);
+	void (*add)(void *, const void *);
+	void *(*mnum)(void *, long, const void *);
+	int (*num)(const void *, long, void *);
+	const void *(*get)(const void *, const void *);
+	void (*set)(void *, const void *, const void *);
+	long (*count)(const void *);
+	const void *(*at)(const void *, long);
+	unsigned long (*tid)(const void *), (*atid)(void), (*dtid)(void);
+	void (*rel)(const void *);
+	const void *kcb, *vcb, *acb, *const *yes, *const *no;
+};
+static int cfl_load(struct cfl *c)
+{
+#define CFL(f, name) (*(void **)&c->f = dlsym(RTLD_DEFAULT, name))
+	return CFL(str, "CFStringCreateWithCString") && CFL(mdict, "CFDictionaryCreateMutable") &&
+	       CFL(mdcopy, "CFDictionaryCreateMutableCopy") && CFL(marr, "CFArrayCreateMutable") &&
+	       CFL(add, "CFArrayAppendValue") && CFL(mnum, "CFNumberCreate") && CFL(num, "CFNumberGetValue") &&
+	       CFL(get, "CFDictionaryGetValue") && CFL(set, "CFDictionarySetValue") && CFL(count, "CFArrayGetCount") &&
+	       CFL(at, "CFArrayGetValueAtIndex") && CFL(tid, "CFGetTypeID") && CFL(atid, "CFArrayGetTypeID") &&
+	       CFL(dtid, "CFDictionaryGetTypeID") && CFL(rel, "CFRelease") &&
+	       CFL(kcb, "kCFLDictionaryKeyCallBacksCFLTypes") && CFL(vcb, "kCFLDictionaryValueCallBacksCFLTypes") &&
+	       CFL(acb, "kCFLArrayCallBacksCFLTypes") && CFL(yes, "kCFLBooleanTrue") && CFL(no, "kCFLBooleanFalse");
+#undef CFL
+}
+static void *cfl_dict(const struct cfl *c) { return c->mdict(NULL, 0, c->kcb, c->vcb); }
+static void *cfl_arr(const struct cfl *c) { return c->marr(NULL, 0, c->acb); }
+static const void *cfl_get(const struct cfl *c, const void *d, const char *key)
+{
+	void *k = c->str(NULL, key, 0x08000100);
+	const void *v = k ? c->get(d, k) : NULL;
+	if (k) c->rel(k);
+	return v;
+}
+static void cfl_set(const struct cfl *c, void *d, const char *key, const void *v)
+{
+	void *k = c->str(NULL, key, 0x08000100);
+	if (k && v) c->set(d, k, v);
+	if (k) c->rel(k);
+}
+/* sets / appends v and drops our reference to it */
+static void cfl_put(const struct cfl *c, void *d, const char *key, void *v)
+{
+	cfl_set(c, d, key, v);
+	if (v) c->rel(v);
+}
+static void cfl_push(const struct cfl *c, void *arr, void *v)
+{
+	if (v) c->add(arr, v), c->rel(v);
+}
+static void cfl_int(const struct cfl *c, void *d, const char *key, int64_t v) { cfl_put(c, d, key, c->mnum(NULL, 4, &v)); }
+static int64_t cfl_num(const struct cfl *c, const void *d, const char *key)
+{
+	int64_t v = 0;
+	const void *n = cfl_get(c, d, key);
+	return n && c->num(n, 4, &v) ? v : 0;
+}
+/* info's displays[] if its first entry is a dictionary */
+static const void *cfl_displays(const struct cfl *c, const void *info)
+{
+	const void *a = cfl_get(c, info, "displays");
+	return a && c->tid(a) == c->atid() && c->count(a) > 0 && c->tid(c->at(a, 0)) == c->dtid() ? a : NULL;
+}
+
+/* ---- the CarPlay dock's edge ----
+ * DOCK_CONF (stick marker dock-bottom) holds LIVI's viewAreaStatusBarEdge: 0 automatic, 1 bottom, 2 side.
+ * iOS shows the temperatures in the dock only when it is at the bottom, and this SDK sends no viewAreas at
+ * all (side dock). The main display gets one view area, the whole screen (LIVI info.rs area(), as
+ * CarPlay Ultra-Lite sends it). Works without the vehicle state; without the file /info is as before. */
+#define DOCK_CONF CPAAC_RUNDIR "/cpaac.dock"
+static int dock_edge(void)
+{
+	char b[8] = {0};
+	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	return n > 0 && b[0] >= '0' && b[0] <= '2' ? b[0] - '0' : -1;
+}
+
+static void dock_info(void *info, int edge)
+{
+	static int said;
+	struct cfl c;
+	const void *ds = cfl_load(&c) ? cfl_displays(&c, info) : NULL;
+	const void *d = ds ? c.at(ds, 0) : NULL;
+	int64_t w = d ? cfl_num(&c, d, "widthPixels") : 0, h = d ? cfl_num(&c, d, "heightPixels") : 0;
+	if (w <= 0 || h <= 0 || cfl_get(&c, d, "viewAreas")) {
+		if (!said++) L("dock: /info display %s - left as is", d && w > 0 && h > 0 ? "already has viewAreas" : "not understood");
+		return;
+	}
+	void *copy = c.mdcopy(NULL, 0, d), *area = cfl_dict(&c), *safe = cfl_dict(&c), *areas = cfl_arr(&c),
+	     *none = cfl_arr(&c), *out = cfl_arr(&c);
+	if (copy && area && safe && areas && none && out) {
+		void *const boxes[2] = {area, safe};
+		for (int i = 0; i < 2; i++) {
+			cfl_int(&c, boxes[i], "widthPixels", w), cfl_int(&c, boxes[i], "heightPixels", h);
+			cfl_int(&c, boxes[i], "originXPixels", 0), cfl_int(&c, boxes[i], "originYPixels", 0);
+		}
+		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.yes);
+		cfl_set(&c, area, "safeArea", safe);
+		cfl_int(&c, area, "viewAreaStatusBarEdge", edge);
+		cfl_set(&c, area, "viewAreaTransitionControl", *c.no);
+		cfl_set(&c, area, "viewAreaSupportsFocusTransfer", *c.no);
+		c.add(areas, area);
+		if (!cfl_get(&c, copy, "cornerMasks")) cfl_set(&c, copy, "cornerMasks", *c.no);
+		cfl_set(&c, copy, "viewAreas", areas);
+		cfl_int(&c, copy, "initialViewArea", 0);
+		cfl_set(&c, copy, "adjacentViewAreas", none);
+		c.add(out, copy);
+		for (long i = 1; i < c.count(ds); i++) c.add(out, c.at(ds, i));
+		cfl_set(&c, info, "displays", out);
+		if (!said++) L("dock: view area %lldx%lld added to /info, edge %d (0 auto, 1 bottom, 2 side)", (long long)w, (long long)h, edge);
+	}
+	void *const all[] = {copy, area, safe, areas, none, out};
+	for (unsigned i = 0; i < sizeof all / sizeof *all; i++)
+		if (all[i]) c.rel(all[i]);
+}
+
+/* The displayPanels LIVI sends along with the vehicle description (info.rs add_display_panels, no theme):
+ * a panel per display showing its video stream, and an instrument panel without one. */
+#define VS_CLUSTER_UID "b7e6c5a0-3333-4000-8000-000000000003"
+static void vs_panels(void *info)
+{
+	static int said;
+	struct cfl c;
+	const void *ds = cfl_load(&c) ? cfl_displays(&c, info) : NULL;
+	void *panels = ds && !cfl_get(&c, info, "displayPanels") ? cfl_arr(&c) : NULL;
+	if (!panels) {
+		if (!said++) L("vehicle state: no displayPanels added to /info");
+		return;
+	}
+	const char *(*cstr)(const void *, uint32_t) = (const char *(*)(const void *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
+	static const char *const sizes[4] = {"widthPixels", "heightPixels", "widthPhysical", "heightPhysical"};
+	long n = c.count(ds);
+	for (long i = 0; i <= n; i++) {	/* the last round is the instrument panel, sized as the first display */
+		const void *d = c.at(ds, i < n ? i : 0);
+		if (c.tid(d) != c.dtid()) continue;
+		const void *uuid = i < n ? cfl_get(&c, d, "uuid") : NULL;
+		const char *u = uuid && cstr ? cstr(uuid, 0x08000100) : NULL;
+		if (i < n && !u) continue;
+		void *p = cfl_dict(&c), *props = cfl_arr(&c), *streams = cfl_arr(&c);
+		if (p && props && streams) {
+			char uid[96];
+			snprintf(uid, sizeof uid, "%s-panel", i < n ? u : VS_CLUSTER_UID);
+			cfl_put(&c, p, "uid", c.str(NULL, uid, 0x08000100));
+			for (int k = 0; k < 4; k++) cfl_int(&c, p, sizes[k], cfl_num(&c, d, sizes[k]));
+			if (i < n) {
+				void *s = cfl_dict(&c);
+				if (s) {
+					cfl_set(&c, s, "uuid", uuid);
+					cfl_int(&c, s, "originXPixels", 0), cfl_int(&c, s, "originYPixels", 0), cfl_int(&c, s, "zIndex", 0);
+				}
+				cfl_push(&c, streams, s);
+			} else {
+				cfl_push(&c, props, c.str(NULL, "showsInstruments", 0x08000100));
+				void *pl = cfl_dict(&c), *pls = cfl_arr(&c);
+				if (pl && pls) {
+					cfl_put(&c, pl, "uid", c.str(NULL, VS_CLUSTER_UID "-plugin", 0x08000100));
+					cfl_put(&c, pl, "videoStreams", cfl_arr(&c));
+					c.add(pls, pl);
+					cfl_set(&c, p, "displayPlugins", pls);
+				}
+				if (pl) c.rel(pl);
+				if (pls) c.rel(pls);
+			}
+			cfl_set(&c, p, "properties", props);
+			cfl_set(&c, p, "initialVideoStreams", streams);
+			c.add(panels, p);
+		}
+		if (p) c.rel(p);
+		if (props) c.rel(props);
+		if (streams) c.rel(streams);
+	}
+	cfl_set(&c, info, "displayPanels", panels);
+	if (!said++) L("vehicle state: %ld displayPanels added to /info", c.count(panels));
+	c.rel(panels);
+}
+
 EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, void *f)
 {
 	static CopyInfoFn real;
@@ -632,8 +874,13 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (!real) real = (CopyInfoFn)next("AirPlayCopyServerInfo");
 	if (!real) return NULL;
 	void *info = real(a, b, c, d, e, f);
+	int vs = info && !disabled() && vs_on();
 	if (info && !disabled()) fix_ids(info);
-	if (!info || dumps >= INFO_DUMPS) return info;
+	int edge = info && !disabled() ? dock_edge() : -1;
+	if (edge >= 0) dock_info(info, edge);
+	if (vs) vs_info(info), vs_panels(info);
+	/* with the ~50 kB description in it, one dump is enough */
+	if (!info || dumps >= (vs ? 1 : INFO_DUMPS)) return info;
 	dumps++;
 	dump_plist("/info reply", dumps, info);
 	return info;
@@ -1157,24 +1404,216 @@ EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_l
 
 typedef int32_t (*OpenFn)(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t aad_len,
 			  const void *ct, size_t ct_len, void *pt, const uint8_t *tag);
-struct ds { int lfd; unsigned gen; uint8_t key[32]; };
-static volatile unsigned g_ds_gen;
-static int g_ds_cfd = -1;
+/* The type-130 streams the shim serves: the iAP stream, and - vehicle state, only while
+ * VS_INFO exists - the phone's two vehicle-state lanes (LIVI stack/data_streams.rs: the normal and the
+ * high-priority one), which are decrypted the same way, logged, and answered by iap2vs if it runs. */
+enum { DS_IAP, DS_VS0, DS_VS1, DS_KINDS };
+static const char *const ds_name[DS_KINDS] = {"iAP data stream", "vehicle state 0", "vehicle state 1"};
+static const char *const ds_uuid[DS_KINDS] = {IAP_STREAM_UUID, VS_UUID_NORMAL, VS_UUID_HIGH};
+static const int64_t ds_stream_id[DS_KINDS] = {1, 130, 131};
+struct ds { int lfd; int kind; unsigned gen; uint8_t key[32], wkey[32]; /* phone -> car, car -> phone */ };
+static volatile unsigned g_ds_gen[DS_KINDS];
+static int g_ds_cfd = -1;	/* the iAP stream's connection */
 static unsigned long g_ds_in;
 
-static void ds_packages(unsigned char *plain, size_t *have)
+/* ---- answering on the vehicle-state lanes (LIVI iap_tunnel.rs duplex()) ----
+ * The phone's messages go to iap2vs over VS_UP, its answers come back over VS_DOWN; both carry
+ * ['V' 'S' lane 0][session tag u32 BE][length u32 BE][OPACK message]. An answer leaves as an 'asyn' 'cmnd'
+ * package on its lane, a 'sync' package from the phone also gets an empty 'rply'; sealed like the phone's
+ * frames, under "DataStream-Input-Encryption-Key" and a frame counter of our own. No FIFOs: listen only. */
+#define VS_UP CPAAC_RUNDIR "/cpvs.up"
+#define VS_DOWN CPAAC_RUNDIR "/cpvs.down"
+#define VS_FRAME 0x4000
+#define VS_MSG_MAX (1u << 22)
+typedef int32_t (*SealFn)(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t aad_len,
+			  const void *pt, size_t pt_len, void *ct, uint8_t *tag);
+static struct vs_tx { pthread_mutex_t mu; int fd; uint64_t ctr; uint8_t key[32]; } g_vs_tx[2] = {
+	{PTHREAD_MUTEX_INITIALIZER, -1, 0, {0}}, {PTHREAD_MUTEX_INITIALIZER, -1, 0, {0}}};
+static int g_vs_up = -1;
+static unsigned g_vs_session;	/* + 1 at every session teardown */
+static uint32_t vs_tag(void) { return ((uint32_t)getpid() << 12) + __atomic_load_n(&g_vs_session, __ATOMIC_ACQUIRE); }
+
+/* one package to the phone; 0 if it went out whole, -1 if the lane is not connected or failed */
+static int vs_send(int lane, const char *kind, const char *type, const unsigned char *token, const unsigned char *body, uint32_t n)
+{
+	static SealFn seal;
+	if (!seal) seal = (SealFn)dlsym(RTLD_DEFAULT, "chacha20_poly1305_encrypt_all_64x64");
+	uint32_t size = 32 + n;
+	unsigned char *pkg = seal ? calloc(1, size) : NULL, *out = malloc(2 + VS_FRAME + 16);
+	struct vs_tx *t = &g_vs_tx[lane];
+	int ok = 0;
+	if (pkg && out) {
+		pkg[0] = (unsigned char)(size >> 24), pkg[1] = (unsigned char)(size >> 16), pkg[2] = (unsigned char)(size >> 8), pkg[3] = (unsigned char)size;
+		memcpy(pkg + 4, kind, 4);
+		if (type) memcpy(pkg + 16, type, 4);
+		if (token) memcpy(pkg + 20, token, 8);
+		if (n) memcpy(pkg + 32, body, n);
+		pthread_mutex_lock(&t->mu);
+		ok = t->fd >= 0;
+		for (uint32_t off = 0; ok && off < size; off += VS_FRAME) {
+			uint32_t len = size - off < VS_FRAME ? size - off : VS_FRAME;
+			unsigned char nonce[8];
+			for (int i = 0; i < 8; i++) nonce[i] = (unsigned char)(t->ctr >> (8 * i));
+			out[0] = (unsigned char)len, out[1] = (unsigned char)(len >> 8);
+			seal(t->key, nonce, out, 2, pkg + off, len, out + 2, out + 2 + len);
+			t->ctr++;
+			for (size_t at = 0, all = 2 + len + 16; ok && at < all;) {
+				ssize_t w = send(t->fd, out + at, all - at, MSG_NOSIGNAL);	/* SO_SNDTIMEO set */
+				if (w > 0) at += (size_t)w;
+				else if (!(w < 0 && errno == EINTR)) ok = 0;
+			}
+			if (!ok) {	/* a part-sent frame cannot be continued: end the lane, its thread closes it */
+				L("vehicle state %d: send failed (errno %d) - closing the lane", lane, errno);
+				shutdown(t->fd, SHUT_RDWR);
+				t->fd = -1;
+			}
+		}
+		pthread_mutex_unlock(&t->mu);
+	}
+	free(pkg), free(out);
+	return ok ? 0 : -1;
+}
+
+static int vs_read(int fd, unsigned char *p, size_t n)
+{
+	while (n) {
+		ssize_t r = read(fd, p, n);
+		if (r > 0) p += r, n -= (size_t)r;
+		else if (!(r < 0 && errno == EINTR)) return -1;
+	}
+	return 0;
+}
+
+/* iap2vs -> the phone */
+static void *vs_down_thread(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	unsigned long sent = 0;
+	unsigned char h[12];
+	while (vs_read(fd, h, 12) == 0) {
+		uint32_t n;
+		while (n = (uint32_t)h[8] << 24 | (uint32_t)h[9] << 16 | (uint32_t)h[10] << 8 | h[11],
+		       h[0] != 'V' || h[1] != 'S' || h[2] > 1 || h[3] || n > VS_MSG_MAX) {
+			memmove(h, h + 1, 11);	/* iap2vs was restarted halfway through a message */
+			if (vs_read(fd, h + 11, 1) != 0) goto out;
+		}
+		unsigned char *body = malloc(n ? n : 1);
+		if (!body || vs_read(fd, body, n) != 0) { free(body); break; }
+		uint32_t tag = (uint32_t)h[4] << 24 | (uint32_t)h[5] << 16 | (uint32_t)h[6] << 8 | h[7];
+		int lane = h[2], st = -1;
+		if (tag == vs_tag()) {
+			st = vs_send(lane, "asyn", "cmnd", NULL, body, n);
+			if (st != 0) lane = !lane, st = vs_send(lane, "asyn", "cmnd", NULL, body, n);
+		}
+		if (++sent <= VS_LOG_PKGS || sent % 200 == 0 || st != 0)
+			L("vehicle state %d: -> answer #%lu, %u B%s", lane, sent, n,
+			  st == 0 ? "" : tag == vs_tag() ? " LOST (no lane connected)" : " dropped (session gone)");
+		free(body);
+	}
+out:
+	L("vehicle state: answers from iap2vs ended (errno %d)", errno);
+	close(fd);
+	return NULL;
+}
+
+/* opens the FIFOs once they exist (the bridge script makes them); called at each lane's SETUP */
+static void vs_open(void)
+{
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&mu);
+	if (g_vs_up < 0) {
+		int up = open(VS_UP, O_RDWR | O_NONBLOCK | O_CLOEXEC), down = up >= 0 ? open(VS_DOWN, O_RDWR | O_CLOEXEC) : -1;
+		pthread_t t;
+		if (down >= 0 && pthread_create(&t, NULL, vs_down_thread, (void *)(intptr_t)down) == 0) {
+			pthread_detach(t);
+			__atomic_store_n(&g_vs_up, up, __ATOMIC_RELEASE);
+			L("vehicle state: FIFOs open - iap2vs answers the phone");
+		} else {
+			if (up >= 0) close(up);
+			if (down >= 0) close(down);
+			L("vehicle state: no FIFOs at %s - listening only", VS_UP);
+		}
+	}
+	pthread_mutex_unlock(&mu);
+}
+
+/* the phone -> iap2vs. Whole messages only: iap2vs not reading for a second loses this one */
+static void vs_forward(int lane, const unsigned char *body, uint32_t n)
+{
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	int fd = __atomic_load_n(&g_vs_up, __ATOMIC_ACQUIRE);
+	if (fd < 0) return;
+	uint32_t tag = vs_tag();
+	unsigned char h[12] = {'V', 'S', (unsigned char)lane, 0, (unsigned char)(tag >> 24), (unsigned char)(tag >> 16),
+			       (unsigned char)(tag >> 8), (unsigned char)tag, (unsigned char)(n >> 24), (unsigned char)(n >> 16),
+			       (unsigned char)(n >> 8), (unsigned char)n};
+	const unsigned char *parts[2] = {h, body};
+	size_t lens[2] = {sizeof h, n};
+	int waited = 0;
+	pthread_mutex_lock(&mu);
+	for (int i = 0; i < 2 && waited < 1000; i++)
+		for (size_t off = 0; off < lens[i] && waited < 1000;) {
+			ssize_t w = write(fd, parts[i] + off, lens[i] - off);
+			if (w > 0) { off += (size_t)w; continue; }
+			if (w < 0 && errno != EAGAIN && errno != EINTR) waited = 1000;
+			struct pollfd pf = {fd, POLLOUT, 0};
+			if (waited < 1000) poll(&pf, 1, 50), waited += 50;
+		}
+	pthread_mutex_unlock(&mu);
+	if (waited >= 1000) L("vehicle state %d: iap2vs not reading - %u bytes lost", lane, n);
+}
+
+/* one vehicle-state package from the phone: logged (header + the first bytes of its OPACK body) and
+ * appended whole to VS_DUMP (capped) for decoding off the car */
+static unsigned long g_vs_pkgs[2];
+static void vs_package(int lane, const unsigned char *h, uint32_t size)
+{
+	unsigned long n = __atomic_add_fetch(&g_vs_pkgs[lane], 1ul, __ATOMIC_RELAXED);
+	if (n <= VS_LOG_PKGS || n % 200 == 0) {
+		static const char dig[] = "0123456789abcdef";
+		char kind[5], type[5], hex[2 * 96 + 1];
+		for (int i = 0; i < 4; i++) {
+			kind[i] = (h[4 + i] >= 0x20 && h[4 + i] < 0x7f) ? (char)h[4 + i] : '.';
+			type[i] = (h[16 + i] >= 0x20 && h[16 + i] < 0x7f) ? (char)h[16 + i] : '.';
+		}
+		kind[4] = type[4] = 0;
+		uint64_t token = 0;
+		for (int i = 0; i < 8; i++) token = token << 8 | h[20 + i];
+		uint32_t body = size - 32, show = body < 96 ? body : 96;
+		for (uint32_t i = 0; i < show; i++) hex[2 * i] = dig[h[32 + i] >> 4], hex[2 * i + 1] = dig[h[32 + i] & 15];
+		hex[2 * show] = 0;
+		L("vehicle state %d: <- #%lu kind '%s' type '%s' token %016llx, %u B: %s%s", lane, n, kind, type,
+		  (unsigned long long)token, body, hex, show < body ? "..." : "");
+	}
+	char path[64];
+	snprintf(path, sizeof path, VS_DUMP, lane);
+	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	off_t at = lseek(fd, 0, SEEK_END);
+	if (at >= 0 && (uint64_t)at + size <= VS_DUMP_MAX) (void)!write(fd, h, size);
+	close(fd);
+}
+
+static void ds_packages(int kind, unsigned char *plain, size_t *have)
 {
 	size_t off = 0;
 	while (*have - off >= 32) {
 		const unsigned char *h = plain + off;
 		uint32_t size = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
 		if (size < 32 || size > (1u << 22)) {
-			L("iAP data stream: implausible package size %u - dropping the buffer", size);
+			L("%s: implausible package size %u - dropping the buffer", ds_name[kind], size);
 			*have = 0;
 			return;
 		}
 		if (*have - off < size) break;
-		if (memcmp(h + 16, "comm", 4) == 0 && size > 32) {
+		if (kind != DS_IAP) {
+			int lane = kind - DS_VS0;
+			vs_package(lane, h, size);
+			if (g_vs_up >= 0 && memcmp(h + 4, "rply", 4) != 0) {
+				if (memcmp(h + 4, "sync", 4) == 0) vs_send(lane, "rply", NULL, h + 20, NULL, 0);
+				vs_forward(lane, h + 32, size - 32);
+			}
+		} else if (memcmp(h + 16, "comm", 4) == 0 && size > 32) {
 			if (++g_ds_in <= 3 || g_ds_in % 500 == 0) L("iAP data stream: <- phone %u bytes (%lu in)", size - 32, g_ds_in);
 			tun_send(2, h + 32, size - 32);
 		} else if (g_ds_in < 3) {
@@ -1189,9 +1628,10 @@ static void ds_packages(unsigned char *plain, size_t *have)
 static void *ds_thread(void *arg)
 {
 	struct ds *d = arg;
+	const char *name = ds_name[d->kind];
 	OpenFn open_frame = (OpenFn)dlsym(RTLD_DEFAULT, "chacha20_poly1305_decrypt_all_64x64");
 	unsigned char *sealed = malloc(0x4000 + 18 + 65536), *plain = malloc(1u << 23);
-	while (open_frame && sealed && plain && d->gen == g_ds_gen) {
+	while (open_frame && sealed && plain && d->gen == g_ds_gen[d->kind]) {
 		struct pollfd pf = {d->lfd, POLLIN, 0};
 		int pr = poll(&pf, 1, 500);
 		if (pr == 0) continue;
@@ -1199,19 +1639,42 @@ static void *ds_thread(void *arg)
 			if (errno == EINTR) continue;
 			break;
 		}
-		if (d->gen != g_ds_gen) break;
+		if (d->gen != g_ds_gen[d->kind]) break;
 		int cfd = accept(d->lfd, NULL, NULL);
 		if (cfd < 0) {
 			if (errno == EINTR || errno == EAGAIN) continue;
 			break;
 		}
-		if (d->gen != g_ds_gen) { close(cfd); break; }
-		__atomic_store_n(&g_ds_cfd, cfd, __ATOMIC_RELEASE);
-		L("iAP data stream: phone connected");
+		if (d->gen != g_ds_gen[d->kind]) { close(cfd); break; }
+		if (d->kind == DS_IAP) {
+			__atomic_store_n(&g_ds_cfd, cfd, __ATOMIC_RELEASE);
+		} else {
+			struct vs_tx *t = &g_vs_tx[d->kind - DS_VS0];
+			struct timeval tv = {2, 0};
+			setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+			pthread_mutex_lock(&t->mu);
+			t->fd = cfd, t->ctr = 0;
+			memcpy(t->key, d->wkey, sizeof t->key);
+			pthread_mutex_unlock(&t->mu);
+		}
+		L("%s: phone connected", name);
 		size_t have = 0, phave = 0;
 		uint64_t ctr = 0;
 		for (;;) {
-			ssize_t r = read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
+			ssize_t r;
+			if (d->kind == DS_IAP) {
+				r = read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
+			} else {
+				/* nothing shuts a vehicle-state lane at teardown: wake up to see the generation change */
+				struct pollfd cp = {cfd, POLLIN, 0};
+				int q = poll(&cp, 1, 1000);
+				if (q < 0 && errno == EINTR) continue;
+				if (q == 0) {
+					if (d->gen != g_ds_gen[d->kind]) break;
+					continue;
+				}
+				r = q < 0 ? -1 : read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
+			}
 			if (r <= 0) break;
 			have += (size_t)r;
 			size_t off = 0;
@@ -1229,28 +1692,37 @@ static void *ds_thread(void *arg)
 				ctr++, phave += len, off += 2 + len + 16;
 			}
 			if (bad) {
-				L("iAP data stream: frame %llu failed to decrypt - closing", (unsigned long long)ctr);
+				L("%s: frame %llu failed to decrypt - closing", name, (unsigned long long)ctr);
 				break;
 			}
 			memmove(sealed, sealed + off, have - off);
 			have -= off;
-			ds_packages(plain, &phave);
+			ds_packages(d->kind, plain, &phave);
 		}
-		{
+		if (d->kind == DS_IAP) {
 			int expected = cfd;
 			__atomic_compare_exchange_n(&g_ds_cfd, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+			close(cfd);
+		} else {
+			struct vs_tx *t = &g_vs_tx[d->kind - DS_VS0];
+			pthread_mutex_lock(&t->mu);
+			if (t->fd == cfd) t->fd = -1;
+			close(cfd);
+			pthread_mutex_unlock(&t->mu);
 		}
-		close(cfd);
-		L("iAP data stream: connection closed (%llu frames)", (unsigned long long)ctr);
+		L("%s: connection closed (%llu frames)", name, (unsigned long long)ctr);
 	}
-	if (!open_frame) L("iAP data stream: chacha20_poly1305_decrypt_all_64x64 missing");
+	if (!open_frame) L("%s: chacha20_poly1305_decrypt_all_64x64 missing", name);
 	close(d->lfd);
 	free(sealed), free(plain), free(d);
 	return NULL;
 }
 
-/* the SETUP's streams[] entry for the iAP data stream, if any: its seed */
-static int iap_stream_seed(const void *request, uint64_t *seed)
+/* the SETUP's streams[] entries the shim serves (type 130, a known clientTypeUUID, a seed): the iAP
+ * stream always, the vehicle-state lanes only while VS_INFO exists; the other type-130 ones
+ * (uiSync, videoPlayback, ...) stay the SDK's */
+struct ds_want { int kind; uint64_t seed; };
+static int ds_wanted(const void *request, struct ds_want *out, int max)
 {
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
@@ -1261,14 +1733,21 @@ static int iap_stream_seed(const void *request, uint64_t *seed)
 	if (!str || !get || !count || !at || !num || !rel) return 0;
 	void *ks = str(NULL, "streams", 0x08000100), *kt = str(NULL, "type", 0x08000100),
 	     *ku = str(NULL, "clientTypeUUID", 0x08000100), *kd = str(NULL, "seed", 0x08000100);
-	int found = 0;
+	int found = 0, vs = vs_on();
 	const void *streams = ks ? get(request, ks) : NULL;
-	for (long i = 0; streams && kt && ku && kd && i < count(streams) && !found; i++) {
+	for (long i = 0; streams && kt && ku && kd && i < count(streams) && found < max; i++) {
 		const void *e = at(streams, i), *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
 		int64_t type = 0, v = 0;
-		if (t && num(t, 4 /* kCFNumberSInt64Type */, &type) && type == 130 && u && is_type(u, IAP_STREAM_UUID) &&
-		    sd && num(sd, 4, &v))
-			*seed = (uint64_t)v, found = 1;
+		if (!t || !num(t, 4 /* kCFNumberSInt64Type */, &type) || type != 130 || !u || !sd || !num(sd, 4, &v)) continue;
+		for (int k = 0; k < DS_KINDS; k++) {
+			if (!is_type(u, ds_uuid[k])) continue;
+			if (k != DS_IAP && !vs) {
+				L("%s: SETUP offered but the vehicle state is off - left to the SDK", ds_name[k]);
+				break;
+			}
+			out[found].kind = k, out[found].seed = (uint64_t)v, found++;
+			break;
+		}
 	}
 	if (ks) rel(ks);
 	if (kt) rel(kt);
@@ -1277,61 +1756,85 @@ static int iap_stream_seed(const void *request, uint64_t *seed)
 	return found;
 }
 
-/* {streams: [{type: 130, streamID: 1, dataPort: port}]} */
-static void *ds_reply(int port)
+/* the SDK's reply with {type: 130, streamID, dataPort} appended to its streams[] for each stream served */
+static void *ds_reply(const void *old, int n, const int *kinds, const int *ports)
 {
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	void *(*mdict)(void *, long, const void *, const void *) = (void *(*)(void *, long, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutable");
+	void *(*mdcopy)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutableCopy");
 	void *(*marr)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFArrayCreateMutable");
+	void *(*macopy)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFArrayCreateMutableCopy");
 	void (*add)(void *, const void *) = (void (*)(void *, const void *))dlsym(RTLD_DEFAULT, "CFArrayAppendValue");
 	void *(*mnum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	unsigned long (*tid)(const void *) = (unsigned long (*)(const void *))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+	unsigned long (*atid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
 	const void *kcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryKeyCallBacksCFLTypes"),
 		   *vcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryValueCallBacksCFLTypes"),
 		   *acb = dlsym(RTLD_DEFAULT, "kCFLArrayCallBacksCFLTypes");
-	if (!str || !mdict || !marr || !add || !mnum || !set || !rel || !kcb || !vcb || !acb) return NULL;
-	void *top = mdict(NULL, 0, kcb, vcb), *arr = marr(NULL, 0, acb), *e = mdict(NULL, 0, kcb, vcb);
-	const char *keys[3] = {"type", "streamID", "dataPort"};
-	int64_t vals[3] = {130, 1, port};
-	void *k = NULL;
-	if (!top || !arr || !e) goto fail;
-	for (int i = 0; i < 3; i++) {
-		void *kk = str(NULL, keys[i], 0x08000100), *n = mnum(NULL, 4, &vals[i]);
-		if (kk && n) set(e, kk, n);
-		if (kk) rel(kk);
-		if (n) rel(n);
+	if (!str || !mdict || !mdcopy || !marr || !macopy || !add || !mnum || !get || !set || !tid || !atid || !rel ||
+	    !kcb || !vcb || !acb)
+		return NULL;
+	void *ks = str(NULL, "streams", 0x08000100);
+	const void *had = (old && ks) ? get(old, ks) : NULL;
+	void *top = old ? mdcopy(NULL, 0, old) : mdict(NULL, 0, kcb, vcb);
+	void *arr = (had && tid(had) == atid()) ? macopy(NULL, 0, had) : marr(NULL, 0, acb);
+	if (!ks || !top || !arr) goto fail;
+	for (int j = 0; j < n; j++) {
+		void *e = mdict(NULL, 0, kcb, vcb);
+		if (!e) goto fail;
+		const char *keys[3] = {"type", "streamID", "dataPort"};
+		int64_t vals[3] = {130, ds_stream_id[kinds[j]], ports[j]};
+		for (int i = 0; i < 3; i++) {
+			void *kk = str(NULL, keys[i], 0x08000100), *v = mnum(NULL, 4, &vals[i]);
+			if (kk && v) set(e, kk, v);
+			if (kk) rel(kk);
+			if (v) rel(v);
+		}
+		add(arr, e);
+		rel(e);
 	}
-	add(arr, e);
-	if ((k = str(NULL, "streams", 0x08000100))) set(top, k, arr), rel(k);
-	rel(e), rel(arr);
+	set(top, ks, arr);
+	rel(arr), rel(ks);
 	return top;
 fail:
 	if (top) rel(top);
 	if (arr) rel(arr);
-	if (e) rel(e);
+	if (ks) rel(ks);
 	return NULL;
 }
 
-static void data_stream_setup(const void *request, void **response)
+/* one served stream: its read key (HKDF of the pair-verify secret, "DataStream-Salt<seed>",
+ * "DataStream-Output-Encryption-Key"), a TCP listener and its thread; 0 and the port if it runs */
+static int ds_listen(int kind, uint64_t seed, int *port_out)
 {
-	uint64_t seed = 0;
-	if (!iap_stream_seed(request, &seed)) return;
 	static DeriveFn derive;
 	if (!derive) derive = (DeriveFn)next("PairingSessionDeriveKey");
 	if (!g_pairing || !derive) {
-		L("iAP data stream: SETUP but no pair-verify session seen - left to the SDK");
-		return;
+		L("%s: SETUP but no pair-verify session seen - left to the SDK", ds_name[kind]);
+		return -1;
 	}
 	struct ds *d = calloc(1, sizeof *d);
 	char salt[48];
 	int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)seed);
 	static const char info[] = "DataStream-Output-Encryption-Key";
 	if (!d || derive(g_pairing, salt, (size_t)n, info, sizeof info - 1, 32, d->key) != 0) {
-		L("iAP data stream: key derivation failed");
+		L("%s: key derivation failed", ds_name[kind]);
 		free(d);
-		return;
+		return -1;
 	}
+	static const char winfo[] = "DataStream-Input-Encryption-Key";
+	if (kind != DS_IAP) {
+		if (derive(g_pairing, salt, (size_t)n, winfo, sizeof winfo - 1, 32, d->wkey) != 0) {
+			L("%s: write key derivation failed", ds_name[kind]);
+			free(d);
+			return -1;
+		}
+		vs_open();
+	}
+	d->kind = kind;
 	d->lfd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	int no = 0, yes = 1;
 	struct sockaddr_in6 a = {.sin6_family = AF_INET6};
@@ -1339,34 +1842,40 @@ static void data_stream_setup(const void *request, void **response)
 	if (d->lfd < 0 || setsockopt(d->lfd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no) != 0 ||
 	    setsockopt(d->lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) != 0 || bind(d->lfd, (struct sockaddr *)&a, sizeof a) != 0 ||
 	    listen(d->lfd, 2) != 0 || getsockname(d->lfd, (struct sockaddr *)&a, &al) != 0) {
-		L("iAP data stream: listener failed (errno %d)", errno);
+		L("%s: listener failed (errno %d)", ds_name[kind], errno);
 		if (d->lfd >= 0) close(d->lfd);
 		free(d);
-		return;
+		return -1;
 	}
-	int port = ntohs(a.sin6_port);
-	void *reply = ds_reply(port);
-	if (!reply) {
-		L("iAP data stream: could not build the SETUP reply");
-		close(d->lfd), free(d);
-		return;
-	}
-	d->gen = ++g_ds_gen;	/* an earlier listener's thread ends at its next accept */
+	d->gen = ++g_ds_gen[kind];	/* an earlier listener of this kind ends at its next poll */
 	pthread_t t;
 	if (pthread_create(&t, NULL, ds_thread, d) != 0) {
-		L("iAP data stream: thread failed");
+		L("%s: thread failed", ds_name[kind]);
 		close(d->lfd), free(d);
-		void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
-		if (rel) rel(reply);
-		return;
+		return -1;
 	}
 	pthread_detach(t);
+	*port_out = ntohs(a.sin6_port);
+	L("%s: SETUP answered - listening on port %d (seed %llu)", ds_name[kind], *port_out, (unsigned long long)seed);
+	return 0;
+}
+
+static void data_stream_setup(const void *request, void **response)
+{
+	struct ds_want w[DS_KINDS + 1];
+	int n = ds_wanted(request, w, DS_KINDS + 1), kinds[DS_KINDS + 1], ports[DS_KINDS + 1], k = 0;
+	for (int i = 0; i < n; i++)
+		if (ds_listen(w[i].kind, w[i].seed, &ports[k]) == 0) kinds[k++] = w[i].kind;
+	if (!k) return;
+	void *reply = ds_reply(response ? *response : NULL, k, kinds, ports);
+	if (!reply) {
+		L("data streams: could not build the SETUP reply");
+		return;
+	}
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
 	if (*response && rel) rel(*response);
 	*response = reply;
-	L("iAP data stream: SETUP answered - listening on port %d (seed %llu)", port, (unsigned long long)seed);
 }
-
 EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, void **response)
 {
 	static SessSetupFn real;
@@ -3044,7 +3553,8 @@ int cpaac_teardown_wireless_session(void)
 		return 0;
 	}
 
-	__atomic_add_fetch(&g_ds_gen, 1u, __ATOMIC_ACQ_REL);
+	for (int k = 0; k < DS_KINDS; k++) __atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
 	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
 	if (ds_cfd >= 0) {
 		(void)shutdown(ds_cfd, SHUT_RDWR);
