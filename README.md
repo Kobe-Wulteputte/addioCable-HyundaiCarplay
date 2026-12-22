@@ -343,7 +343,7 @@ scripts/make-release.sh
 ### Try the climate in CarPlay (experimental)
 
 Shows the car's climate settings in CarPlay's dock and climate panel, and can change them from there. **Off by default**,
-no build option: it is switched on with empty files on the USB stick. Not in the ready-to-use zips, build it from this branch.
+no build option: it is switched on with empty files on the USB stick. Until a release includes it, build it from the sources.
 
 > [!WARNING]
 > - **CarPlay may disconnect after 1-2 minutes** (cause not known yet). Try it **parked** only.
@@ -351,7 +351,7 @@ no build option: it is switched on with empty files on the USB stick. Not in the
 > - With the dock at the bottom, the clock and battery are drawn behind the app icons.
 
 ```bash
-git clone -b feat/vehicle-state-listen https://github.com/kelyaenn/addioCable-HyundaiCarplay.git
+git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
 cd addioCable-HyundaiCarplay
 brew install zig llvm rustup python3 && rustup target add x86_64-unknown-linux-musl   # macOS, once
 ./install.sh --carplay /Volumes/USB
