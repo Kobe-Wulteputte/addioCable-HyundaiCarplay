@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.5`: Fix Gen3 cluster TBT next-maneuver distance & `< 1 km` metric approach units)
+
+- **Gen3 (`IONIQ 6`, `IONIQ 5`, `EV6`) cluster Turn-by-Turn distance fixes (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified by `@kelyaenn` in PR #7):**
+  - Fixed `0x63E` byte 1 encoding to `(u2 << 4) | t2` (next maneuver's unit in high nibble, tenths in low nibble, matching built-in Hyundai Nav DLT captures) and stopped sending `0x641` during active guidance (kept on guidance end), fixing `"15 m"` / miles misrendering on `> 1 km` next maneuvers in Apple Maps.
+  - Sent `"no distance"` (`unit = 0xF`, `0xFFFF`) instead of `"0 m"` when Google Maps omits `distance_between` on upcoming maneuvers.
+  - Switched metric distances strictly on `< 1000 m` (metres) vs. `>= 1000 m` (km) like built-in Hyundai Nav so Apple Maps approaches below `1 km` display e.g. `585 m` instead of `0.5 km` (imperial `miles`/`yards` behavior unchanged).
+
 ## 2026-12-22 (`v1.1.4`: Auto-name 5 GHz AP SSID per vehicle model — IONIQ 5/6, Inster, EV6)
 
 - **Per-model 5 GHz AP SSID auto-naming (`templates/iap2_bridge.sh.in`, `build/iap2-bridge/`, `scripts/make-release.sh`, `src/conf.rs` — contributed by `@thewillwilson` in PR #6):**
