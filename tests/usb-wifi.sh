@@ -88,6 +88,12 @@ grep -q '88x2bu.ko rtw_country_code=DK' inserted
 sh staged/usb-wifi.sh bound
 sh staged/usb-wifi.sh load DK
 [ "$(wc -l < inserted)" -eq 1 ]
+sh staged/usb-wifi.sh bind-test
+[ "$(wc -l < inserted)" -eq 1 ]
+rm sys/class/net/wlan0/device
+rmdir sys/class/net/wlan0/phy80211 sys/class/net/wlan0
+sh staged/usb-wifi.sh bind-test
+[ "$(wc -l < inserted)" -eq 2 ]
 rm "$usb/1/iface/driver"
 refuse sh staged/usb-wifi.sh bound
 echo "USB Wi-Fi checks passed"

@@ -2635,6 +2635,25 @@ async fn main() {
     LazyLock::force(&START);
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("run");
+    if mode == "adapter-check" {
+        // Read-only USB diagnostic. Never register listeners or dump device attributes.
+        let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+            std::process::exit(2);
+        };
+        let check = async {
+            let addr = vbtd::session_address("/tmp/session_appmgr.env")?;
+            let conn = vbtd::connect(&addr).await.ok()?;
+            let objs = vbtd::discover(&conn, pid).await;
+            let has = |method| objs.iter().any(|o| o.has(method));
+            println!("ListenSPP={} ConnectSPP={} SendData={}",
+                     has("ListenSPP"), has("ConnectSPP"), has("SendData"));
+            has("ListenSPP").then_some(())
+        };
+        if !matches!(tokio::time::timeout(Duration::from_secs(12), check).await, Ok(Some(()))) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode == "wlcmd" {
         let iface = args.get(2).map(String::as_str).unwrap_or("wlan0");
         let cmd = args[3.min(args.len())..].join(" ");

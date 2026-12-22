@@ -7,7 +7,7 @@ root=${1:-}
 {
     echo "Kernel: $(uname -mr)"
     echo "Bluetooth target: $(readlink -f /tmp/vbtd 2>/dev/null)"
-    if pidof vbtd-63 >/dev/null 2>&1; then echo "vbtd-63 running (unsupported)"; fi
+    if pidof vbtd-63 >/dev/null 2>&1; then echo "vbtd-63 running (requires NDG Bluetooth-only provider)"; fi
     sh "$root/iap2/usb-wifi/usb-wifi.sh" check || echo "USB Wi-Fi check failed"
     echo "Installer compatibility (read only)"
     sh "$root/scripts/preflight.sh" || echo "Installation refused"

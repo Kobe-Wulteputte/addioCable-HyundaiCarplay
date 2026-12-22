@@ -40,6 +40,20 @@ case "$1" in
             cp "$base/$f" "$2/$f" || exit 1
         done
         _uw_verify "$2" $files || fail "staged driver integrity check failed" ;;
+    bind-test)
+        [ "$_uw_id:$_uw_module" = 2357:012d:88x2bu ] || fail "requires Archer T3U v1"
+        _uw_verify "$base" drivers/88x2bu.ko || fail "driver integrity check failed"
+        if [ ! -e "$sys/class/net/wlan0" ]; then
+            grep -q '^cfg80211 ' /proc/modules || modprobe cfg80211 2>/dev/null || :
+            _uw_insert "$base" 88x2bu || fail "88x2bu insertion failed"
+        fi
+        left=15
+        until bound_radio "$sys" "$_uw_id" "$_uw_driver" 2>/dev/null; do
+            [ "$left" -gt 0 ] || fail "wlan0 binding timed out"
+            sleep 1
+            left=$((left - 1))
+        done
+        echo "USB Wi-Fi: 2357:012d rtl88x2bu bound to wlan0" ;;
     load)
         usb_wifi_load "$base" "$2" || fail "driver load or binding failed"
         if [ "$_uw_module" = rt2800usb ]; then

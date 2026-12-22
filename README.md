@@ -29,8 +29,8 @@ Check **3 things** before you start (takes 30 seconds in your car):
    - **Hyundai Inster** — Verified
    - **Kia EV6** *(Wi-Fi-equipped trims)* — Verified
    - **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** — Verified
-   - [Experimental USB Wi-Fi](docs/USB-WIFI.md) for units without built-in Wi-Fi. Test with the read-only probe first. Requires supported firmware and active `vbtd-51`.
-   - *Not supported:* Android-based Gen5W, ccNC and `vbtd-63` units.
+   - [Experimental USB Wi-Fi](docs/USB-WIFI.md) for units without built-in Wi-Fi. Test with the read-only probe first. Standalone use requires supported firmware and active `vbtd-51`.
+   - *Not supported:* Android-based Gen5W and ccNC. Stock `vbtd-63` units can use the [EV6 binding test](docs/USB-WIFI.md#ev6-driver-binding-test-260128-only).
 2. **Software version ends in `260128` or `260820`:**
    - In your car, open **Settings -> General -> Version Info** and check the last 6 digits of **Software Version** (e.g., `...S5W_L.001.001.260128` or `...260820`).
 3. **Your head unit is already rooted/jailbroken** (e.g. `SINON` or `ERIS`) so it can run a `payload.sh` script from a USB stick.

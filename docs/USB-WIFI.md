@@ -1,8 +1,8 @@
 # Experimental USB Wi-Fi fallback
 
 Use the probe first. The installer still requires the [supported firmware pair](SUPPORTED.md)
-and an active `vbtd-51`. A USB radio does not add Bluetooth support. In particular,
-a PCB 12 EV6 running `vbtd-63` can test detection but must not install this bridge.
+and an active `vbtd-51` for standalone operation. A stock PCB 12 EV6 running
+`vbtd-63` should use the separate binding test below and stop before installation.
 
 ## Read-only test
 
@@ -19,6 +19,37 @@ a PCB 12 EV6 running `vbtd-63` can test detection but must not install this brid
    A separate `Installation refused` means stop here, even if the radio passed.
 4. Repeat without the adapter. On a USB-only unit the probe should now report
    `USB Wi-Fi check failed`. Neither run should interrupt wired projection.
+
+## EV6 driver binding test (260128 only)
+
+After building the public bundle, run `scripts/make-ev6-test.sh`. Extract
+`dist/EV6-Bind-Test.zip` onto a separate test stick. This test **loads the
+T3U v1 driver in RAM**. It leaves the driver resident until a full reboot.
+It does not start a hotspot, register a Bluetooth listener, restart a daemon,
+install files on the head unit or change autostart.
+
+With the car parked in READY and fully booted, attach the T3U v1 to the
+powered data hub first, then insert the stick. Leave NDG and other projection
+software off. Wait about 90 seconds. Check `EV6-BIND.log` for
+`vbtd63_fingerprint=verified`, `adapter_check=passed`, `wlan0_binding=verified`,
+`vbtd63_unchanged=1` and `probe_complete=1`. A completion marker alone can
+also follow a refusal. `ListenSPP=true` is a capability check only. Device
+and serial-port methods can be absent until a phone connects.
+
+### NDG Bluetooth transport (experimental)
+
+The 260128 profile uses the [NDG fingerprint](https://github.com/arvkmr/ndg/blob/479a5733e4376e5e0c899fab3dcdc16702d8a739/tooling/modules/android-auto/projection-config.sh)
+and requires a separate, already-running NDG Bluetooth bridge with no NDG
+projection worker. This repository does not supply or start that provider.
+A stock EV6 should report `ndg_provider=absent_or_busy`. Do not run the full
+NDG stack alongside addioCable. A missing provider blocks installation and
+wireless startup even with a matching dongle.
+
+The adapter checks process identity, start time, the live provider FIFO and
+bridge state. CarPlay uses the shared iAP2 FIFOs. Android Auto connects through
+the NDG stream socket to the receiver. The 63 path skips the 51 patch,
+restart and symlink restoration. Simulated tests cover these decisions.
+Phone negotiation and end-to-end projection still need vehicle validation.
 
 ## Supported-unit test plan
 

@@ -1,5 +1,12 @@
 # Sourced only for an installed USB fallback. A oneshot ordered before the
 # launcher must never wait for USB, the session bus or AppProjection.
+# Only a verified 63 deployment stages this helper.
+USB_NDG63=0
+if [ -f "$USB_WIFI/ndg63.sh" ]; then
+    . "$USB_WIFI/ndg63.sh"
+    USB_NDG63=1
+fi
+
 usb_enabled(){
     [ ! -f "$OM/iap2/wiredboot" ] &&
         { [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ]; }
@@ -44,6 +51,32 @@ usb_enter(){
     fi
     [ ! -e "$USB_LOCK/cancel" ] || exit 0
     sh "$USB_WIFI/usb-wifi.sh" check || exit 1
+    if [ "$USB_NDG63" = 1 ]; then
+        # On cold boot USB can enumerate well before Bluetooth. Wait in the
+        # background and restart the stability interval after a PID change.
+        remaining=60
+        stable=0
+        NDG_ID=
+        while :; do
+            [ ! -e "$USB_LOCK/cancel" ] || exit 0
+            [ "$1" != usbboot ] || usb_enabled || exit 0
+            sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1 || exit 0
+            current=$(ndg63_identity 2>/dev/null) || current=
+            if [ -n "$current" ] && [ "$current" = "$NDG_ID" ]; then
+                stable=$((stable + 1))
+            else
+                NDG_ID=$current
+                stable=0
+            fi
+            if [ "$stable" -ge 5 ] && ndg63_ready "$NDG_ID"; then
+                [ "$(ndg63_verify)" = "$NDG_ID" ] || exit 1
+                break
+            fi
+            [ "$remaining" -gt 0 ] || exit 1
+            remaining=$((remaining - 1))
+            sleep 1
+        done
+    fi
     # Another launch may have completed before this one obtained the lock.
     if [ -s "$R/pid" ] && kill -0 "$(cat "$R/pid")" 2>/dev/null; then exit 0; fi
 }
@@ -51,6 +84,9 @@ usb_enter(){
 usb_active(){
     [ ! -e "$USB_LOCK/cancel" ] || return 1
     [ "$MODE" != usbboot ] || usb_enabled || return 1
+    if [ "$USB_NDG63" = 1 ]; then
+        ndg63_ready "${NDG_ID:-}" || return 1
+    fi
     sh "$USB_WIFI/usb-wifi.sh" bound
 }
 
@@ -72,8 +108,13 @@ usb_start(){
     done
     [ "$MODE" != usbboot ] || usb_enabled || return 1
     [ ! -e "$USB_LOCK/cancel" ] || return 1
-    select_vbtd_profile
-    [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
+    if [ "$USB_NDG63" = 1 ]; then
+        ndg63_ready "$NDG_ID" || return 1
+        [ ! -e /run/ndg_aa/spp.sock ] && [ ! -L /run/ndg_aa/spp.sock ] || return 1
+    else
+        select_vbtd_profile
+        [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
+    fi
     sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || return 1
     usb_active || return 1
     cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt" || return 1
@@ -108,9 +149,15 @@ usb_start(){
     usb_network_ready || return 1
     popup_bind
     bt_ui_bind
-    patch_vbtd || return 1
-    restart_vbtd
-    vbtd_patched && usb_network_ready || return 1
+    if [ "$USB_NDG63" = 1 ]; then
+        ndg63_link || return 1
+        export NDG_ID
+    else
+        patch_vbtd || return 1
+        restart_vbtd
+        vbtd_patched || return 1
+    fi
+    usb_network_ready || return 1
     start_iap2bt
     boot_check && usb_network_ready || return 1
     echo 0 > "$TRIAL"

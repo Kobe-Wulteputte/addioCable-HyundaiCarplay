@@ -18,7 +18,7 @@ git -C "$repo" archive "$rev" "$src"/{drivers,etc,firmware,radio.sh,_car_load.sh
 dest=${1:?output directory}
 mkdir -p "$dest"
 cp -R "$tmp/$src/." "$dest/"
-cp "$here/usb-wifi.sh" "$here/usb-projection.sh" "$dest/"
+cp "$here/usb-wifi.sh" "$here/usb-projection.sh" "$here/ndg63.sh" "$dest/"
 cp "$tmp"/tooling/licenses/* "$tmp"/third_party/usb-wifi/LICENSE* "$tmp/LICENSE.md" "$dest/"
 ( cd "$dest"
   if command -v sha256sum >/dev/null; then sha256sum -c etc/SHA256SUMS

@@ -25,7 +25,7 @@ Check **Software Version**:
 | **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** | `260128` / `260820` | Verified | Working | 2D cluster (auto-detected via `CANService` / `VBTConfig`) | **Verified** |
 | **Other Linux Gen5W_L cars** with matching software & Wi-Fi chip | `260128` / `260820` | Supported | Supported | Auto-detected (`2d` vs `3gen` via `CANService`) | Allowed by safety check |
 | **Older or newer Gen5W_L builds** (not `260128` / `260820`) | Other | — | — | — | **Blocked by safety check** *(update car firmware or port via `docs/REPRODUCE.md`)* |
-| **[USB Wi-Fi fallback](USB-WIFI.md)** | Matching pair and active `vbtd-51` | Untested | Untested | Early HUD filter skipped | **Experimental**. No radio or `vbtd-63` remains unsupported. |
+| **[USB Wi-Fi fallback](USB-WIFI.md)** | Matching pair and active `vbtd-51` | Untested | Untested | Early HUD filter skipped | **Experimental**. Stock `vbtd-63` supports diagnostics only. See the [NDG transport requirements](USB-WIFI.md#ndg-bluetooth-transport-experimental). |
 | **Android-based Gen5W** or **ccNC** head units | Any | — | — | — | **Not supported** *(completely different OS/hardware)* |
 
 ---

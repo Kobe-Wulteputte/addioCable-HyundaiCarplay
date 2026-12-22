@@ -58,7 +58,7 @@ audio_up(){ echo audio >> events; if [ "$scenario" = unplug ]; then rm adapter; 
 popup_bind(){ :; }
 bt_ui_bind(){ :; }
 patch_vbtd(){ echo bluetooth >> events; }
-restart_vbtd(){ :; }
+restart_vbtd(){ [ "$USB_NDG63" = 0 ] || exit 9; }
 vbtd_patched(){ :; }
 start_iap2bt(){ echo bridge >> events; }
 boot_check(){ :; }
@@ -92,3 +92,31 @@ for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6
     done
 done
 echo 'USB startup ordering checks passed (27 cases)'
+# A 63 deployment must never call the 51 patch or restart path.
+cat > om/iap2/usb-wifi/ndg63.sh <<'SH'
+ndg63_identity(){
+    if [ "$scenario" = late_bt ]; then
+        echo tick >> ticks
+        case "$(wc -l < ticks | tr -d ' ')" in 1|2) return 1 ;; 3|4) echo 122:99; return ;; esac
+    fi
+    echo 123:100
+}
+ndg63_verify(){ echo verify >> events; echo 123:100; }
+ndg63_ready(){ [ "$scenario" != lost ] && [ "$1" = 123:100 ]; }
+ndg63_link(){ echo ndg >> events; }
+SH
+for mode in aa both carplay; do
+    : > events
+    rm -f adapter
+    scenario=missing mode=$mode sh run.sh
+    [ ! -s events ]
+    touch adapter listening
+    if scenario=lost mode=$mode sh run.sh; then exit 1; fi
+    [ ! -s events ]
+    : > events
+    : > ticks
+    scenario=late_bt mode=$mode sh run.sh
+    [ "$(wc -l < ticks)" -eq 10 ]
+    [ "$(tr '\n' ' ' < events)" = 'verify load ap dhcp fifo audio ndg bridge keeper ' ]
+done
+echo 'NDG 63 USB startup checks passed (9 cases)'

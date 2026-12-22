@@ -81,8 +81,17 @@ if [ "$SKIP_WIFI" = "0" ]; then
 		[ -f "$usb" ] || fail "no native radio or USB Wi-Fi package"
 		sh "$usb" check || fail "no usable USB Wi-Fi adapter"
 		# Some units ship both binaries but boot the unsupported Bluetooth stack.
-		[ "$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)" = "$VBTD" ] ||
-			pidof vbtd-51 >/dev/null 2>&1 || fail "USB Wi-Fi requires active vbtd-51"
+		active=$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)
+		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
+			[ "$FW_BUILD" = 260128 ] || fail "unknown vbtd-63 firmware pair"
+			. "${usb%/*}/ndg63.sh"
+			identity=$(ndg63_verify "$ROOT") || fail "unknown or ambiguous vbtd-63"
+			ndg63_ready "$identity" "$ROOT" || fail "NDG Bluetooth-only provider unavailable"
+			say "bluetooth: NDG vbtd-63"
+		else
+			[ "$active" = "$VBTD" ] || pidof vbtd-51 >/dev/null 2>&1 ||
+				fail "USB Wi-Fi requires a supported active Bluetooth daemon"
+		fi
 		say "wifi: USB fallback"
 	fi
 else
