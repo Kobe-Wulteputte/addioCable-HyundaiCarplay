@@ -708,11 +708,26 @@ static void tune_accepted_aa_client(int cfd)
 			: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
 		if (lport == 5288) {
 			SetsockoptFn fn = real_setsockopt_fn();
-			if (fn) apply_aa_tcp_tuning(fn, cfd, local.ss_family);
+			int widened_rcvtimeo = 0;
+			if (fn) {
+				apply_aa_tcp_tuning(fn, cfd, local.ss_family);
+				/* TcpServer::setSocketOption sets SO_RCVTIMEO = 5 s on the listening
+				 * socket BEFORE bind(5288), and accept() inherits sk_rcvtimeo onto cfd.
+				 * Apply SO_RCVTIMEO = 120 s directly on the accepted :5288 client fd. */
+				if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+					struct timeval wide_tv;
+					wide_tv.tv_sec = 120;
+					wide_tv.tv_usec = 0;
+					if (fn(cfd, SOL_SOCKET, SO_RCVTIMEO, &wide_tv, sizeof(wide_tv)) == 0) {
+						widened_rcvtimeo = 1;
+					}
+				}
+			}
 			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_aa_tcp_accept_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
 			__atomic_add_fetch(&g_aa_tcp_accept_gen, 1, __ATOMIC_ACQ_REL);
-			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
+			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI%s)",
+				      cfd, widened_rcvtimeo ? " + SO_RCVTIMEO=120s" : "");
 		}
 	}
 	errno = saved_errno;
@@ -752,12 +767,12 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 					uint16_t lport = (local.ss_family == AF_INET)
 						? ntohs(((struct sockaddr_in *)&local)->sin_port)
 						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-					if (lport == 5288) {
+					if (lport == 5288 || lport == 0) {
 						struct timeval wide_tv;
 						wide_tv.tv_sec = 120;
 						wide_tv.tv_usec = 0;
-						cpaac_log_ext("aaw: widened :5288 SO_RCVTIMEO %lds -> 120s on fd=%d (prevents idle background disconnect)",
-							      (long)tv->tv_sec, fd);
+						cpaac_log_ext("aaw: widened TCP SO_RCVTIMEO %lds -> 120s on fd=%d (lport=%u, prevents idle background disconnect)",
+							      (long)tv->tv_sec, fd, (unsigned)lport);
 						return fn(fd, level, optname, &wide_tv, sizeof(wide_tv));
 					}
 				}
@@ -859,6 +874,43 @@ void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenIn
 		max_unacked = 8;
 	}
 	fn(self, max_unacked, screens);
+}
+
+/* ---- AudioSink::addSupportedConfiguration PLT interposer ----
+ * Stock LinuxAudioSinkBase::init (liblinux-head-unit.so 0x2f406) copies `max_unacked = 1`
+ * (from CAndroidAutoMain::init 0x4fb57) into `AudioSink+0x20` (`MediaSinkBase::max_unacked`)
+ * before calling `AudioSink::addSupportedConfiguration(sample_rate, num_bits, num_channels)`.
+ * Because stock Gen5W_L Android Auto media audio streams uncompressed 48 kHz 16-bit stereo PCM
+ * (~1 packet every 10-21 ms), `max_unacked = 1` forces stop-and-wait application ACKs over Wi-Fi,
+ * causing Spotify/media underruns whenever RF jitter or 5 GHz contention delays a single ACK.
+ * Raise `AudioSink+0x20` (`max_unacked`) from 1 -> 16 (opt-out: /run/iap2bt/aa.stock_audio_unacked). */
+__attribute__((visibility("default")))
+int _ZN9AudioSink25addSupportedConfigurationEjjj(
+	void *audio_sink, unsigned int sample_rate, unsigned int num_bits, unsigned int num_channels)
+{
+	typedef int (*AddAudioCfgFn)(void *, unsigned int, unsigned int, unsigned int);
+	static AddAudioCfgFn real = NULL;
+	AddAudioCfgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (AddAudioCfgFn)dlsym(RTLD_NEXT, "_ZN9AudioSink25addSupportedConfigurationEjjj");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0;
+
+	if (audio_sink != NULL &&
+	    __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_audio_unacked", F_OK) != 0) {
+		int32_t *p_max_unacked = (int32_t *)((unsigned char *)audio_sink + 0x20);
+		int32_t cur = *p_max_unacked;
+		if (cur >= 1 && cur < 16) {
+			*p_max_unacked = 16;
+			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 16 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
+				      (int)cur, sample_rate, num_bits, num_channels);
+		}
+	}
+	return fn(audio_sink, sample_rate, num_bits, num_channels);
 }
 
 /* ---- CAndroidAutoMain::initOptionalServices PLT interposer ---- */

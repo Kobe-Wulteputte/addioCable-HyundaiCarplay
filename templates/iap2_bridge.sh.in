@@ -359,11 +359,47 @@ AP_COUNTRY=DK
 ap_freq(){ wpa_st | sed -n 's/^freq=//p' | head -1; }
 on_5g(){ f=$(ap_freq); [ -n "$f" ] && [ "$f" -ge 5000 ]; }
 
+# Apply 5 GHz bandwidth cap inside Broadcom bcmdhd firmware BEFORE wpa_supplicant starts the AP.
+# Note: wpa_supplicant v2.5 in mode=2 SoftAP sends `vht_enabled=0, bandwidth=20 MHz` to nl80211,
+# and bcmdhd firmware auto-promotes 5 GHz SoftAP to its internal `bw_cap 5g` / `vhtmode` ceiling
+# (default `0x7` = 80 MHz `149/80` = `0xe09b`, overlapping 5795-5815 MHz CEN DSRC toll beacons).
+# Using `/usr/sbin/wl` (present on Gen5W_L rootfs) + `wlcmd` fallback sets `bw_cap 5g 0x3` (20+40 MHz)
+# and `vhtmode 0` while the radio is down so SoftAP comes up cleanly on 40 MHz HT40 (`149l`, 5735-5775 MHz).
+apply_5g_bw_cap(){
+  _wlc=""; [ -x /usr/sbin/wl ] && _wlc=/usr/sbin/wl
+  [ -z "$_wlc" ] && command -v wl >/dev/null 2>&1 && _wlc=$(command -v wl)
+  if no_vht_wanted; then
+    _bw=0x1; _vm=0; _lbl="20 MHz (no_vht)"
+  elif ht40_only_wanted; then
+    _bw=0x3; _vm=0; _lbl="40 MHz HT40 (ch 149+153, DSRC-safe)"
+  else
+    _bw=0x7; _vm=1; _lbl="80 MHz VHT80"
+  fi
+  if [ -n "$_wlc" ]; then
+    "$_wlc" -i wlan0 down >/dev/null 2>&1 || true
+    _r1=$("$_wlc" -i wlan0 bw_cap 5g "$_bw" 2>&1 || true)
+    _r2=$("$_wlc" -i wlan0 vhtmode "$_vm" 2>&1 || true)
+    if [ "$_bw" = "0x3" ]; then
+      "$_wlc" -i wlan0 mimo_bw_cap 1 >/dev/null 2>&1 || true
+    fi
+    "$_wlc" -i wlan0 up >/dev/null 2>&1 || true
+    _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
+    _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
+    L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1} vhtmode=${_cur_vm:-$_r2})"
+  else
+    wl "bw_cap 5g $_bw" >/dev/null 2>&1 || true
+    wl "vhtmode $_vm" >/dev/null 2>&1 || true
+    L "5 GHz firmware bw_cap -> $_lbl (via wlcmd)"
+  fi
+}
+
 # A 5 GHz attempt in the FOREGROUND with full debug output: -B daemonizes and drops stdout, which
 # is why run 8 showed no reason at all (the driver never even saw a start_ap). Full log -> stick.
 WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
+  ip link set wlan0 up 2>/dev/null
+  grep -q '^[[:space:]]*frequency=5' "$1" 2>/dev/null && apply_5g_bw_cap
   ip link set wlan0 up 2>/dev/null
   echo "===== probe $2: $1 ($(date '+%H:%M:%S' 2>/dev/null)) =====" >> "$WPA5"
   sed 's/psk=.*/psk=<hidden>/' "$1" >> "$WPA5"
@@ -383,6 +419,8 @@ ap_start(){
     for p in $_old_ap; do kill "$p" 2>/dev/null; done
     sleep 0.5
   fi
+  ip link set wlan0 up 2>/dev/null
+  grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null && apply_5g_bw_cap
   ip link set wlan0 up 2>/dev/null
   /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -2
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null

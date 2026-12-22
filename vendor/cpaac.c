@@ -1143,6 +1143,8 @@ EXPORT int32_t AirPlayReceiverSessionPlatformControl(void *session, uint32_t fla
 	return real ? real(session, flags, cmd, qual, params, out) : ERR_PARAM;
 }
 
+static int ds_shutdown_all(void);
+
 EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 {
 	static SessFinFn real;
@@ -1155,6 +1157,7 @@ EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 	}
 	pthread_mutex_unlock(&g_sess_mu);
 	if (ended) {
+		(void)ds_shutdown_all();
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended (%lu in, %lu out, %lu failed)", g_tun_in, g_tun_out, g_tun_fail);
@@ -1387,17 +1390,31 @@ out:
 #define IAP_STREAM_UUID "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
 typedef int32_t (*DeriveFn)(void *ps, const void *salt, size_t salt_len, const void *info, size_t info_len,
 			    size_t key_len, void *out);
-static void *g_pairing;		/* pair-verify session of the connection that derived control keys */
+static pthread_mutex_t g_pairing_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_pairing;		/* retained pair-verify session of the connection that derived control keys */
 
 EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_len, const void *info, size_t info_len,
 				       size_t key_len, void *out)
 {
 	static DeriveFn real;
+	static const void *(*cf_retain)(const void *);
+	static void (*cf_release)(const void *);
 	if (!real) real = (DeriveFn)next("PairingSessionDeriveKey");
 	if (!real) return ERR_PARAM;
-	if (salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0 && ps != g_pairing) {
-		g_pairing = ps;
-		L("pairing: control keys derived (session %p) - kept for the iAP data stream", ps);
+	if (ps && salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0) {
+		if (!cf_retain) cf_retain = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "CFRetain");
+		if (!cf_release) cf_release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+		pthread_mutex_lock(&g_pairing_mu);
+		if (ps != g_pairing) {
+			void *old = g_pairing;
+			if (cf_retain) cf_retain(ps);
+			g_pairing = ps;
+			pthread_mutex_unlock(&g_pairing_mu);
+			if (old && cf_release) cf_release(old);
+			L("pairing: control keys derived (session %p) - retained for data streams", ps);
+		} else {
+			pthread_mutex_unlock(&g_pairing_mu);
+		}
 	}
 	return real(ps, salt, salt_len, info, info_len, key_len, out);
 }
@@ -1432,6 +1449,24 @@ static struct vs_tx { pthread_mutex_t mu; int fd; uint64_t ctr; uint8_t key[32];
 static int g_vs_up = -1;
 static unsigned g_vs_session;	/* + 1 at every session teardown */
 static uint32_t vs_tag(void) { return ((uint32_t)getpid() << 12) + __atomic_load_n(&g_vs_session, __ATOMIC_ACQUIRE); }
+
+static int ds_shutdown_all(void)
+{
+	for (int k = 0; k < DS_KINDS; k++) __atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
+	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
+	if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
+	for (int lane = 0; lane < 2; lane++) {
+		struct vs_tx *vt = &g_vs_tx[lane];
+		pthread_mutex_lock(&vt->mu);
+		if (vt->fd >= 0) {
+			(void)shutdown(vt->fd, SHUT_RDWR);
+			vt->fd = -1;
+		}
+		pthread_mutex_unlock(&vt->mu);
+	}
+	return ds_cfd;
+}
 
 /* one package to the phone; 0 if it went out whole, -1 if the lane is not connected or failed */
 static int vs_send(int lane, const char *kind, const char *type, const unsigned char *token, const unsigned char *body, uint32_t n)
@@ -1811,8 +1846,17 @@ fail:
 static int ds_listen(int kind, uint64_t seed, int *port_out)
 {
 	static DeriveFn derive;
+	static const void *(*cf_retain)(const void *);
+	static void (*cf_release)(const void *);
 	if (!derive) derive = (DeriveFn)next("PairingSessionDeriveKey");
-	if (!g_pairing || !derive) {
+	if (!cf_retain) cf_retain = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "CFRetain");
+	if (!cf_release) cf_release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	pthread_mutex_lock(&g_pairing_mu);
+	void *ps = g_pairing;
+	if (ps && cf_retain) cf_retain(ps);
+	pthread_mutex_unlock(&g_pairing_mu);
+	if (!ps || !derive) {
+		if (ps && cf_release) cf_release(ps);
 		L("%s: SETUP but no pair-verify session seen - left to the SDK", ds_name[kind]);
 		return -1;
 	}
@@ -1820,20 +1864,23 @@ static int ds_listen(int kind, uint64_t seed, int *port_out)
 	char salt[48];
 	int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)seed);
 	static const char info[] = "DataStream-Output-Encryption-Key";
-	if (!d || derive(g_pairing, salt, (size_t)n, info, sizeof info - 1, 32, d->key) != 0) {
+	if (!d || derive(ps, salt, (size_t)n, info, sizeof info - 1, 32, d->key) != 0) {
+		if (cf_release) cf_release(ps);
 		L("%s: key derivation failed", ds_name[kind]);
 		free(d);
 		return -1;
 	}
 	static const char winfo[] = "DataStream-Input-Encryption-Key";
 	if (kind != DS_IAP) {
-		if (derive(g_pairing, salt, (size_t)n, winfo, sizeof winfo - 1, 32, d->wkey) != 0) {
+		if (derive(ps, salt, (size_t)n, winfo, sizeof winfo - 1, 32, d->wkey) != 0) {
+			if (cf_release) cf_release(ps);
 			L("%s: write key derivation failed", ds_name[kind]);
 			free(d);
 			return -1;
 		}
 		vs_open();
 	}
+	if (cf_release) cf_release(ps);
 	d->kind = kind;
 	d->lfd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	int no = 0, yes = 1;
@@ -3553,12 +3600,7 @@ int cpaac_teardown_wireless_session(void)
 		return 0;
 	}
 
-	for (int k = 0; k < DS_KINDS; k++) __atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
-	__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
-	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
-	if (ds_cfd >= 0) {
-		(void)shutdown(ds_cfd, SHUT_RDWR);
-	}
+	int ds_cfd = ds_shutdown_all();
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
 	int shut_count = 0;

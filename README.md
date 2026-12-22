@@ -342,8 +342,8 @@ scripts/make-release.sh
 
 ### Try the climate in CarPlay (experimental)
 
-Shows the car's climate settings in CarPlay's dock and climate panel, and can change them from there. **Off by default**,
-no build option: it is switched on with empty files on the USB stick. Until a release includes it, build it from the sources.
+Shows the car's climate settings in CarPlay's dock and climate panel, and can change them from there (contributed by `@kelyaenn`). **Off by default**,
+no build option: `vspi.bplist` and `iap2vs` are pre-bundled in `v1.1.17+` release zips and switched on only when you place empty marker files on the USB stick.
 
 > [!WARNING]
 > - **CarPlay may disconnect after 1-2 minutes** (cause not known yet). Try it **parked** only.

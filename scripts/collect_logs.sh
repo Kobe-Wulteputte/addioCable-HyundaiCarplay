@@ -336,11 +336,13 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
 		wl -i wlan0 chanim_mode 2>&1 || true
+		wl -i wlan0 bw_cap 5g 2>&1 || true
+		wl -i wlan0 vhtmode 2>&1 || true
 		wl -i wlan0 assoclist 2>&1 || true
 	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
 		echo "-- iap2bt wlcmd --"
