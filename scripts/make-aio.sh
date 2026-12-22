@@ -213,7 +213,7 @@ def add_docs(zf):
         if os.path.isfile(p):
             add_file(zf, doc, p)
 
-def build_install_zip(filename, mode_marker):
+def build_install_zip(filename, mode_marker=None):
     out_path = os.path.join(zips_dir, filename)
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         add_text(zf, "README-FIRST.txt", INSTALL_README)
@@ -224,11 +224,12 @@ def build_install_zip(filename, mode_marker):
                 rel = os.path.relpath(full, usb_dir).replace(os.sep, "/")
                 add_file(zf, rel, full)
         add_text(zf, "deploy-all", "1\n")
-        add_text(zf, mode_marker, "1\n")
+        if mode_marker:
+            add_text(zf, mode_marker, "1\n")
         add_docs(zf)
     print(f"aio-zip: {out_path} ({os.path.getsize(out_path)} B)")
 
-build_install_zip("IONIQ-AIO-USB-Install.zip", "mode-both")
+build_install_zip("IONIQ-AIO-USB-Install.zip", None)
 build_install_zip("IONIQ-AIO-USB-Install-CarPlay-Only.zip", "mode-carplay")
 build_install_zip("IONIQ-AIO-USB-Install-AndroidAuto-Only.zip", "mode-aa")
 

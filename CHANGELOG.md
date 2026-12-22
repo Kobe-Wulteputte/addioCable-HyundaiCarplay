@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.10`: Preserve custom `mode.conf` on in-place AIO updates & prefer fresh `iap2/payload.sh` over legacy `payload.carplay.sh`)
+
+- **Seamless combined updates from older separate installs (`scripts/make-aio.sh`, `ioniqApp/deploy/payload.sh`):**
+  - `IONIQ-AIO-USB-Install.zip` now preserves an existing car's `/rw_data/om/iap2/mode.conf` on in-place updates (defaulting new installs to `mode=both`), matching `addioCable-USB-Install.zip`.
+  - `IONIQ Tools` (`v2.2.1`) now prefers `iap2/payload.sh` over any leftover legacy `payload.carplay.sh` on unformatted USB sticks so upgrading an old manual dual-payload stick with `IONIQ-AIO-USB-Install.zip` always executes the latest `addioCable` installer.
+
 ## 2026-12-22 (`v1.1.9`: Gen3 3D roundabout cluster view, All-in-One `IONIQ-AIO-USB-*.zip` packages & zero-rename coexistence with `IONIQ Tools`)
 
 - **Gen3 3D roundabout cluster view (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #11):**
