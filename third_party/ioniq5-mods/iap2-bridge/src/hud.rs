@@ -96,14 +96,21 @@ where
     I: IntoIterator<Item = Vec<String>>,
 {
     match setting.trim().to_ascii_lowercase().as_str() {
-        "2d" | "classic" | "inster" | "casper" | "pe02" => return (Profile::Classic2D, "config"),
-        "3gen" | "gen3" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" => {
+        "2d" | "classic" | "inster" | "casper" | "pe02" | "i30" | "elantra" | "avante" | "cn7" => {
+            return (Profile::Classic2D, "config");
+        }
+        "3gen" | "gen3" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" | "ev9" | "gv60" => {
             return (Profile::Gen3, "config");
         }
         _ => {}
     }
     let name_lc = car_name.to_ascii_lowercase();
-    if name_lc.contains("inster") || name_lc.contains("casper") {
+    if name_lc.contains("inster")
+        || name_lc.contains("casper")
+        || name_lc.contains("i30")
+        || name_lc.contains("elantra")
+        || name_lc.contains("avante")
+    {
         return (Profile::Classic2D, "auto: VBTConfig name");
     }
     if name_lc.contains("ioniq")
@@ -113,21 +120,48 @@ where
     {
         return (Profile::Gen3, "auto: VBTConfig name");
     }
+    let mut flag_2d: Option<&'static str> = None;
     for args in cmdlines {
         let Some(exe) = args.first() else { continue };
-        if (exe.ends_with("/AppNavi")
-            || exe.ends_with("/AppProjection")
-            || exe.ends_with("/AppHomeScreen"))
-            && args.iter().any(|a| a == "-vv:85" || a == "-pvv:0x55")
+        // OEM AppNavi `createCANReceiver` spawns `/Bin/CANService 1 <ecCanDBGeneration> 0 <ecoType>`,
+        // and `sendClusterTurnData_Linux` / `sendClusterSubInfoData_Linux` / `sendClusterDestNameData_Linux`
+        // branch universally on `ecCanDBGeneration <= 1` -> Classic2D (`0x115`/`0x49B`) vs `>= 2` -> Gen3 (`0x4CC`/`0x6E7`).
+        if exe.ends_with("/CANService")
+            && args.len() >= 5
+            && args[1..5].iter().all(|a| a.bytes().all(|b| b.is_ascii_digit()))
         {
-            return (Profile::Classic2D, "auto: -vv:85");
+            if let Ok(can_gen) = args[2].parse::<u32>() {
+                return if can_gen <= 1 {
+                    (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
+                } else {
+                    (Profile::Gen3, "auto: CANService ecCanDBGeneration>=2")
+                };
+            }
         }
+        if exe.ends_with("/AppNavi")
+            || exe.ends_with("/AppProjection")
+            || exe.ends_with("/AppHomeScreen")
+        {
+            if args.iter().any(|a| a == "-vv:85" || a == "-pvv:0x55") {
+                flag_2d = Some("auto: -vv:85");
+            } else if args.iter().any(|a| {
+                a == "-vv:74"
+                    || a == "-vv:92"
+                    || a.eq_ignore_ascii_case("-pvv:0x12")
+                    || a.eq_ignore_ascii_case("-pvv:0x3d")
+                    || a.eq_ignore_ascii_case("-pvv:0x3f")
+            }) {
+                flag_2d = Some("auto: -pvv:0x12");
+            }
+        }
+    }
+    if let Some(why) = flag_2d {
+        return (Profile::Classic2D, why);
     }
     (Profile::Gen3, "auto: default 3gen")
 }
 
-/// Auto-detect cluster profile from explicit config, VBTConfig vehicle name, or live /proc cmdlines.
-pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) {
+pub fn read_proc_cmdlines() -> Vec<Vec<String>> {
     let mut cmdlines: Vec<Vec<String>> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for e in entries.flatten() {
@@ -147,7 +181,46 @@ pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) 
             }
         }
     }
-    detect_profile_from_cmdlines(setting, car_name, cmdlines)
+    cmdlines
+}
+
+/// Auto-detect cluster profile from explicit config, VBTConfig vehicle name, or live /proc cmdlines.
+pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) {
+    detect_profile_from_cmdlines(setting, car_name, read_proc_cmdlines())
+}
+
+/// Detect non-EV powertrains from AppLauncher's `-et:<N>` ecoType flag on running HMI processes:
+/// `-et:8` = pure Battery EV; `-et:0` = ICE, `-et:16` = PHEV, `-et:24` = HEV.
+pub fn detect_non_ev_powertrain_from_cmdlines<I>(cmdlines: I) -> Option<&'static str>
+where
+    I: IntoIterator<Item = Vec<String>>,
+{
+    for args in cmdlines {
+        let Some(exe) = args.first() else { continue };
+        if exe.ends_with("/AppProjection")
+            || exe.ends_with("/AppHomeScreen")
+            || exe.ends_with("/AppNavi")
+        {
+            for a in &args[1..] {
+                if let Some(et) = a.strip_prefix("-et:") {
+                    if let Ok(code) = et.parse::<u32>() {
+                        return match code {
+                            8 => None,
+                            0 => Some("-et:0 (ICE)"),
+                            16 => Some("-et:16 (PHEV)"),
+                            24 => Some("-et:24 (HEV)"),
+                            _ => Some("-et:non-EV"),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_non_ev_powertrain() -> Option<&'static str> {
+    detect_non_ev_powertrain_from_cmdlines(read_proc_cmdlines())
 }
 const STALE: Duration = Duration::from_secs(30); // no CarPlay guidance update for this long: blank
 const AA_STALE: Duration = Duration::from_secs(600); // AA omits distance events while stopped at red lights; status/disconnect end immediately
@@ -561,6 +634,99 @@ pub struct Hud {
     owned_at: Option<Instant>,
     /// distance units on the cluster/HUD (default Auto: follow the phone)
     pub units: Units,
+    decode_errs_5201: u32,
+}
+
+fn lenient_be_u64(b: &[u8]) -> Option<u64> {
+    match b {
+        [] => None,
+        [v] => Some(u64::from(*v)),
+        [a, c] => Some(u64::from(u16::from_be_bytes([*a, *c]))),
+        [a, c, d, e] => Some(u64::from(u32::from_be_bytes([*a, *c, *d, *e]))),
+        [a, c, d, e, f, g, h, i] => Some(u64::from_be_bytes([*a, *c, *d, *e, *f, *g, *h, *i])),
+        _ => None,
+    }
+}
+
+fn lenient_be_i64(b: &[u8]) -> Option<i64> {
+    match b {
+        [] => None,
+        [v] => Some(i64::from(*v as i8)),
+        [a, c] => Some(i64::from(i16::from_be_bytes([*a, *c]))),
+        [a, c, d, e] => Some(i64::from(i32::from_be_bytes([*a, *c, *d, *e]))),
+        [a, c, d, e, f, g, h, i] => Some(i64::from_be_bytes([*a, *c, *d, *e, *f, *g, *h, *i])),
+        _ => None,
+    }
+}
+
+fn lenient_csm_str(b: &[u8]) -> String {
+    let cut = b.strip_suffix(&[0]).unwrap_or(b);
+    String::from_utf8_lossy(cut).into_owned()
+}
+
+/// Fallback TLV parser for `0x5201` (`RouteGuidanceUpdate`) in case strict `iap2-csm` decoding fails
+/// on one optional parameter (e.g. a non-NUL-terminated multi-byte UTF-8 display string or non-standard
+/// integer width from third-party CarPlay navigation apps).
+fn lenient_decode_5201(frame: &[u8]) -> Option<RouteGuidanceUpdate> {
+    let (msg_id, payload) = iap2_csm::frame_header(frame).ok()?;
+    if msg_id != 0x5201 {
+        return None;
+    }
+    let mut m = RouteGuidanceUpdate {
+        display_component_id: None,
+        state: None,
+        maneuver_state: None,
+        current_road_name: None,
+        destination_name: None,
+        eta: None,
+        time_remaining: None,
+        distance_remaining: None,
+        distance_remaining_display: None,
+        distance_remaining_units: None,
+        distance_to_maneuver: None,
+        distance_to_maneuver_display: None,
+        distance_to_maneuver_units: None,
+        current_maneuver_list: None,
+        maneuver_count: None,
+        visible_in_app: None,
+        lane_guidance_index: None,
+        lane_guidance_count: None,
+        lane_guidance_shown: None,
+        source_name: None,
+        source_supports_route_guidance: None,
+        destination_time_zone_offset_minutes: None,
+    };
+    for (id, b) in iap2_csm::split_params(payload) {
+        match id {
+            0 => m.display_component_id = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            1 => m.state = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            2 => m.maneuver_state = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            3 => m.current_road_name = Some(lenient_csm_str(b)),
+            4 => m.destination_name = Some(lenient_csm_str(b)),
+            5 => m.eta = lenient_be_u64(b),
+            6 => m.time_remaining = lenient_be_u64(b),
+            7 => m.distance_remaining = lenient_be_u64(b).map(|v| v.min(u64::from(u32::MAX)) as u32),
+            8 => m.distance_remaining_display = Some(lenient_csm_str(b)),
+            9 => m.distance_remaining_units = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            10 => m.distance_to_maneuver = lenient_be_u64(b).map(|v| v.min(u64::from(u32::MAX)) as u32),
+            11 => m.distance_to_maneuver_display = Some(lenient_csm_str(b)),
+            12 => m.distance_to_maneuver_units = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            13 => m.current_maneuver_list = Some(b.to_vec()),
+            14 => m.maneuver_count = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            15 => m.visible_in_app = b.first().map(|&v| v != 0),
+            16 => m.lane_guidance_index = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            17 => m.lane_guidance_count = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            18 => m.lane_guidance_shown = b.first().map(|&v| v != 0),
+            19 => m.source_name = Some(lenient_csm_str(b)),
+            20 => m.source_supports_route_guidance = b.first().map(|&v| v != 0),
+            21 => {
+                m.destination_time_zone_offset_minutes =
+                    lenient_be_i64(b).and_then(|v| i16::try_from(v).ok());
+            }
+            _ => {}
+        }
+    }
+    Some(m)
 }
 
 fn system_utc() -> u64 {
@@ -615,6 +781,7 @@ impl Hud {
             own: String::new(),
             owned_at: None,
             units: Units::Auto,
+            decode_errs_5201: 0,
         }
     }
 
@@ -637,7 +804,20 @@ impl Hud {
                         log!("hud: late profile switch -> {} [{}]", p.name(), why);
                     }
                 }
-                let Ok(m) = RouteGuidanceUpdate::decode(frame) else { return };
+                let m = match RouteGuidanceUpdate::decode(frame) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.decode_errs_5201 = self.decode_errs_5201.saturating_add(1);
+                        if self.decode_errs_5201 <= 5 {
+                            log!(
+                                "hud: 0x5201 strict decode error ({e}, {} bytes) - falling back to lenient TLV parser",
+                                frame.len()
+                            );
+                        }
+                        let Some(m) = lenient_decode_5201(frame) else { return };
+                        m
+                    }
+                };
                 self.guidance(m);
             }
             0x5202 => {
@@ -657,7 +837,11 @@ impl Hud {
                         self.route.maneuvers.pop_last();
                     }
                 }
-                if !self.route.current.first().is_some_and(|&c| i >= c && i <= c.saturating_add(2)) {
+                let relevant = match self.route.current.first().copied() {
+                    Some(c) => i >= c && i <= c.saturating_add(2),
+                    None => i <= 2 && self.route.dist_to_maneuver.is_some(),
+                };
+                if !relevant {
                     return;
                 }
             }
@@ -699,11 +883,24 @@ impl Hud {
         let r = &mut self.route;
         if m.state == Some(0) {
             *r = Route::default();
+        } else if matches!(m.state, Some(3) | Some(5)) {
+            r.current.clear();
+            r.dist_to_maneuver = None;
+            r.near = false;
         }
-        let before = (r.state, r.current.clone(), r.lanes_shown, r.lane_index);
+        let before = (
+            r.state,
+            r.current.clone(),
+            r.lanes_shown,
+            r.lane_index,
+            r.dist_to_maneuver.is_some(),
+        );
         r.state = m.state.or(r.state);
         if let Some(list) = m.current_maneuver_list.as_deref() {
-            r.current = list.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+            let parsed: Vec<u16> = list.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+            if !parsed.is_empty() || !matches!(r.state, Some(1) | Some(6)) {
+                r.current = parsed;
+            }
         }
         r.dist_to_maneuver = m.distance_to_maneuver.or(r.dist_to_maneuver);
         r.dist_to_maneuver_units = m.distance_to_maneuver_units.or(r.dist_to_maneuver_units);
@@ -722,7 +919,15 @@ impl Hud {
         r.dest = m.destination_name.or(r.dest.take());
         r.lane_index = m.lane_guidance_index.or(r.lane_index);
         r.lanes_shown = m.lane_guidance_shown.unwrap_or(r.lanes_shown);
-        if before != (r.state, r.current.clone(), r.lanes_shown, r.lane_index) {
+        if before
+            != (
+                r.state,
+                r.current.clone(),
+                r.lanes_shown,
+                r.lane_index,
+                r.dist_to_maneuver.is_some(),
+            )
+        {
             log!("hud: guidance state {:?} maneuver state {:?} current {:?} to it {:?} m, remaining {:?} m / {:?} s, \
                   eta {:?}, road {:?}, destination {:?}, lanes #{:?} shown {}", r.state, m.maneuver_state, r.current,
                  r.dist_to_maneuver, r.dist_remaining, r.time_remaining, m.eta, r.road, r.dest, r.lane_index, r.lanes_shown);
@@ -1068,13 +1273,35 @@ impl Hud {
             }
             return Some(f);
         }
-        let cur = r.current.first().copied();
-        let m = cur.and_then(|i| r.maneuvers.get(&i));
         let arrived = r.state == Some(2);
+        let cur = r.current.first().copied().or_else(|| {
+            (!arrived && r.dist_to_maneuver.is_some())
+                .then(|| r.maneuvers.keys().next().copied())
+                .flatten()
+        });
+        let m = cur.and_then(|i| r.maneuvers.get(&i));
         let lk = if arrived {
             Look { code: 0x71, arrow: 0, mode: 0x71 }
+        } else if let Some(m) = m {
+            look_for_profile(m, self.profile)
         } else {
-            m.map(|m| look_for_profile(m, self.profile))?
+            // Active guidance (state 1/6) while the phone has not yet emitted a current maneuver
+            // index or distance (e.g. Google Maps off-road / GPS lock phase): keep /run/om_hud_own
+            // fresh and show the calculating indicator + destination so AppNavi's idle compass
+            // does not overwrite the cluster.
+            match self.profile {
+                Profile::Gen3 => {
+                    f.can.push((0x4CC, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.dest = r.dest.as_deref().map(text_destination);
+                }
+                Profile::Classic2D => {
+                    f.can.push((0x115, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push((0x507, LIST_EMPTY));
+                    f.can.push((0x3CA, LIST_EMPTY));
+                    f.dest = r.dest.as_deref().map(text_destination_2d);
+                }
+            }
+            return Some(f);
         };
         let dist = if arrived { 0 } else { r.dist_to_maneuver.unwrap_or(0) };
         let near = arrived || r.dist_to_maneuver.map_or(true, |_| r.near);
@@ -2313,6 +2540,167 @@ mod tests {
                 vec![cmd(&["/app/bin/AppHomeScreen", "-pvv:0x55"])],
             ),
             (Profile::Classic2D, "auto: -vv:85")
+        );
+
+        // 3. Universal OEM AppNavi CANService `1 <ecCanDBGeneration> 0 <ecoType>` detection
+        //    + i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`, `-vv:74` / `-pvv:0x12`, Issue #10).
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "i30 Sedan N", Vec::<Vec<String>>::new()),
+            (Profile::Classic2D, "auto: VBTConfig name")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Elantra", Vec::<Vec<String>>::new()),
+            (Profile::Classic2D, "auto: VBTConfig name")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "",
+                vec![cmd(&["/app/bin/AppProjection", "-vv:74", "-pvv:0x12"])],
+            ),
+            (Profile::Classic2D, "auto: -pvv:0x12")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "Hyundai",
+                vec![cmd(&["/navi2/Bin/CANService", "1", "0", "0", "0"])],
+            ),
+            (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "Kia",
+                vec![cmd(&["/navi/Bin/CANService", "1", "1", "0", "4"])],
+            ),
+            (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "Hyundai",
+                vec![cmd(&["/navi2/Bin/CANService", "1", "2", "0", "4"])],
+            ),
+            (Profile::Gen3, "auto: CANService ecCanDBGeneration>=2")
+        );
+    }
+
+    #[test]
+    fn google_maps_empty_current_list_and_lenient_5201_tlv_fallback_render_cleanly() {
+        let mut h = Hud::new_for_car("", "auto", "i30 Sedan N");
+        assert_eq!(h.profile, Profile::Classic2D);
+        assert!(!h.profile_auto_fallback);
+
+        // Send maneuvers #0 and #1 first (as Google Maps on iOS does at route start).
+        let man0 = RouteGuidanceManeuverUpdate {
+            display_component_id: Some(0),
+            index: Some(0),
+            description: None,
+            maneuver_type: Some(11),
+            after_maneuver_road_name: Some("Alford St".into()),
+            distance_between: None,
+            distance_between_display: None,
+            distance_between_units: None,
+            driving_side: Some(1),
+            junction_type: Some(0),
+            junction_element_angles: Vec::new(),
+            exit_angle: None,
+            linked_lane_guidance: None,
+            exit_info: None,
+        }
+        .encode();
+        let man1 = RouteGuidanceManeuverUpdate {
+            display_component_id: Some(0),
+            index: Some(1),
+            description: None,
+            maneuver_type: Some(2),
+            after_maneuver_road_name: Some("Alford St".into()),
+            distance_between: Some(200),
+            distance_between_display: None,
+            distance_between_units: None,
+            driving_side: Some(1),
+            junction_type: Some(0),
+            junction_element_angles: Vec::new(),
+            exit_angle: None,
+            linked_lane_guidance: None,
+            exit_info: None,
+        }
+        .encode();
+        h.on_frame(&man0);
+        h.on_frame(&man1);
+
+        // Case A: Google Maps sends state=1 with current=[] and no distance yet -> calculating 0x09 on 0x115
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.state = Some(1);
+        u.current_maneuver_list = None;
+        u.distance_to_maneuver = None;
+        u.destination_name = Some("505 Little Collins St".into());
+        h.on_frame(&u.encode());
+        let f = h.frames().expect("calculating keep-alive frame");
+        assert_eq!(f.can[0], (0x115, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+
+        // Case B: Google Maps sends distance_to_maneuver=180 m while still omitting current_maneuver_list ->
+        // falls back to maneuver #0 ("Alford St") instead of dropping guidance.
+        u.distance_to_maneuver = Some(180);
+        h.on_frame(&u.encode());
+        let f = h.frames().expect("fallback maneuver #0 frame");
+        assert_eq!(f.can[0].0, 0x115);
+        assert_eq!(f.can[0].1[0], 0x0D);
+        assert_eq!(&f.can[0].1[4..6], &180u16.to_be_bytes());
+
+        // Case C: Once current_maneuver_list=[1] arrives, a subsequent partial 0x5201 with an empty
+        // 0-byte current_maneuver_list TLV (`Some(vec![])`) must NOT wipe `r.current`.
+        u.current_maneuver_list = Some(1u16.to_be_bytes().to_vec());
+        u.distance_to_maneuver = Some(150);
+        h.on_frame(&u.encode());
+        assert_eq!(h.route.current, vec![1]);
+        u.current_maneuver_list = Some(Vec::new());
+        u.distance_to_maneuver = Some(120);
+        h.on_frame(&u.encode());
+        assert_eq!(h.route.current, vec![1]);
+
+        // Case D: Craft a raw 0x5201 frame whose display string ends with a 2-byte UTF-8 NBSP (0xC2 0xA0)
+        // WITHOUT a trailing NUL byte (which fails strict iap2-csm `csm_val_decode!(str)` with Error::Utf8)
+        // plus a 4-byte u32 time_remaining (which fails strict `u64` scalar length). Lenient fallback
+        // recovers all fields cleanly.
+        let mut payload = Vec::new();
+        iap2_csm::put_param(&mut payload, 1, &[1]); // state = 1
+        iap2_csm::put_param(&mut payload, 6, &300u32.to_be_bytes()); // 4-byte time_remaining (not 8-byte u64)
+        iap2_csm::put_param(&mut payload, 10, &90u32.to_be_bytes()); // distance_to_maneuver = 90 m
+        iap2_csm::put_param(&mut payload, 11, b"90\xc2\xa0m"); // non-NUL-terminated UTF-8 ending in multi-byte char
+        let mut raw = Vec::with_capacity(payload.len() + 6);
+        raw.extend_from_slice(&0x4040u16.to_be_bytes());
+        raw.extend_from_slice(&((payload.len() + 6) as u16).to_be_bytes());
+        raw.extend_from_slice(&0x5201u16.to_be_bytes());
+        raw.extend_from_slice(&payload);
+        assert!(RouteGuidanceUpdate::decode(&raw).is_err(), "strict decoder rejects non-NUL UTF-8 / 4B u64");
+
+        h.on_frame(&raw);
+        assert_eq!(h.route.dist_to_maneuver, Some(90));
+        assert_eq!(h.route.time_remaining, Some(300));
+        let f = h.frames().expect("lenient 0x5201 frame");
+        assert_eq!(&f.can[0].1[4..6], &90u16.to_be_bytes());
+    }
+
+    #[test]
+    fn non_ev_powertrain_flag_detection() {
+        let cmd = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/app/bin/AppProjection", "-vv:38", "-et:8"])]),
+            None
+        );
+        assert_eq!(
+            detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/app/bin/AppProjection", "-vv:74", "-et:0"])]),
+            Some("-et:0 (ICE)")
+        );
+        assert_eq!(
+            detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/navi2/Bin/AppNavi", "-et:24"])]),
+            Some("-et:24 (HEV)")
+        );
+        assert_eq!(
+            detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/app/bin/AppHomeScreen", "-et:16"])]),
+            Some("-et:16 (PHEV)")
         );
     }
 }

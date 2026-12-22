@@ -49,6 +49,8 @@ vbt_model_ssid(){
     *[Ii][Oo][Nn][Ii][Qq]*5*) printf '%s\n' IONIQ5-CarPlay ;;
     *[Ii][Oo][Nn][Ii][Qq]*6*) printf '%s\n' IONIQ6-CarPlay ;;
     *[Ee][Vv]6*) printf '%s\n' EV6-CarPlay ;;
+    *[Ii]30*) printf '%s\n' i30-CarPlay ;;
+    *[Ee]lantra*|*[Aa]vante*) printf '%s\n' Elantra-CarPlay ;;
     *) printf '%s\n' "$DEFAULT_SSID" ;;
   esac
 }
@@ -1536,9 +1538,9 @@ connect_early=20"
   fi
   PORTS=7000; BR=""
   case "$_vbt_name" in
-    *[Ii]nster*|*[Ii][Oo][Nn][Ii][Qq]*5*|*[Ii][Oo][Nn][Ii][Qq]*6*|*[Ee][Vv]6*)
+    *[Ii]nster*|*[Ii][Oo][Nn][Ii][Qq]*5*|*[Ii][Oo][Nn][Ii][Qq]*6*|*[Ee][Vv]6*|*[Ii]30*|*[Ee]lantra*|*[Aa]vante*)
       for _cf in "$BOOTC" "$BOOTAP"; do
-        [ -s "$_cf" ] && sed -i "s/IONIQ6-CarPlay/$SSID/g; s/IONIQ5-CarPlay/$SSID/g; s/Ioniq5-CarPlay/$SSID/g; s/Ioniq6-CarPlay/$SSID/g; s/Inster-CarPlay/$SSID/g; s/EV6-CarPlay/$SSID/g; s/Hyundai-CarPlay/$SSID/g" "$_cf" 2>/dev/null
+        [ -s "$_cf" ] && sed -i "s/IONIQ6-CarPlay/$SSID/g; s/IONIQ5-CarPlay/$SSID/g; s/Ioniq5-CarPlay/$SSID/g; s/Ioniq6-CarPlay/$SSID/g; s/Inster-CarPlay/$SSID/g; s/EV6-CarPlay/$SSID/g; s/i30-CarPlay/$SSID/g; s/Elantra-CarPlay/$SSID/g; s/Hyundai-CarPlay/$SSID/g" "$_cf" 2>/dev/null
       done
       ;;
   esac

@@ -88,6 +88,7 @@ pub struct Conf {
     pub hud_own: String,
     /// Apple Maps EV routing (ev.rs): plugs in the identification + battery status; `ev=0` = off
     pub ev: bool,
+    pub ev_pinned: bool,
     /// a fixed battery charge in % and range in km for the phone, instead of the car's own
     pub ev_soc: Option<f64>,
     pub ev_range: Option<u16>,
@@ -155,6 +156,7 @@ impl std::fmt::Debug for Conf {
             .field("hud_units", &self.hud_units)
             .field("hud_own", &self.hud_own)
             .field("ev", &self.ev)
+            .field("ev_pinned", &self.ev_pinned)
             .field("ev_soc", &self.ev_soc)
             .field("ev_range", &self.ev_range)
             .field("ev_soc_file", &self.ev_soc_file)
@@ -271,6 +273,7 @@ impl Conf {
             hud_units: get("hud_units", "auto"),
             hud_own: get("hud_own", "/run/om_hud_own"),
             ev: get("ev", "1") != "0",
+            ev_pinned: kv.contains_key("ev"),
             ev_soc: match get("ev_soc", "").trim() {
                 "" => None,
                 s => Some(s.parse().ok().filter(|p| (0.0..=100.0).contains(p)).ok_or("bad ev_soc")?),
@@ -328,6 +331,10 @@ pub fn infer_name_from_ssid(ssid: &str) -> Option<String> {
         Some("EV9".to_string())
     } else if s.contains("gv60") {
         Some("GV60".to_string())
+    } else if s.contains("i30") {
+        Some("i30".to_string())
+    } else if s.contains("elantra") {
+        Some("Elantra".to_string())
     } else {
         None
     }

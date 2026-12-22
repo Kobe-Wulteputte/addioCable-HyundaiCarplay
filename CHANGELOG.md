@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.7`: Universal `2D` vs `3Gen` cluster TBT auto-detection via `CANService`, i30 Sedan N / Elantra `CN7_PE` support, and Google Maps iAP2 `0x5201` resilience)
+
+- **Universal OEM `2D` vs `3Gen` cluster Turn-by-Turn auto-detection (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed from `@mysteryguy2107-svg`'s Issue #10 2024 Hyundai i30 Sedan N AU `CN7N_PE.AUS.S5W_L.001.001.260820` `addioCable-bugreport.txt` & `/navi2/Bin/AppNavi` disassembly):**
+  - Stock `AppNavi` (`createCANReceiver` at `0x1dbbc30`) launches `/Bin/CANService 1 <ecCanDBGeneration> 0 <ecoType>`, and every Linux cluster sender (`sendClusterTurnData_Linux`, `sendClusterSubInfoData_Linux`, `sendClusterTBTListInfo_Linux`, `sendClusterDestNameData_Linux`) branches on `ecCanDBGeneration <= 1` (`0` or `1` -> Classic `2D` `0x115` / `0x123` / `0x1E7` / `0x507` / `0x3CA` / TP `0x49B`, big-endian distances) vs `ecCanDBGeneration >= 2` (`2` or `3` -> `Gen3` `0x4CC` / `0x63E` / `0x640` / `0x4E8` / TP `0x6E7`, little-endian distances).
+  - Updated `hud::detect_profile` to read `CANService`'s `ecCanDBGeneration` (`argv[2]`) across all Gen5W_L models (plus immediate boot-time matching for `i30` / `Elantra` / `Avante` `VBTConfig.json` names and `-vv:74` / `-vv:92` / `-pvv:0x12` / `-pvv:0x3d` / `-pvv:0x3f` flags), fixing missing cluster TBT on `CN7_PE` / `CN7N_PE` and other non-E-GMP `2D`-cluster vehicles while keeping `IONIQ 5`, `IONIQ 6`, and `EV6` (`CANService 1 2 0 4`) strictly on `Gen3`.
+- **Google Maps CarPlay `0x5201` (`RouteGuidanceUpdate`) resilience (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`):**
+  - Added a lenient TLV fallback decoder when strict `iap2-csm` decoding rejects an optional `0x5201` parameter (such as a non-NUL-terminated multi-byte UTF-8 display string or non-standard scalar width), preserved active `current_maneuver_list` indices across partial `0x5201` updates with empty 0-byte `current_maneuver_list` TLVs, and fell back to the first queued `0x5202` maneuver (or `0x09` calculating keep-alive when distance is not yet known) when Google Maps sends `state = 1` before populating `current_maneuver_list`.
+- **Auto-disable Apple Maps EV Routing on ICE / HEV / PHEV cars & per-model SSIDs (`src/hud.rs`, `src/conf.rs`, `src/main.rs`, `templates/iap2_bridge.sh.in`):**
+  - Auto-disables `ev` (and reports `gasoline` instead of `electric` in iAP2 identification) when `AppProjection` / `AppHomeScreen` / `AppNavi` runs with non-EV `-et:0` (ICE), `-et:16` (PHEV), or `-et:24` (HEV) unless `ev=1` is explicitly pinned in `extra.conf`, preventing Apple Maps from prompting petrol/hybrid cars like the `i30 Sedan N` to set up EV charging stops.
+  - Added `i30-CarPlay` and `Elantra-CarPlay` 5 GHz AP SSID auto-naming, and documented verified Wireless Android Auto Cluster/HUD TBT on **2022 Hyundai IONIQ 5** (`#8`) and Wireless CarPlay on **2024 Hyundai i30 Sedan N (`CN7N_PE`)** (`#10`).
+
 ## 2026-12-22 (`v1.1.6`: Fix CarPlay first-tap reopen rollback, BT->Wi-Fi iAP2 handover storm, and Wireless AA Cluster/HUD TBT & WPP races)
 
 - **CarPlay first-tap Home Screen reopen `rollbackTransition` fix (`vendor/cpaac.c` — diagnosed from `@sjepper`'s Issue #9 2022 Kia EV6 EU `260820` `addioCable-bugreport.txt` & `/app/bin/AppProjection` disassembly, live Gen5W_L VM verified):**

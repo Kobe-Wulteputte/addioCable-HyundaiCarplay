@@ -133,7 +133,11 @@ fn identity(c: &conf::Conf, ev_profile: &ev::EvProfile) -> Identity {
         name: c.name.clone(),
         ssid: c.ssid.clone(),
         bt_mac: c.bt_mac,
-        fuels: Fuels { electric: true, ..Default::default() },
+        fuels: Fuels {
+            electric: c.ev,
+            gasoline: !c.ev,
+            ..Default::default()
+        },
         plugs: if c.ev { Plugs::parse(&ev_profile.plugs) } else { Plugs::default() },
         theme: None,
     }
@@ -1082,7 +1086,7 @@ async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str
     ok
 }
 
-async fn run(c: conf::Conf) {
+async fn run(mut c: conf::Conf) {
     state("start");
     let (switch_tx, mut switch_rx) = mpsc::channel::<String>(8);
     spawn_switch_server(switch_tx);
@@ -1097,6 +1101,14 @@ async fn run(c: conf::Conf) {
         SharedCoprocessor::new(Box::new(NoCoprocessor))
     };
 
+    if c.ev && !c.ev_pinned {
+        if let Some(non_ev) = hud::detect_non_ev_powertrain() {
+            c.ev = false;
+            log!(
+                "ev: non-EV powertrain detected ({non_ev}) - Apple Maps EV routing auto-disabled (set ev=1 in extra.conf to force)"
+            );
+        }
+    }
     let (hud_prof, _) = hud::detect_profile(&c.hud_profile, &c.name);
     let is_2d = hud_prof == hud::Profile::Classic2D;
     let ev_profile = ev::EvProfile::from_conf(&c, is_2d);

@@ -25,9 +25,10 @@ Check **3 things** before you start (takes 30 seconds in your car):
 
 1. **Supported car model (Linux Gen5W_L infotainment — *not* ccNC):**
    - **Hyundai IONIQ 6** — Verified
+   - **Hyundai IONIQ 5** — Verified
    - **Hyundai Inster** — Verified
    - **Kia EV6** *(Wi-Fi-equipped trims)* — Verified
-   - **Hyundai IONIQ 5** — Verified
+   - **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** — Verified
    - *Not supported:* Android-based Gen5W screens, ccNC screens, or cars physically built without a Wi-Fi chip inside the head unit (some base Kia EV6 trims).
 2. **Software version ends in `260128` or `260820`:**
    - In your car, open **Settings -> General -> Version Info** and check the last 6 digits of **Software Version** (e.g., `...S5W_L.001.001.260128` or `...260820`).
@@ -44,7 +45,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 
 | Feature | Status | Notes |
 |---|:---:|---|
-| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster & Kia EV6) |
+| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster, Kia EV6 & i30 Sedan N) |
 | **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
