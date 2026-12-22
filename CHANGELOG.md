@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.11`: Fix Apple Maps multi-index `current_maneuver_list` cluster TBT handover & bundle `IONIQ Tools v2.3.0` in AIO packages)
+
+- **Multi-index `current_maneuver_list` cluster TBT handover fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #12):**
+  - While one maneuver hands over to the next, Apple Maps sends two indices in `current_maneuver_list` (e.g. `[1, 2]` while counting down to `#2`, then `[3]`), where the **last** index is the active maneuver shown on CarPlay and counted down to. Using `current.last()` across frame building, maneuver relevance, and eviction ensures upcoming close-by maneuvers (such as a roundabout `150 m` after a right turn) appear immediately as the cluster's "next" instruction instead of being pushed to the 3rd slot.
+- **Bundled `IONIQ Tools v2.3.0` in `IONIQ-AIO-USB-*.zip`:**
+  - All-in-One USB packages now include **`IONIQ Tools v2.3.0`**, adding full **Kia (`qml_new2.0` / `new_qml`) & Genesis (`qml_genesis`)** Home Screen / Status Bar / Auto-Confirm support, event-driven **EU Speed Limit Information (`SLI`) on Ignition**, and **English default UI** (`@thewillwilson`).
+
 ## 2026-12-22 (`v1.1.10`: Preserve custom `mode.conf` on in-place AIO updates & prefer fresh `iap2/payload.sh` over legacy `payload.carplay.sh`)
 
 - **Seamless combined updates from older separate installs (`scripts/make-aio.sh`, `ioniqApp/deploy/payload.sh`):**
