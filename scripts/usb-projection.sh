@@ -78,8 +78,22 @@ usb_enter(){
         done
     fi
     # Another launch may have completed before this one obtained the lock.
-    if [ -s "$R/pid" ] && kill -0 "$(cat "$R/pid")" 2>/dev/null; then exit 0; fi
+    if usb_worker_alive pid run; then exit 0; fi
 }
+
+usb_requested(){
+    [ ! -e "$USB_LOCK/cancel" ] || return 1
+    [ "$MODE" != usbboot ] || usb_enabled || return 1
+    sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1
+}
+
+# A stale PID file or a different service listening on UDP 67 is insufficient.
+usb_worker_alive() (
+    pid=$(cat "$R/$1" 2>/dev/null) || exit 1
+    case "$pid" in ''|*[!0-9]*|0) exit 1 ;; esac
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$B/iap2bt" ] &&
+        [ "$(tr '\000' '\n' < "/proc/$pid/cmdline" | sed -n '2p')" = "$2" ]
+)
 
 usb_active(){
     [ ! -e "$USB_LOCK/cancel" ] || return 1
@@ -93,7 +107,7 @@ usb_active(){
 usb_network_ready(){
     usb_active && ap_on_air && [ -n "$(ap_chan)" ] &&
         ip addr show dev wlan0 | grep -Fq 'inet 10.42.0.1/' &&
-        dhcp_listening || return 1
+        dhcp_listening && usb_worker_alive dhcpd.pid dhcpd || return 1
     [ "$WMODE" = aa ] || ip -6 addr show dev wlan0 | grep 'scope link' | grep -qvE 'tentative|dadfailed'
 }
 
@@ -102,7 +116,7 @@ usb_network_ready(){
 usb_start(){
     remaining=60
     while [ ! -s /tmp/session_appmgr.env ] || [ -z "$(vbtd_pid)" ] || [ -z "$(ap_pid)" ]; do
-        [ ! -e "$USB_LOCK/cancel" ] && [ "$remaining" -gt 0 ] || return 1
+        usb_requested && [ "$remaining" -gt 0 ] || return 1
         sleep 1
         remaining=$((remaining - 1))
     done
@@ -115,6 +129,7 @@ usb_start(){
         select_vbtd_profile
         [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
     fi
+    usb_requested || return 1
     sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || return 1
     usb_active || return 1
     cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt" || return 1
@@ -149,6 +164,7 @@ usb_start(){
     usb_network_ready || return 1
     popup_bind
     bt_ui_bind
+    usb_network_ready || return 1
     if [ "$USB_NDG63" = 1 ]; then
         ndg63_link || return 1
         export NDG_ID
@@ -158,8 +174,8 @@ usb_start(){
         vbtd_patched || return 1
     fi
     usb_network_ready || return 1
-    start_iap2bt
-    boot_check && usb_network_ready || return 1
+    start_iap2bt || return 1
+    boot_check && usb_network_ready && usb_worker_alive pid run || return 1
     echo 0 > "$TRIAL"
     rm -f "$OM/iap2/once"
     start_ap_keeper

@@ -26,12 +26,19 @@ AP_COUNTRY=DK LOG=log TRIAL=om/iap2/boot.trial VBTD_STOCK_SHA=stock
 sleep(){
     case "$scenario" in
         late) touch adapter ;;
+        waiting_unplug) rm -f adapter; touch app ;;
         cancel) touch lock/cancel ;;
         delayed_dhcp) touch listening ;;
     esac
 }
 vbtd_pid(){ echo 1; }
-ap_pid(){ echo 2; }
+ap_pid(){ if [ "$scenario" != waiting_unplug ] || [ -e app ]; then echo 2; fi; }
+usb_worker_alive(){
+    case "$1" in
+        dhcpd.pid) [ "$scenario" != foreign_dhcp ] ;;
+        pid) [ "$scenario" != dead_bridge ] && grep -q bridge events ;;
+    esac
+}
 sha(){ echo stock; }
 select_vbtd_profile(){ :; }
 chsmack(){ :; }
@@ -56,7 +63,7 @@ make_fifo(){ echo fifo >> events; }
 stage_mode(){ :; }
 audio_up(){ echo audio >> events; if [ "$scenario" = unplug ]; then rm adapter; fi; }
 popup_bind(){ :; }
-bt_ui_bind(){ :; }
+bt_ui_bind(){ if [ "$scenario" = late_unplug ]; then rm adapter; fi; }
 patch_vbtd(){ echo bluetooth >> events; }
 restart_vbtd(){ [ "$USB_NDG63" = 0 ] || exit 9; }
 vbtd_patched(){ :; }
@@ -67,9 +74,9 @@ start_flight_watch(){ :; }
 usb_enter usbboot
 usb_start
 SH
-for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6 unplug; do
+for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6 unplug waiting_unplug foreign_dhcp dead_bridge late_unplug; do
     for mode in carplay aa both; do
-        rm -f adapter listening
+        rm -f adapter listening app
         echo 0 > om/iap2/boot.trial
         : > events
         case "$scenario" in missing|cancel|late) ;; *) touch adapter ;; esac
@@ -80,9 +87,12 @@ for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6
         case "$scenario:$mode" in
             duplicate:*) rmdir lock; [ ! -s events ] ;;
             missing:*|cancel:*) [ ! -s events ] && [ "$rc" = 0 ] || exit 1 ;;
-            no_ap:*|no_dhcp:*|no_ipv6:both|no_ipv6:carplay)
+            waiting_unplug:*) [ "$rc" != 0 ] && [ ! -s events ] || exit 1 ;;
+            dead_bridge:*) [ "$rc" != 0 ] && grep -q bridge events && ! grep -q keeper events && [ "$(cat om/iap2/boot.trial)" = 1 ] || exit 1
+                continue ;;
+            foreign_dhcp:*|no_ap:*|no_dhcp:*|no_ipv6:both|no_ipv6:carplay)
                 [ "$rc" != 0 ] && ! grep -Eq 'fifo|audio|bluetooth|bridge|keeper' events || exit 1 ;;
-            unplug:*) [ "$rc" != 0 ] && ! grep -Eq 'bluetooth|bridge|keeper' events || exit 1
+            late_unplug:*|unplug:*) [ "$rc" != 0 ] && ! grep -Eq 'bluetooth|bridge|keeper' events || exit 1
                 continue ;;
             *) [ "$rc" = 0 ]
                [ "$(tr '\n' ' ' < events)" = 'load ap dhcp fifo audio bluetooth bridge keeper ' ] ;;
@@ -91,7 +101,9 @@ for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6
         [ "$(cat om/iap2/boot.trial)" = 0 ]
     done
 done
-echo 'USB startup ordering checks passed (27 cases)'
+echo 'USB startup ordering checks passed (39 cases)'
+: > events
+echo 0 > om/iap2/boot.trial
 # A 63 deployment must never call the 51 patch or restart path.
 cat > om/iap2/usb-wifi/ndg63.sh <<'SH'
 ndg63_identity(){
