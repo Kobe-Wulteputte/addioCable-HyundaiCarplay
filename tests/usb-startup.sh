@@ -1,0 +1,94 @@
+#!/bin/sh
+# Exercise the USB coordinator without invoking any system services or kernel APIs.
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp scripts/usb-projection.sh "$tmp/"
+cd "$tmp"
+mkdir -p om/iap2/usb-wifi run b
+touch om/iap2/autostart iap2bt
+echo ready > session
+echo 0 > om/iap2/boot.trial
+echo saved > om/iap2/boot.conf
+sed 's|/tmp/session_appmgr.env|session|g' usb-projection.sh > coordinator
+cat > om/iap2/usb-wifi/usb-wifi.sh <<'SH'
+case "$1" in
+    present|check|bound) test -f adapter ;;
+    load) echo load >> events; test -f adapter ;;
+esac
+SH
+cat > run.sh <<'SH'
+set -u
+OM=om USB_WIFI=om/iap2/usb-wifi USB_LOCK=lock R=run B=b MODE=usbboot
+AP_COUNTRY=DK LOG=log TRIAL=om/iap2/boot.trial VBTD_STOCK_SHA=stock
+. ./coordinator
+sleep(){
+    case "$scenario" in
+        late) touch adapter ;;
+        cancel) touch lock/cancel ;;
+        delayed_dhcp) touch listening ;;
+    esac
+}
+vbtd_pid(){ echo 1; }
+ap_pid(){ echo 2; }
+sha(){ echo stock; }
+select_vbtd_profile(){ :; }
+chsmack(){ :; }
+refresh_vbt_name(){ :; }
+wireless_mode(){ echo "$mode"; }
+ap_up(){ echo ap >> events; echo config > run/aa.env; }
+ap_on_air(){ [ "$scenario" != no_ap ]; }
+ap_chan(){ echo 36; }
+ensure_ll6(){ :; }
+write_conf(){ :; }
+append_extra_boot(){ :; }
+dhcp_up(){ echo dhcp >> events; }
+dhcp_listening(){ grep -q dhcp events && [ -f listening ]; }
+ip(){
+    case "$1" in
+        -6) [ "$scenario" = no_ipv6 ] || echo 'inet6 fe80::1 scope link' ;;
+        *) echo 'inet 10.42.0.1/24' ;;
+    esac
+}
+L(){ echo "$*" >> log; }
+make_fifo(){ echo fifo >> events; }
+stage_mode(){ :; }
+audio_up(){ echo audio >> events; if [ "$scenario" = unplug ]; then rm adapter; fi; }
+popup_bind(){ :; }
+bt_ui_bind(){ :; }
+patch_vbtd(){ echo bluetooth >> events; }
+restart_vbtd(){ :; }
+vbtd_patched(){ :; }
+start_iap2bt(){ echo bridge >> events; }
+boot_check(){ :; }
+start_ap_keeper(){ echo keeper >> events; }
+start_flight_watch(){ :; }
+usb_enter usbboot
+usb_start
+SH
+for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6 unplug; do
+    for mode in carplay aa both; do
+        rm -f adapter listening
+        echo 0 > om/iap2/boot.trial
+        : > events
+        case "$scenario" in missing|cancel|late) ;; *) touch adapter ;; esac
+        case "$scenario" in no_dhcp|delayed_dhcp) ;; *) touch listening ;; esac
+        [ "$scenario" != duplicate ] || mkdir lock
+        rc=0
+        scenario=$scenario mode=$mode sh run.sh || rc=$?
+        case "$scenario:$mode" in
+            duplicate:*) rmdir lock; [ ! -s events ] ;;
+            missing:*|cancel:*) [ ! -s events ] && [ "$rc" = 0 ] || exit 1 ;;
+            no_ap:*|no_dhcp:*|no_ipv6:both|no_ipv6:carplay)
+                [ "$rc" != 0 ] && ! grep -Eq 'fifo|audio|bluetooth|bridge|keeper' events || exit 1 ;;
+            unplug:*) [ "$rc" != 0 ] && ! grep -Eq 'bluetooth|bridge|keeper' events || exit 1
+                continue ;;
+            *) [ "$rc" = 0 ]
+               [ "$(tr '\n' ' ' < events)" = 'load ap dhcp fifo audio bluetooth bridge keeper ' ] ;;
+        esac
+        [ ! -d lock ]
+        [ "$(cat om/iap2/boot.trial)" = 0 ]
+    done
+done
+echo 'USB startup ordering checks passed (27 cases)'

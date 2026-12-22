@@ -17,6 +17,17 @@
 # of a patched copy, the FIFO lives in /run, the AP + firewall rules are runtime state).
 set -u
 OM=/rw_data/om; B=$OM/b; R=/run/iap2bt
+MODE=on
+case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
+[ -n "${1:-}" ] && MODE=$1
+USB_WIFI=$OM/iap2/usb-wifi
+USB_LOCK=/run/addio-usb-start
+if [ -d "$USB_WIFI" ]; then
+  . "$USB_WIFI/usb-projection.sh"
+  usb_enter "$MODE"
+elif [ "$MODE" = usbboot ]; then
+  exit 0
+fi
 # The work dir must be writable by whoever runs this (menu, USB and boot all run as Smack "_"); one
 # left behind under another label (VM test, 2026-11-26) would break the vbtd copy - fall back.
 # The test file has a fresh name: a stale one from another run could be rewritten in a directory
@@ -276,6 +287,7 @@ make_fifo(){
 # "On air" = wpa_supplicant says mode=AP + wpa_state=COMPLETED (this bcmdhd never prints a channel
 # for an AP in `iw`, and a killed AP leaves `type AP` + its SSID behind there - run 3).
 WPA_CTRL=/var/run/wpa_supplicant
+[ ! -d "$USB_WIFI" ] || WPA_CTRL=$R/usb-wpa
 OWNER_AP_CONF=/etc/wpa_supplicant/wpa_ap.conf
 APLOG=$OM/iap2-ap.log
 wpa_st(){ wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null; }
@@ -290,11 +302,20 @@ ap_ssid(){ s=$(wpa_st | sed -n 's/^ssid=//p' | head -1); [ -n "$s" ] && echo "$s
 ap_chan(){ wpa_st | awk -F= '$1=="freq"{f=$2} END{if(f==2484)print 14; else if(f>=2412&&f<=2472)print (f-2407)/5; else if(f>=5000)print (f-5000)/5}'; }
 ap_brief(){ echo "ctl=$([ -n "$(wpa_st)" ] && echo ok || echo NONE) mode=$(wpa_st | sed -n 's/^mode=//p') state=$(wpa_st | sed -n 's/^wpa_state=//p') ssid='$(ap_ssid)' ch=$(ap_chan) iw=$(iw dev wlan0 info 2>/dev/null | awk '/type/{print $2}')"; }
 wait_ap(){ i=0; while [ $i -lt "$1" ]; do ap_on_air && return 0; sleep 1; i=$((i+1)); done; return 1; }
-ap_pids(){ for p in $(pidof wpa_supplicant 2>/dev/null); do case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"-u"*|*"-e /rw_data/wifi"*) ;; *) echo "$p";; esac; done; }
+ap_pids(){
+  for p in $(pidof wpa_supplicant 2>/dev/null); do
+    if [ -d "$USB_WIFI" ]; then
+      case "$(proc_conf "$p")" in "$R/wpa_ap.conf"|"$R/5g-wpa_ap.conf") echo "$p" ;; esac
+    else
+      case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"-u"*|*"-e /rw_data/wifi"*) ;; *) echo "$p";; esac
+    fi
+  done
+}
 sta_pids(){ for p in $(pidof wpa_supplicant 2>/dev/null); do case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"-u"*|*"-e /rw_data/wifi"*) echo "$p";; esac; done; }
 
 # Keep the OEM station stack off wlan0 for this boot (runtime masks vanish on reboot).
 evict_oem_wifi(){
+  [ ! -d "$USB_WIFI" ] || return 0
   systemctl mask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   systemctl stop supplicantmanager.path supplicantmanager.service >/dev/null 2>&1
   pkill -f /app/bin/supplicantmanager 2>/dev/null
@@ -306,7 +327,7 @@ evict_oem_wifi(){
 # Every config we run has a name ending in wpa_ap.conf: the owner watchdog only starts its own AP
 # when `pgrep -f 'wpa_supplicant.*wpa_ap.conf'` finds nothing, so it leaves ours alone.
 conf_24(){
-  [ -f "$OWNER_AP_CONF" ] && { echo "$OWNER_AP_CONF"; return; }
+  [ ! -d "$USB_WIFI" ] && [ -f "$OWNER_AP_CONF" ] && { echo "$OWNER_AP_CONF"; return; }
   refresh_vbt_name
   printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK" > "$R/wpa_ap.conf"
   echo "$R/wpa_ap.conf"
@@ -409,6 +430,7 @@ chanim_wanted(){ [ -f "$OM/iap2/chanim_on" ] && return 1; for m in $(usb_mounts)
 wl_(){ "$B/iap2bt" wlcmd wlan0 "$@" 2>&1; }
 wlrep(){ sed -n "s/.*reply='\([^']*\)'.*/\1/p"; }
 chanim_apply(){
+  [ ! -d "$USB_WIFI" ] || return 0
   L "channel: chanspec $(wl_ chanspec | wlrep) / chanim_mode $(wl_ chanim_mode | wlrep) / interference $(wl_ interference | wlrep)"
   if chanim_wanted; then
     L "CIM off: $(wl_ chanim_mode 0)"   # raw: an unsupported name shows rc/FAILED here
@@ -417,6 +439,7 @@ chanim_apply(){
 }
 # One line every 5 s in tmpfs ($R/iap2-chanmon.log) when diagnostics are active.
 chan_mon(){
+  [ ! -d "$USB_WIFI" ] || return 0
   : > "$CHANMON"
   while :; do
     a=$(wl_ chanspec | wlrep); c=$(wl_ chanim_mode | wlrep)
@@ -436,6 +459,10 @@ ap_keeper(){
   L "keeper start: $(ap_brief) conf $(cat "$R/ap_conf" 2>/dev/null)"
   while :; do
     sleep 5
+    if [ -d "$USB_WIFI" ] && ! sh "$USB_WIFI/usb-wifi.sh" bound; then
+      L "USB radio lost; stopping AP keeper"
+      return 1
+    fi
     [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }
     if ! ap_on_air; then
       n=$((n+1)); L "AP not on air ($(ap_brief)) - restart #$n"
@@ -462,6 +489,10 @@ ap_keeper(){
       bp=$(cat "$R/pid" 2>/dev/null)
       if [ -n "$bp" ] && ! kill -0 "$bp" 2>/dev/null; then
         if [ "$bt_restarts" -lt 10 ]; then
+          if [ -d "$USB_WIFI" ]; then
+            WMODE=$(wireless_mode)
+            usb_network_ready || continue
+          fi
           bt_restarts=$((bt_restarts+1))
           L "iap2bt (pid $bp) exited - watchdog restart #$bt_restarts"
           setsid "$B/iap2bt" run "$CONF" >> "$BLOG" 2>&1 < /dev/null &
@@ -515,6 +546,10 @@ sh_value(){ sed -e 's/^[^=]*=//' -e 's/[[:space:]][[:space:]]*#.*$//' -e 's/[[:s
 # (iap2_ap.txt: ssid=... and psk=... lines), the running AP process's config, /etc/owner scripts,
 # then the documented owner default.
 ap_creds(){
+  if [ -d "$USB_WIFI" ]; then
+    AP_SSID=$(ap_ssid); AP_PSK=$PSK; AP_SRC=$PSK_STORE
+    return
+  fi
   AP_SSID=$(ap_ssid); AP_PSK=""; AP_SRC=""
   for m in $(usb_mounts); do
     [ -f "$m/iap2_ap.txt" ] || continue
@@ -551,8 +586,10 @@ ap_creds(){
 ap_up(){
   capture_ap_recipe
   L "Wi-Fi before: $(ap_brief); AP supplicant pids '$(ap_pids | tr '\n' ' ')' station pids '$(sta_pids | tr '\n' ' ')' supplicantmanager '$(pidof supplicantmanager)'"
-  evict_oem_wifi
-  L "evicted the OEM station stack (supplicantmanager runtime-masked)"
+  if [ ! -d "$USB_WIFI" ]; then
+    evict_oem_wifi
+    L "evicted the OEM station stack (supplicantmanager runtime-masked)"
+  fi
   # band: 5 GHz by default in this build; band=2.4 in iap2_ap.txt on the stick keeps 2.4 GHz
   BAND=5
   for m in $(usb_mounts); do b=$(sed -n 's/^band=//p' "$m/iap2_ap.txt" 2>/dev/null | tr -d '\r' | head -1); [ -n "$b" ] && BAND=$b; done
@@ -562,21 +599,26 @@ ap_up(){
     # the owner AP, wlan0 is down here (run 10: no channels, "Disassoc error -11").
     ip link set wlan0 up 2>>"$LOG"; sleep 2
     R_ "--- 5 GHz: wlan0 $(ip -o link show wlan0 2>/dev/null | sed -n 's/.*<\([^>]*\)>.* state \([A-Z]*\).*/<\1> \2/p')"
-    R_ "    driver country messages so far: $(country_msgs 6)"
-    R_ "    band: $(wl GETBAND)"
-    R_ "    5 GHz channels now: $(list_5g)"
-    # The driver ignores `iw reg set` (run 7); its own COUNTRY command rebuilds the channel list.
-    # Set it with no AP running (the driver disassociates first), then try what it allows.
-    for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
-    for cc in $AP_COUNTRY GB US AU; do   # multi-region 5 GHz fallback (EU/UK/US/AU)
-      r=$(wl COUNTRY "$cc"); R_ "  $r"
-      case "$r" in *FAILED*) sleep 3; r=$(wl COUNTRY "$cc"); R_ "  retry: $r";; esac
-      sleep 2
-      R_ "    driver: $(country_msgs 2)"
-      R_ "    5 GHz channels with $cc: $(list_5g)"
-      F5=$(pick_5g); [ -n "${F5% }" ] && { AP_COUNTRY=$cc; L "country $cc: 5 GHz candidates $F5"; break; }
-    done
-    [ -n "${F5% }" ] || L "no usable 5 GHz channel with DK/GB/US/AU - staying on 2.4 GHz"
+    if [ -d "$USB_WIFI" ]; then
+      # The USB driver uses cfg80211, not Broadcom private ioctls.
+      F5=$(pick_5g)
+    else
+      R_ "    driver country messages so far: $(country_msgs 6)"
+      R_ "    band: $(wl GETBAND)"
+      R_ "    5 GHz channels now: $(list_5g)"
+      # The driver ignores `iw reg set` (run 7); its own COUNTRY command rebuilds the channel list.
+      # Set it with no AP running (the driver disassociates first), then try what it allows.
+      for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
+      for cc in $AP_COUNTRY GB US AU; do   # multi-region 5 GHz fallback (EU/UK/US/AU)
+        r=$(wl COUNTRY "$cc"); R_ "  $r"
+        case "$r" in *FAILED*) sleep 3; r=$(wl COUNTRY "$cc"); R_ "  retry: $r";; esac
+        sleep 2
+        R_ "    driver: $(country_msgs 2)"
+        R_ "    5 GHz channels with $cc: $(list_5g)"
+        F5=$(pick_5g); [ -n "${F5% }" ] && { AP_COUNTRY=$cc; L "country $cc: 5 GHz candidates $F5"; break; }
+      done
+    fi
+    [ -n "${F5% }" ] || L "no usable 5 GHz channel - staying on 2.4 GHz"
   fi
   ON5=""
   : > "$WPA5"
@@ -612,22 +654,28 @@ ap_up(){
       wait_ap 20 && L "AP on air: $(ap_brief)" || L "AP FAILED to come up: $(ap_brief) - the phone cannot join Wi-Fi"
     fi
   fi
+  if [ -d "$USB_WIFI" ]; then
+    usb_active && ap_on_air && [ -n "$(ap_chan)" ] || return 1
+  fi
   ap_finish
 }
 
 # The AP is on air (or as good as it gets): power save, keeper, the credentials for the phone, firewall.
+start_ap_keeper(){
+  for p in $(cat "$R/apkeeper.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  setsid sh "$B/iap2_bridge.sh" apkeeper < /dev/null > /dev/null 2>&1 &
+  echo $! > "$R/apkeeper.pid"; L "AP keeper started (pid $!, log $(basename "$APLOG"))"
+}
 ap_finish(){
   power_save_off
   chanim_apply
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null   # the helpers below exec it: never a stale or absent copy
   for p in $(cat "$R/chanmon.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
-  if diag_wanted; then
+  if [ ! -d "$USB_WIFI" ] && diag_wanted; then
     setsid sh "$B/iap2_bridge.sh" chanmon < /dev/null > /dev/null 2>&1 &
     echo $! > "$R/chanmon.pid"; L "channel monitor started (pid $!, $CHANMON)"
   fi
-  for p in $(cat "$R/apkeeper.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
-  setsid sh "$B/iap2_bridge.sh" apkeeper < /dev/null > /dev/null 2>&1 &
-  echo $! > "$R/apkeeper.pid"; L "AP keeper started (pid $!, log $(basename "$APLOG"))"
+  [ -d "$USB_WIFI" ] || start_ap_keeper
   ap_creds
   write_aa_env
   { echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6; } 2>/dev/null
@@ -670,8 +718,11 @@ ensure_ll6(){
 
 ap_down(){
   for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" "$R/flightwatch.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  if [ -d "$USB_WIFI" ]; then
+    for p in $(ap_pids); do kill "$p" 2>/dev/null; done
+  fi
   # the AP stays (it is the owner's access path); supplicantmanager may run again
-  systemctl unmask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
+  [ -d "$USB_WIFI" ] || systemctl unmask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   for t in iptables ip6tables; do
     command -v $t >/dev/null 2>&1 || continue
     while $t -D INPUT -i wlan0 -j ACCEPT 2>/dev/null; do :; done
@@ -1299,11 +1350,8 @@ dlt_keeper(){
   done
 }
 
-MODE=on
-case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
-[ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in usbboot|apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1475,6 +1523,18 @@ start_flight_watch(){
   L "flight recorder watcher started (pid $!)"
 }
 
+if [ -d "$USB_WIFI" ] && { [ "$MODE" = usbboot ] || [ "$MODE" = on ]; }; then
+  if [ "$MODE" = usbboot ]; then UP=1; LOG=$BOOTLOG; rotate_boot_history; fi
+  : > "$LOG"
+  if usb_start; then
+    [ "$MODE" = usbboot ] && exit 0
+    finish DONE "USB Wi-Fi ready"
+  fi
+  L "USB startup stopped; check adapter, AP and Bluetooth readiness"
+  [ "$MODE" = usbboot ] && exit 1
+  finish FAILED "USB startup stopped"
+fi
+
 case "$MODE" in
 apkeeper)
   ap_keeper; exit 0
@@ -1511,6 +1571,10 @@ wired)   # wired-CarPlay baseline: the shim only logs (kill switch set once it i
 audio|audio_off)   # only the media audio fix: audio = install/refresh, audio_off = back to stock
   : > "$LOG"; L "==== media audio fix: $MODE ===="; smack_state
   mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  if [ "$MODE" = audio ] && [ -d "$USB_WIFI" ]; then
+    WMODE=$(wireless_mode)
+    usb_network_ready || exit 1
+  fi
   if [ "$MODE" = audio ]; then audio_up; else audio_down; fi
   audio_summary
   ;;

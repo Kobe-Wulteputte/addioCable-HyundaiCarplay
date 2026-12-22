@@ -54,7 +54,7 @@ fi
 if [ "$SKIP_WIFI" = "0" ]; then
 	wifi=0
 	wifi_src=""
-	if [ -e "$ROOT/sys/class/net/wlan0" ]; then
+	if [ -e "$ROOT/sys/class/net/wlan0" ] && [ ! -e "$ROOT/sys/class/net/wlan0/device/../idVendor" ]; then
 		wifi=1; wifi_src="wlan0"
 	fi
 	if [ "$wifi" = "0" ] && [ -d "$ROOT/sys/bus/pci/devices" ]; then
@@ -73,8 +73,18 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			[ "$(cat "$d/vendor" 2>/dev/null)" = "0x02d0" ] && { wifi=1; wifi_src="SDIO Broadcom"; }
 		done
 	fi
-	[ "$wifi" = "1" ] || fail "no Wi-Fi radio (wlan0 absent, no Broadcom PCIe/SDIO device) - wireless CarPlay is impossible on this unit"
-	say "wifi: Broadcom radio present ($wifi_src)"
+	if [ "$wifi" = 1 ]; then
+		[ ! -e "$ROOT/sys/class/net/wlan0/device/../idVendor" ] || fail "USB occupies wlan0 alongside built-in Wi-Fi"
+		say "wifi: Broadcom radio present ($wifi_src)"
+	else
+		usb="$(dirname "$0")/../iap2/usb-wifi/usb-wifi.sh"
+		[ -f "$usb" ] || fail "no native radio or USB Wi-Fi package"
+		sh "$usb" check || fail "no usable USB Wi-Fi adapter"
+		# Some units ship both binaries but boot the unsupported Bluetooth stack.
+		[ "$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)" = "$VBTD" ] ||
+			pidof vbtd-51 >/dev/null 2>&1 || fail "USB Wi-Fi requires active vbtd-51"
+		say "wifi: USB fallback"
+	fi
 else
 	say "wifi: skipped (SKIP_WIFI=1)"
 fi

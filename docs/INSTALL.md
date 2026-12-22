@@ -7,6 +7,8 @@ This guide walks you through installing, updating, or removing **addioCable** (W
 
 ---
 
+> **No built-in Wi-Fi?** Run the [USB Wi-Fi probe](USB-WIFI.md) before installation. Stop if preflight refuses the unit.
+
 ## 1. What You Need
 
 1. **A supported, already-rooted car** (software version ending in `260128` or `260820` — check in **Settings -> General -> Version Info**; see [SUPPORTED.md](SUPPORTED.md)).

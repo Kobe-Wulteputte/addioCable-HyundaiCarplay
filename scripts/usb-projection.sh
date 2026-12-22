@@ -1,0 +1,120 @@
+# Sourced only for an installed USB fallback. A oneshot ordered before the
+# launcher must never wait for USB, the session bus or AppProjection.
+usb_enabled(){
+    [ ! -f "$OM/iap2/wiredboot" ] &&
+        { [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ]; }
+}
+
+usb_enter(){
+    case "$1" in
+        hudshimearly|hudshimwait|bootrun) exit 0 ;;
+        boot)
+            usb_enabled || exit 0
+            setsid sh "$0" usbboot </dev/null >/dev/null 2>&1 &
+            exit 0 ;;
+        off|uninstall)
+            if [ -d "$USB_LOCK" ]; then
+                : > "$USB_LOCK/cancel"
+                # Let the worker leave its critical section before teardown.
+                remaining=30
+                while [ -d "$USB_LOCK" ]; do
+                    [ "$remaining" -gt 0 ] || exit 1
+                    sleep 1
+                    remaining=$((remaining - 1))
+                done
+            fi
+            return ;;
+        usbboot|on) ;;
+        *) return ;;
+    esac
+    mkdir "$USB_LOCK" 2>/dev/null || exit 0
+    trap 'rm -f "$USB_LOCK/cancel"; rmdir "$USB_LOCK"' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [ "$1" = usbboot ]; then
+        trials=$(cat "$OM/iap2/boot.trial" 2>/dev/null)
+        case "$trials" in ''|*[!0-9]*) trials=0 ;; esac
+        [ "$trials" -lt 2 ] || exit 0
+        # Late powered hubs are common. Only read sysfs while the car boots.
+        remaining=30
+        until sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1; do
+            usb_enabled && [ ! -e "$USB_LOCK/cancel" ] && [ "$remaining" -gt 0 ] || exit 0
+            sleep 1
+            remaining=$((remaining - 1))
+        done
+    fi
+    [ ! -e "$USB_LOCK/cancel" ] || exit 0
+    sh "$USB_WIFI/usb-wifi.sh" check || exit 1
+    # Another launch may have completed before this one obtained the lock.
+    if [ -s "$R/pid" ] && kill -0 "$(cat "$R/pid")" 2>/dev/null; then exit 0; fi
+}
+
+usb_active(){
+    [ ! -e "$USB_LOCK/cancel" ] || return 1
+    [ "$MODE" != usbboot ] || usb_enabled || return 1
+    sh "$USB_WIFI/usb-wifi.sh" bound
+}
+
+usb_network_ready(){
+    usb_active && ap_on_air && [ -n "$(ap_chan)" ] &&
+        ip addr show dev wlan0 | grep -Fq 'inet 10.42.0.1/' &&
+        dhcp_listening || return 1
+    [ "$WMODE" = aa ] || ip -6 addr show dev wlan0 | grep 'scope link' | grep -qvE 'tentative|dadfailed'
+}
+
+# USB boots use the existing live-start helpers after stock startup. Never
+# start from cached credentials or stage a receiver before the AP is live.
+usb_start(){
+    remaining=60
+    while [ ! -s /tmp/session_appmgr.env ] || [ -z "$(vbtd_pid)" ] || [ -z "$(ap_pid)" ]; do
+        [ ! -e "$USB_LOCK/cancel" ] && [ "$remaining" -gt 0 ] || return 1
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    [ "$MODE" != usbboot ] || usb_enabled || return 1
+    [ ! -e "$USB_LOCK/cancel" ] || return 1
+    select_vbtd_profile
+    [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
+    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || return 1
+    usb_active || return 1
+    cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt" || return 1
+    chsmack -a '_' "$B/iap2bt" 2>/dev/null || true
+    mkdir -p "$R" || return 1
+    refresh_vbt_name
+    WMODE=$(wireless_mode)
+    # Do not adopt another projection stack's AP or DHCP server.
+    [ ! -d /run/ndg_projection_ap ] && ! dhcp_listening || return 1
+    rm -f "$R/aa.env"
+    ap_up || return 1
+    usb_active && ap_on_air || return 1
+    CH=$(ap_chan)
+    [ -n "$CH" ] && [ -s "$R/aa.env" ] || return 1
+    PORTS=7000
+    ensure_ll6
+    write_conf || return 1
+    append_extra_boot
+    dhcp_up
+    remaining=10
+    until usb_network_ready; do
+        [ "$remaining" -gt 0 ] && usb_active || return 1
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    L "USB Wi-Fi ready on channel $CH; starting wireless projection"
+    if [ "$MODE" = usbboot ]; then echo $((trials + 1)) > "$TRIAL" || return 1; fi
+    make_fifo
+    stage_mode
+    usb_network_ready || return 1
+    audio_up || return 1
+    usb_network_ready || return 1
+    popup_bind
+    bt_ui_bind
+    patch_vbtd || return 1
+    restart_vbtd
+    vbtd_patched && usb_network_ready || return 1
+    start_iap2bt
+    boot_check && usb_network_ready || return 1
+    echo 0 > "$TRIAL"
+    rm -f "$OM/iap2/once"
+    start_ap_keeper
+    start_flight_watch
+}

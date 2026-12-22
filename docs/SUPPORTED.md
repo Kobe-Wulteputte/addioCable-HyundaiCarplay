@@ -25,14 +25,14 @@ Check **Software Version**:
 | **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** | `260128` / `260820` | Verified | Working | 2D cluster (auto-detected via `CANService` / `VBTConfig`) | **Verified** |
 | **Other Linux Gen5W_L cars** with matching software & Wi-Fi chip | `260128` / `260820` | Supported | Supported | Auto-detected (`2d` vs `3gen` via `CANService`) | Allowed by safety check |
 | **Older or newer Gen5W_L builds** (not `260128` / `260820`) | Other | — | — | — | **Blocked by safety check** *(update car firmware or port via `docs/REPRODUCE.md`)* |
-| **Cars without a Wi-Fi chip** *(e.g. some Kia EV6 trims)* | Any | — | — | — | **Not supported** *(hardware has no Wi-Fi radio; wired CarPlay/AA only)* |
+| **[USB Wi-Fi fallback](USB-WIFI.md)** | Matching pair and active `vbtd-51` | Untested | Untested | Early HUD filter skipped | **Experimental**. No radio or `vbtd-63` remains unsupported. |
 | **Android-based Gen5W** or **ccNC** head units | Any | — | — | — | **Not supported** *(completely different OS/hardware)* |
 
 ---
 
 ## Technical Reference (For Developers)
 
-One universal addioCable bundle covers both `260128` and `260820`. The fail-closed preflight (`scripts/preflight.sh`) verifies a Broadcom Wi-Fi radio (PCIe `0x14e4` or SDIO `0x02d0`) and checks that stock `/app/bin/vbtd-51` and `/app/lib/libCarPlayAppFramework.so` match one consistent firmware pair:
+One universal addioCable bundle covers both `260128` and `260820`. The fail-closed preflight (`scripts/preflight.sh`) verifies a Broadcom Wi-Fi radio (PCIe `0x14e4` or SDIO `0x02d0`) or a compatible USB fallback and checks that stock `/app/bin/vbtd-51` and `/app/lib/libCarPlayAppFramework.so` match one consistent firmware pair:
 
 | Firmware | `/app/bin/vbtd-51` (stock SHA-256) | `/app/lib/libCarPlayAppFramework.so` (stock SHA-256) | Patched `vbtd-51` (built on unit) |
 |---|---|---|---|
