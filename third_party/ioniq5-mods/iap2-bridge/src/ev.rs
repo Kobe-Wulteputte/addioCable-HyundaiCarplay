@@ -1,4 +1,4 @@
-//! Apple Maps EV routing over CarPlay (charging stops, battery on arrival).
+//! EV routing over CarPlay (Apple Maps) and Android Auto (Google Maps).
 //!
 //! The iPhone plans for an electric car when the identification says so (LIVI's vehicle
 //! information/status groups: engine electric, charge plugs and their power) and the car answers
@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use iap2_csm::messages::identification::ChargingConnectorType;
@@ -41,6 +42,15 @@ const CONSUMPTION: &str = r#"{"model_id":12582921,"vehicle_parameters":{"vehicle
 /// range from the charge when the config gives none: 77.4 kWh at the model's 0.18 Wh/m
 const WH_PER_KM: u32 = 180;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
+pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
+pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
+pub const AA_EV_MAGIC: u32 = 0x4141_4556; // "AAEV"
+pub const AA_EV_VERSION: u16 = 1;
+pub const AA_EV_FLAG_READY: u8 = 0x01;
+pub const AA_EV_FLAG_LOW_BATTERY: u8 = 0x02;
+pub const AA_EV_FLAG_CHARGING: u8 = 0x04;
+
+static AA_EV_SEQ: AtomicU32 = AtomicU32::new(0);
 
 const BASE_ENERGY_AXIS_WH: [u64; 11] = [
     0, 20_000, 38_700, 41_022, 61_920, 62_694, 65_790, 69_660, 73_530, 75_852, 77_400,
@@ -138,10 +148,7 @@ impl EvProfile {
     }
 }
 
-pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
-    if battery_wh == BATTERY_WH && peak_dc_w == 235_000 {
-        return CHARGING.to_string();
-    }
+pub fn charging_axes(battery_wh: u32, peak_dc_w: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let b_wh = battery_wh as u64;
     let p_dc = peak_dc_w as u64;
     let mut energy_axis: Vec<u32> = BASE_ENERGY_AXIS_WH
@@ -159,6 +166,14 @@ pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
         .iter()
         .map(|&v| ((v * b_wh + (BATTERY_WH as u64 / 2)) / BATTERY_WH as u64) as u32)
         .collect();
+    (energy_axis, charge_axis, w_per_h)
+}
+
+pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
+    if battery_wh == BATTERY_WH && peak_dc_w == 235_000 {
+        return CHARGING.to_string();
+    }
+    let (energy_axis, charge_axis, w_per_h) = charging_axes(battery_wh, peak_dc_w);
 
     let fmt_arr = |vals: &[u32]| -> String {
         vals.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
@@ -169,6 +184,347 @@ pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
         fmt_arr(&charge_axis),
         fmt_arr(&w_per_h),
     )
+}
+
+// --- Clean-room Android Auto SensorSource EV Energy Model (Sensor 23 / 25 / 6) ---
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn pb_tag(out: &mut Vec<u8>, field: u32, wire_type: u8) {
+    pb_varint(out, ((field as u64) << 3) | (wire_type as u64));
+}
+
+fn pb_u64(out: &mut Vec<u8>, field: u32, v: u64) {
+    pb_tag(out, field, 0);
+    pb_varint(out, v);
+}
+
+fn pb_sint32(out: &mut Vec<u8>, field: u32, v: i32) {
+    let zz = ((v << 1) ^ (v >> 31)) as u32 as u64;
+    pb_tag(out, field, 0);
+    pb_varint(out, zz);
+}
+
+fn pb_f32(out: &mut Vec<u8>, field: u32, v: f32) {
+    pb_tag(out, field, 5);
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn pb_bytes(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+    pb_tag(out, field, 2);
+    pb_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+fn pb_wrapped_u64(out: &mut Vec<u8>, field: u32, v: u64) {
+    let mut inner = Vec::with_capacity(11);
+    pb_u64(&mut inner, 1, v);
+    pb_bytes(out, field, &inner);
+}
+
+fn pb_wrapped_f32(out: &mut Vec<u8>, field: u32, v: f32) {
+    let mut inner = Vec::with_capacity(5);
+    pb_f32(&mut inner, 1, v);
+    pb_bytes(out, field, &inner);
+}
+
+/// Map `EvProfile::plugs` to Android Auto GAL `EVConnectorType` enum values:
+/// 1 = J1772, 2 = MENNEKES (Type 2), 3 = CHADEMO, 4 = COMBO_1 (CCS1), 5 = COMBO_2 (CCS2),
+/// 9 = GBT (AC), 10 = GBT_DC, 14 = NACS / Supercharger.
+pub fn aa_ev_connectors(plugs_str: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut push_code = |code: u8| {
+        if !out.contains(&code) && out.len() < 8 {
+            out.push(code);
+        }
+    };
+    let parsed = Plugs::parse(plugs_str);
+    for t in parsed.types() {
+        let code: u8 = match t {
+            ChargingConnectorType::J1772 => 1,
+            ChargingConnectorType::Mennekes => 2,
+            ChargingConnectorType::Chademo => 3,
+            ChargingConnectorType::Ccs1 => 4,
+            ChargingConnectorType::Ccs2 => 5,
+            ChargingConnectorType::GbtAc => 9,
+            ChargingConnectorType::GbtDc => 10,
+            ChargingConnectorType::NacsDc | ChargingConnectorType::NacsAc => 14,
+        };
+        push_code(code);
+    }
+    // Accept common human aliases in extra.conf (e.g. CCS2, CCS1, Type2, NACS, NacsDc, Tesla, GBT)
+    for item in plugs_str.split(',') {
+        let name = item.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        let alias = match name.as_str() {
+            "j1772" | "type1" | "saej1772" => Some(1),
+            "mennekes" | "type2" | "iec62196" => Some(2),
+            "chademo" => Some(3),
+            "combo1" | "ccs1" => Some(4),
+            "combo2" | "ccs2" => Some(5),
+            "gbt" | "gbtac" | "gbt_ac" => Some(9),
+            "gbtdc" | "gbt_dc" => Some(10),
+            "nacs" | "nacsdc" | "nacsac" | "nacs_dc" | "nacs_ac" | "tesla" | "j3400" => Some(14),
+            _ => None,
+        };
+        if let Some(code) = alias {
+            push_code(code);
+        }
+    }
+    if out.is_empty() {
+        out.extend_from_slice(&[5, 2]); // CCS2 + Type 2 default
+    }
+    out
+}
+
+/// Encode clean-room protobuf `VehicleEnergyModelData` (Android Auto GAL Sensor 23 / 25)
+/// in base SI units (Wh, W, m/s, N, degC, s) for Google Maps EV Routing & arrival battery forecast.
+pub fn encode_aa_energy_model(profile: &EvProfile, current_wh: u32) -> Vec<u8> {
+    let cap_wh = profile.battery_wh.max(1_000);
+    // Google Maps drops the model if battery_level_wh == 0; clamp to >= 100 Wh.
+    let level_wh = current_wh.max(100).min(cap_wh);
+
+    let mut out = Vec::with_capacity(768);
+
+    // Field 1: VehicleEnergyInfo (current battery energy, capacity, reference ambient state)
+    let mut info = Vec::with_capacity(48);
+    pb_wrapped_u64(&mut info, 3, level_wh as u64);
+    pb_wrapped_u64(&mut info, 4, cap_wh as u64);
+    pb_u64(&mut info, 5, 1); // OFF_HVAC_STATUS (baseline auxiliary load modeled in field 7)
+    pb_f32(&mut info, 6, 1.225); // ISO standard air density (kg/m^3)
+    pb_f32(&mut info, 7, 20.0); // ambient reference temperature (degC)
+    pb_f32(&mut info, 8, 22.0); // battery pack reference temperature (degC)
+    pb_bytes(&mut out, 1, &info);
+
+    // Field 2: Coastdown road-load polynomial F(v) = A + B*v + C*v^2 (N, N*s/m, N*s^2/m^2)
+    let (a_n, b_ns_m, c_ns2_m2): (f32, f32, f32) = if profile.is_2d {
+        // Hyundai Inster (~1420 kg, C_rr ~0.0087, C_d*A ~0.69 m^2 -> ~150 Wh/km mixed)
+        (121.5, 1.45, 0.423)
+    } else {
+        // E-GMP IONIQ 5/6 & EV6 (~2050 kg, C_rr ~0.0086, C_d*A ~0.57 m^2 -> ~180 Wh/km mixed)
+        (173.0, 1.75, 0.349)
+    };
+    let mut road = Vec::with_capacity(24);
+    pb_wrapped_f32(&mut road, 1, a_n);
+    pb_wrapped_f32(&mut road, 2, b_ns_m);
+    pb_wrapped_f32(&mut road, 3, c_ns2_m2);
+    pb_bytes(&mut out, 2, &road);
+
+    // Field 3: Drivetrain (PMSM + inverter) loss map vs speed (m/s) and wheel power (W, sint32)
+    let mut dt_map = Vec::with_capacity(280);
+    const SPEEDS_MS: [f32; 5] = [0.0, 10.0, 20.0, 30.0, 40.0];
+    const WHEEL_POWERS_W: [i32; 8] = [-60_000, -30_000, -10_000, 0, 10_000, 30_000, 60_000, 120_000];
+    for &spd in &SPEEDS_MS {
+        let mut row = Vec::with_capacity(64);
+        pb_f32(&mut row, 1, spd);
+        for &pw in &WHEEL_POWERS_W {
+            let loss_w = if pw >= 0 {
+                (pw as f64 * 0.08 + spd as f64 * 8.0).round() as u64
+            } else {
+                ((-pw) as f64 * 0.12 + spd as f64 * 8.0).round() as u64
+            };
+            let mut pt = Vec::with_capacity(14);
+            pb_sint32(&mut pt, 1, pw);
+            pb_wrapped_u64(&mut pt, 2, loss_w);
+            pb_bytes(&mut row, 2, &pt);
+        }
+        pb_bytes(&mut dt_map, 7, &row);
+    }
+    pb_bytes(&mut out, 3, &dt_map);
+
+    // Field 4: DC fast-charging power curve (energy_wh -> max_power_w)
+    let (energy_axis, charge_axis, _) = charging_axes(cap_wh, profile.peak_dc_w.max(25_000));
+    let mut chg_curve = Vec::with_capacity(128);
+    for (&e_wh, &p_w) in energy_axis.iter().zip(charge_axis.iter()) {
+        let mut pt = Vec::with_capacity(12);
+        pb_u64(&mut pt, 1, e_wh as u64);
+        pb_u64(&mut pt, 2, p_w.max(5_000) as u64);
+        pb_bytes(&mut chg_curve, 1, &pt);
+    }
+    pb_bytes(&mut out, 4, &chg_curve);
+
+    // Field 5: HV pack I^2*R internal losses vs battery power (W, sint32)
+    let (r_ohm, v_nom): (f64, f64) = if profile.is_2d {
+        (0.065, 310.0)
+    } else {
+        (0.055, 697.0)
+    };
+    const BATT_POWERS_W: [i32; 8] = [-100_000, -50_000, -20_000, 0, 20_000, 50_000, 100_000, 180_000];
+    let mut pack_losses = Vec::with_capacity(96);
+    for &bp in &BATT_POWERS_W {
+        let current_a = (bp as f64) / v_nom;
+        let loss_w = (r_ohm * current_a * current_a).round() as u64;
+        let mut pt = Vec::with_capacity(14);
+        pb_sint32(&mut pt, 1, bp);
+        pb_wrapped_u64(&mut pt, 2, loss_w);
+        pb_bytes(&mut pack_losses, 4, &pt);
+    }
+    pb_bytes(&mut out, 5, &pack_losses);
+
+    // Field 7: Auxiliary + heat-pump HVAC power draw vs ambient temperature (degC -> W)
+    const AUX_CURVE: [(f32, u64); 7] = [
+        (-20.0, 2_800),
+        (-10.0, 1_900),
+        (0.0, 1_200),
+        (10.0, 650),
+        (20.0, 400),
+        (30.0, 950),
+        (40.0, 1_800),
+    ];
+    let mut aux_map = Vec::with_capacity(84);
+    for &(temp_c, aux_w) in &AUX_CURVE {
+        let mut pt = Vec::with_capacity(12);
+        pb_f32(&mut pt, 1, temp_c);
+        pb_wrapped_u64(&mut pt, 4, aux_w);
+        pb_bytes(&mut aux_map, 7, &pt);
+    }
+    pb_bytes(&mut out, 7, &aux_map);
+
+    // Field 8: DC charge-time lookup tables integrated from field 4's charging curve
+    // (headroom_wh = cap_wh - energy_wh -> seconds to full, per DC charger tier).
+    const CHARGER_TIERS_W: [u32; 3] = [50_000, 150_000, 350_000];
+    let mut ttf_tables = Vec::with_capacity(256);
+    let n_pts = energy_axis.len();
+    for &tier_w in &CHARGER_TIERS_W {
+        let mut cum_sec_from_i = vec![0u64; n_pts];
+        let mut acc_s: f64 = 0.0;
+        for i in (0..n_pts.saturating_sub(1)).rev() {
+            let de_wh = (energy_axis[i + 1].saturating_sub(energy_axis[i])) as f64;
+            let p0 = charge_axis[i].min(tier_w).max(5_000) as f64;
+            let p1 = charge_axis[i + 1].min(tier_w).max(5_000) as f64;
+            let p_avg_net = 0.5 * (p0 + p1) * 0.95;
+            if de_wh > 0.0 && p_avg_net > 0.0 {
+                acc_s += (de_wh * 3600.0) / p_avg_net;
+            }
+            cum_sec_from_i[i] = acc_s.round() as u64;
+        }
+        let mut tbl = Vec::with_capacity(84);
+        pb_u64(&mut tbl, 1, tier_w as u64);
+        // Emit in ascending headroom_wh order (0 Wh -> 0 s ... cap_wh -> full s)
+        for i in (0..n_pts).rev() {
+            let headroom_wh = cap_wh.saturating_sub(energy_axis[i]);
+            let mut pt = Vec::with_capacity(12);
+            pb_u64(&mut pt, 1, headroom_wh as u64);
+            pb_u64(&mut pt, 2, cum_sec_from_i[i]);
+            pb_bytes(&mut tbl, 2, &pt);
+        }
+        pb_bytes(&mut ttf_tables, 1, &tbl);
+    }
+    pb_bytes(&mut out, 8, &ttf_tables);
+
+    out
+}
+
+/// Serialize a 32-byte `AaEvSnapshotHdr` + optional `VehicleEnergyModelData` payload for
+/// `libcpaac.so` (`vendor/aawireless.c`) to serve over Android Auto's GAL `SensorSource` channel.
+pub fn build_aa_ev_snapshot_bytes(
+    profile: &EvProfile,
+    tel: &EvTelemetry,
+    fixed_soc: Option<f64>,
+    fixed_range: Option<u16>,
+    seq: u32,
+) -> Vec<u8> {
+    let conns = aa_ev_connectors(&profile.plugs);
+    let mut conn_arr = [0u8; 8];
+    let n_conn = conns.len().min(8);
+    conn_arr[..n_conn].copy_from_slice(&conns[..n_conn]);
+
+    let soc = fixed_soc
+        .or_else(|| tel.soc_pct.map(f64::floor))
+        .filter(|p| (0.0..=100.0).contains(p));
+
+    let (flags, soc_u8, range_km, model_bytes) = if let Some(soc) = soc {
+        let e3 = (soc * 1000.0).round() as u32;
+        let wh = (profile.battery_wh as u64 * e3 as u64 / 100_000) as u32;
+        let range = fixed_range
+            .or(tel.range_km)
+            .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
+        let low = tel.low_soc_warn.unwrap_or(e3 <= 20_000);
+        let mut fl = AA_EV_FLAG_READY;
+        if low {
+            fl |= AA_EV_FLAG_LOW_BATTERY;
+        }
+        if tel.is_charging() {
+            fl |= AA_EV_FLAG_CHARGING;
+        }
+        let pct_u8 = (soc.round() as i32).clamp(0, 100) as u8;
+        let model = encode_aa_energy_model(profile, wh);
+        (fl, pct_u8, range, model)
+    } else {
+        (0u8, 0u8, 0u16, Vec::new())
+    };
+
+    let model_len = model_bytes.len() as u32;
+    let mut buf = Vec::with_capacity(32 + model_bytes.len());
+    buf.extend_from_slice(&AA_EV_MAGIC.to_le_bytes());   // +0x00..0x04
+    buf.extend_from_slice(&AA_EV_VERSION.to_le_bytes()); // +0x04..0x06
+    buf.push(flags);                                     // +0x06
+    buf.push(soc_u8);                                    // +0x07
+    buf.extend_from_slice(&seq.to_le_bytes());           // +0x08..0x0C
+    buf.extend_from_slice(&range_km.to_le_bytes());      // +0x0C..0x0E
+    buf.push(n_conn as u8);                              // +0x0E
+    buf.push(0);                                         // +0x0F (_reserved)
+    buf.extend_from_slice(&conn_arr);                    // +0x10..0x18
+    buf.extend_from_slice(&model_len.to_le_bytes());     // +0x18..0x1C
+    buf.extend_from_slice(&0u32.to_le_bytes());          // +0x1C..0x20 (_pad)
+    debug_assert_eq!(buf.len(), 32);
+    buf.extend_from_slice(&model_bytes);
+    buf
+}
+
+fn set_open_permissions_and_smack(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cpath) = std::ffi::CString::new(path) {
+            unsafe {
+                let _ = libc::setxattr(
+                    cpath.as_ptr(),
+                    c"security.SMACK64".as_ptr(),
+                    b"*".as_ptr().cast(),
+                    1,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+/// Atomically publish `/run/iap2bt/aa_ev.bin` in tmpfs (zero eMMC wear) with `0644` + Smack `*`
+/// so `AppProjection` (`App::projection`) can read live EV telemetry and energy-model updates.
+pub fn write_aa_ev_snapshot(
+    path: &str,
+    profile: &EvProfile,
+    tel: &EvTelemetry,
+    fixed_soc: Option<f64>,
+    fixed_range: Option<u16>,
+) {
+    let _ = std::fs::remove_file(AA_EV_DISABLED_PATH);
+    let seq = AA_EV_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+    let bytes = build_aa_ev_snapshot_bytes(profile, tel, fixed_soc, fixed_range, seq);
+    let tmp = format!("{path}.new");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        set_open_permissions_and_smack(&tmp);
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Remove `/run/iap2bt/aa_ev.bin` and mark Android Auto EV advertisement disabled when `ev=0`
+/// or a non-EV powertrain (ICE/HEV/PHEV) is detected.
+pub fn clear_aa_ev_snapshot(path: &str) {
+    let _ = std::fs::remove_file(path);
+    if std::fs::write(AA_EV_DISABLED_PATH, b"1\n").is_ok() {
+        set_open_permissions_and_smack(AA_EV_DISABLED_PATH);
+    }
 }
 
 #[derive(Clone)]
@@ -799,6 +1155,7 @@ pub async fn follow_live(
                                     if fixed_soc.or(tel.soc_pct).is_some() {
                                         let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                                         vehicle.push_status(&val);
+                                        write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
                                         last_push = Some(Instant::now());
                                         if tel.soc_pct.is_some() {
                                             had_soc = true;
@@ -868,6 +1225,7 @@ pub async fn follow_live(
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
+                write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
                 last_file_soc = soc;
             }
         }
@@ -894,6 +1252,7 @@ pub async fn follow_live(
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
+                write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
                 last = soc;
             }
         }
@@ -1696,6 +2055,236 @@ mod tests {
         assert!(summary.contains("pctE3=Some(72000)"), "summary={summary}");
         assert!(summary.contains("wh=Some(55728)/Some(77400)"), "summary={summary}");
         assert!(summary.contains("range=Some(262)km"), "summary={summary}");
+    }
+
+    #[derive(Debug, Clone)]
+    enum PbVal<'a> {
+        Varint(u64),
+        Fixed32([u8; 4]),
+        Bytes(&'a [u8]),
+    }
+
+    fn decode_pb_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() {
+            let b = buf[*pos];
+            *pos += 1;
+            val |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return val;
+            }
+            shift += 7;
+            assert!(shift <= 63, "varint overflow");
+        }
+        panic!("unexpected EOF in varint");
+    }
+
+    fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, PbVal<'_>)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let tag = decode_pb_varint(buf, &mut pos);
+            let field = (tag >> 3) as u32;
+            let wt = (tag & 0x07) as u8;
+            match wt {
+                0 => out.push((field, PbVal::Varint(decode_pb_varint(buf, &mut pos)))),
+                2 => {
+                    let len = decode_pb_varint(buf, &mut pos) as usize;
+                    assert!(pos + len <= buf.len(), "length-delimited field out of bounds");
+                    out.push((field, PbVal::Bytes(&buf[pos..pos + len])));
+                    pos += len;
+                }
+                5 => {
+                    assert!(pos + 4 <= buf.len(), "fixed32 field out of bounds");
+                    let mut arr = [0u8; 4];
+                    arr.copy_from_slice(&buf[pos..pos + 4]);
+                    out.push((field, PbVal::Fixed32(arr)));
+                    pos += 4;
+                }
+                other => panic!("unexpected wire type {other} for field {field}"),
+            }
+        }
+        out
+    }
+
+    fn unzigzag_i32(v: u64) -> i32 {
+        let u = v as u32;
+        ((u >> 1) as i32) ^ (-((u & 1) as i32))
+    }
+
+    fn unwrap_u64(b: &[u8]) -> u64 {
+        let inner = decode_pb_fields(b);
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].0, 1);
+        match inner[0].1 {
+            PbVal::Varint(v) => v,
+            _ => panic!("expected wrapped varint"),
+        }
+    }
+
+    fn unwrap_f32(b: &[u8]) -> f32 {
+        let inner = decode_pb_fields(b);
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].0, 1);
+        match inner[0].1 {
+            PbVal::Fixed32(a) => f32::from_le_bytes(a),
+            _ => panic!("expected wrapped f32"),
+        }
+    }
+
+    #[test]
+    fn aa_ev_connectors_and_energy_model_wire_schema() {
+        assert_eq!(aa_ev_connectors(PLUGS), vec![5, 2]); // CCS2 + Type 2
+        assert_eq!(aa_ev_connectors("Combo1:235000,J1772:10900"), vec![4, 1]); // CCS1 + J1772
+        assert_eq!(aa_ev_connectors("NacsDc:250000,NacsAc:11500"), vec![14]); // deduplicated NACS
+
+        let eu = test_profile(false, BATTERY_WH, PLUGS, false);
+        // Zero Wh input must clamp to >= 100 Wh so Google Maps never discards the model
+        let zero_model = encode_aa_energy_model(&eu, 0);
+        let top0 = decode_pb_fields(&zero_model);
+        let info0 = match top0.iter().find(|(f, _)| *f == 1).unwrap().1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!("field 1 must be submessage"),
+        };
+        let lvl0 = match info0.iter().find(|(f, _)| *f == 3).unwrap().1 {
+            PbVal::Bytes(b) => unwrap_u64(b),
+            _ => panic!("1.3 must be wrapped u64"),
+        };
+        assert_eq!(lvl0, 100);
+
+        // Full schema check on 72% of 77.4 kWh (55,728 Wh) and Inster 49 kWh
+        let model = encode_aa_energy_model(&eu, 55_728);
+        let top = decode_pb_fields(&model);
+        let top_ids: Vec<u32> = top.iter().map(|(f, _)| *f).collect();
+        assert_eq!(top_ids, vec![1, 2, 3, 4, 5, 7, 8]);
+
+        // Field 1: VehicleEnergyInfo
+        let f1 = match top[0].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        let get_f1 = |id: u32| f1.iter().find(|(f, _)| *f == id).map(|(_, v)| v.clone()).unwrap();
+        match get_f1(3) {
+            PbVal::Bytes(b) => assert_eq!(unwrap_u64(b), 55_728),
+            _ => panic!(),
+        }
+        match get_f1(4) {
+            PbVal::Bytes(b) => assert_eq!(unwrap_u64(b), 77_400),
+            _ => panic!(),
+        }
+        match get_f1(5) {
+            PbVal::Varint(v) => assert_eq!(v, 1),
+            _ => panic!(),
+        }
+        match get_f1(6) {
+            PbVal::Fixed32(a) => assert!((f32::from_le_bytes(a) - 1.225).abs() < 1e-4),
+            _ => panic!(),
+        }
+
+        // Field 2: Road load A, B, C > 0
+        let f2 = match top[1].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        assert_eq!(f2.len(), 3);
+        for (_, v) in &f2 {
+            match v {
+                PbVal::Bytes(b) => assert!(unwrap_f32(b) > 0.0),
+                _ => panic!(),
+            }
+        }
+
+        // Field 3: Drivetrain loss map (sint32 ZigZag signed wheel powers)
+        let f3 = match top[2].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        assert_eq!(f3.len(), 5);
+        assert!(f3.iter().all(|(id, _)| *id == 7));
+        let row0 = match f3[0].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        let pt_neg = match row0.iter().filter(|(id, _)| *id == 2).next().unwrap().1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        match pt_neg[0].1 {
+            PbVal::Varint(zz) => assert_eq!(unzigzag_i32(zz), -60_000),
+            _ => panic!(),
+        }
+
+        // Field 4: DC charging curve (11 points ending at 77,400 Wh, peak 235,000 W)
+        let f4 = match top[3].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        assert_eq!(f4.len(), 11);
+
+        // Field 5: Pack I^2*R losses (sint32 ZigZag battery power)
+        let f5 = match top[4].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        assert_eq!(f5.len(), 8);
+        assert!(f5.iter().all(|(id, _)| *id == 4));
+
+        // Field 8: Monotonic DC time-to-full tables across 3 charger tiers
+        let f8 = match top[6].1 {
+            PbVal::Bytes(b) => decode_pb_fields(b),
+            _ => panic!(),
+        };
+        assert_eq!(f8.len(), 3);
+        for (id, tbl_val) in f8 {
+            assert_eq!(id, 1);
+            let tbl = match tbl_val {
+                PbVal::Bytes(b) => decode_pb_fields(b),
+                _ => panic!(),
+            };
+            let mut prev_hr = 0u64;
+            let mut prev_sec = 0u64;
+            for (k, pv) in tbl.into_iter().filter(|(k, _)| *k == 2) {
+                assert_eq!(k, 2);
+                let pt = match pv {
+                    PbVal::Bytes(b) => decode_pb_fields(b),
+                    _ => panic!(),
+                };
+                let hr = match pt[0].1 { PbVal::Varint(v) => v, _ => panic!() };
+                let sec = match pt[1].1 { PbVal::Varint(v) => v, _ => panic!() };
+                assert!(hr >= prev_hr && sec >= prev_sec);
+                prev_hr = hr;
+                prev_sec = sec;
+            }
+            assert_eq!(prev_hr, 77_400);
+            assert!(prev_sec > 900 && prev_sec < 10_000);
+        }
+
+        // Snapshot header check (pre-telemetry vs ready telemetry)
+        let snap_pre = build_aa_ev_snapshot_bytes(&eu, &EvTelemetry::default(), None, None, 1);
+        assert_eq!(snap_pre.len(), 32);
+        assert_eq!(u32::from_le_bytes(snap_pre[0..4].try_into().unwrap()), AA_EV_MAGIC);
+        assert_eq!(snap_pre[6], 0); // not ready yet (awaiting first CAN frame)
+        assert_eq!(snap_pre[14], 2); // n_connectors = 2
+        assert_eq!(&snap_pre[16..18], &[5, 2]);
+        assert_eq!(u32::from_le_bytes(snap_pre[24..28].try_into().unwrap()), 0);
+
+        let tel = EvTelemetry {
+            soc_pct: Some(72.5),
+            range_km: Some(340),
+            low_soc_warn: Some(false),
+            charging: Some(true),
+            dc_charging: true,
+            ..Default::default()
+        };
+        let snap_live = build_aa_ev_snapshot_bytes(&eu, &tel, None, None, 7);
+        assert!(snap_live.len() > 32);
+        assert_eq!(snap_live[6], AA_EV_FLAG_READY | AA_EV_FLAG_CHARGING);
+        assert_eq!(snap_live[7], 72); // floored to speedometer 72%
+        assert_eq!(u32::from_le_bytes(snap_live[8..12].try_into().unwrap()), 7);
+        assert_eq!(u16::from_le_bytes(snap_live[12..14].try_into().unwrap()), 340);
+        let mlen = u32::from_le_bytes(snap_live[24..28].try_into().unwrap()) as usize;
+        assert_eq!(32 + mlen, snap_live.len());
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

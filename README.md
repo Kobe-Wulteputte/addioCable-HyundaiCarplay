@@ -50,7 +50,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
-| **Apple Maps EV Routing** | **Working (new)** | Automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from SocketCAN (`can0`/`can1`; 77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
+| **Apple Maps & Google Maps EV Routing** | **Working (new)** | **CarPlay (Apple Maps)** & **Android Auto (Google Maps)**: automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from SocketCAN (`can0`/`can1`; 77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
@@ -188,7 +188,7 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 
 1. **Important if your iPhone was already paired before updating:** iOS caches a CarPlay car's EV capability when first paired. If your iPhone auto-connected from an older pairing and **Apple Maps** shows no arrival SoC or `Vehicles` menu, go to **iPhone Settings -> General -> CarPlay -> your car -> Forget This Car**, reconnect CarPlay once, and tap **Connect / Set Up** on the Apple Maps EV Routing prompt *(also remove any old `(null)` / `0%` vehicle card under **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle** if you tested `v1.1.0`)*.
 2. Once CarPlay is connected, open **Apple Maps** on your iPhone -> tap your **profile picture / initials -> Vehicles -> Connect** and choose your preferred charging networks *(if `Vehicles` doesn't appear right away after re-pairing, restart the car screen once using the tiny pinhole button)*.
-3. **Apple Maps only (iOS restriction):** On iOS CarPlay, Apple restricts the iAP2 EV Routing protocol (`0xA101`) exclusively to **Apple Maps** — Google Maps and Waze on iPhone cannot read CarPlay EV battery telemetry on any vehicle.
+3. **Platform note:** On **iPhone (CarPlay)**, iOS restricts the iAP2 EV Routing protocol (`0xA101`) exclusively to **Apple Maps** (Google Maps and Waze on iOS cannot read CarPlay EV battery telemetry on any car). On **Android (Wireless or Wired Android Auto)**, **Google Maps EV Routing** (live battery %, arrival SoC forecast, and automatic DC fast-charging stop planning) works automatically out of the box!
 4. Defaults are automatic (`77.4 kWh` + CCS2/Type 2 on IONIQ 6/5 & EV6; `49.0 kWh` + CCS2/Type 2 on Inster). To customize battery capacity or North American CCS1/NACS plugs, add `ev_battery_kwh=53.0` or `ev_plugs=Combo1:235000,J1772:10900` to `iap2/extra.conf` on the USB stick before installing (or `/rw_data/om/iap2_extra.conf` on the car).
 5. Note on charging indicators: Apple Maps' **Vehicles** list card on iPhone only displays battery `%` and *Last connected* (Apple's `VehicleBatteryView` has no charging bolt icon even on factory EV Routing vehicles); iOS uses the live charging & connector status during active EV charging-stop navigation (target-charge progress) and Siri battery queries.
 </details>
@@ -288,6 +288,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `sniff-on` / `sniff-off` | Yes | Toggle 15-minute UDP pcap capture on `wlan0` at boot (off by default) |
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline (default: on) |
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
+| `ht40-on` / `vht80-on` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on `.EUR.` units to avoid `5795–5815 MHz` DSRC toll interference) or 80 MHz `VHT80` |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
 See [usb-control/README.md](usb-control/README.md) for details.

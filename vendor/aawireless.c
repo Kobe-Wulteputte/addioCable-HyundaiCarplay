@@ -39,6 +39,16 @@
 #define AAW_SOCK_PATH   CPAAC_RUNDIR "/aa_spp.sock"
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
+#define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
+#define AAW_EV_DISABLED_FILE CPAAC_RUNDIR "/aa.ev_disabled"
+#define AAW_EV_BIN_FILE      CPAAC_RUNDIR "/aa_ev.bin"
+
+#define AA_EV_MAGIC            0x41414556u
+#define AA_EV_VERSION          1u
+#define AA_EV_FLAG_READY       0x01u
+#define AA_EV_FLAG_LOW_BATTERY 0x02u
+#define AA_EV_FLAG_CHARGING    0x04u
+#define AA_EV_MAX_MODEL_LEN    4096u
 
 #define AAW_BUF_SIZE    4096
 
@@ -47,9 +57,11 @@
 #define AA_DEV_TYPE_WIFI  1
 #define AA_DEV_TYPE_NONE  2
 
-/* ---- Global state for QTimer / TCP / VideoSink interposers ---- */
+/* ---- Global state for QTimer / TCP / VideoSink / EV Sensor interposers ---- */
 static int g_aaw_want_capture = 0;
 static int g_aaw_hooks_active = 0;
+static int g_aa_ev_exe_ok = 0;
+static int g_aa_ev_active_fast = 0;
 static int g_aa_tcp_fd = -1;
 static uint64_t g_aa_tcp_accept_gen = 0;
 static uint64_t g_aa_tcp_accept_ms = 0;
@@ -836,6 +848,698 @@ unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsi
 	return fn(aa_main, next_chan_id);
 }
 
+/* ---- Clean-room Android Auto Google Maps EV Routing (GAL SensorSource 6 / 23 / 25) ----
+ * Stock libreceiver-lib.so validates SensorType only up to 22 (TOLL_CARD), dropping SensorRequest
+ * (0x8001) for 23 (VEHICLE_ENERGY_MODEL) and 25 (RAW_VEHICLE_ENERGY_MODEL). We interpose:
+ *   1. MessageRouter::queueOutgoing: rewrites ServiceDiscoveryResponse (ch=0, msg=0x0006) to
+ *      advertise Sensor(6), Sensor(23), Sensor(25), supported_fuel_types = ELECTRIC (10), and
+ *      supported_ev_connector_types; piggybacks periodic 0x8003 SensorBatch updates on GAL's own
+ *      thread whenever the phone has subscribed and live SocketCAN EV telemetry is ready.
+ *   2. SensorSource::routeMessage: handles SensorRequest (0x8001) for types 6, 23, and 25,
+ *      answers with SensorStartResponse (0x8002, STATUS_SUCCESS=0), and pushes an immediate
+ *      0x8003 SensorBatch from /run/iap2bt/aa_ev.bin (written atomically by iap2bt). */
+
+typedef struct {
+	uint32_t magic;
+	uint16_t version;
+	uint8_t  flags;
+	uint8_t  soc_pct;
+	uint32_t seq;
+	uint16_t range_km;
+	uint8_t  n_connectors;
+	uint8_t  _reserved;
+	uint8_t  connectors[8];
+	uint32_t model_len;
+	uint32_t _pad;
+} AaEvSnapshotHdr;
+_Static_assert(sizeof(AaEvSnapshotHdr) == 32, "AaEvSnapshotHdr ABI size");
+
+typedef void (*QueueOutgoingFn)(void *router, uint8_t ch, void *buf, size_t len);
+typedef int  (*SensorRouteMsgFn)(void *self, uint8_t ch, uint16_t msg_id, const void *io_sp);
+
+typedef struct {
+	void           *router;
+	void           *sensor_self;
+	uint8_t         sensor_ch;
+	int             active;
+	int             sub_6;
+	int             sub_23;
+	int             sub_25;
+	int64_t         period_ms;
+	double          last_file_check_ms;
+	double          last_push_ms;
+	uint32_t        last_pushed_seq;
+	uint64_t        sent_batches;
+	int             have_hdr;
+	AaEvSnapshotHdr hdr;
+	uint8_t         model[AA_EV_MAX_MODEL_LEN];
+} AaEvState;
+
+static pthread_mutex_t g_aa_ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static AaEvState g_aa_ev;
+static uintptr_t g_ev_reentry_tid = 0;
+
+static QueueOutgoingFn real_queue_outgoing_fn(void)
+{
+	static QueueOutgoingFn real = NULL;
+	QueueOutgoingFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (QueueOutgoingFn)dlsym(RTLD_NEXT, "_ZN13MessageRouter13queueOutgoingEhPvm");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+/* Check AppProjection's own /proc/self/cmdline for AppLauncher's -et:<N> ecoType flag:
+ * -et:8 = pure Battery EV; -et:0 = ICE, -et:16 = PHEV, -et:24 = HEV. */
+static int aa_self_is_non_ev(void)
+{
+	static int cached = 0; /* 0 = unknown, 1 = EV, 2 = non-EV */
+	int st = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (st != 0) return (st == 2);
+
+	int res = 1;
+	int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		char buf[2048];
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			ssize_t i = 0;
+			while (i < n) {
+				const char *arg = buf + i;
+				size_t alen = strlen(arg);
+				if (strncmp(arg, "-et:", 4) == 0 && arg[4] != '\0') {
+					char *endp = NULL;
+					long code = strtol(arg + 4, &endp, 10);
+					if (endp && *endp == '\0') {
+						res = (code == 8) ? 1 : 2;
+						break;
+					}
+				}
+				i += (ssize_t)alen + 1;
+			}
+		}
+	}
+	__atomic_store_n(&cached, res, __ATOMIC_RELEASE);
+	return (res == 2);
+}
+
+static int aa_ev_enabled(void)
+{
+	if (!__atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE)) return 0;
+	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
+	if (access(AAW_NO_EV_FLAG, F_OK) == 0) return 0;
+	if (access(AAW_EV_DISABLED_FILE, F_OK) == 0) return 0;
+	if (access(AAW_EV_BIN_FILE, F_OK) == 0) return 1;
+	return !aa_self_is_non_ev();
+}
+
+/* Refresh cached /run/iap2bt/aa_ev.bin using lseek+pread (never fstat() on glibc 2.25). */
+static void aa_ev_refresh_locked(double now_ms, int force)
+{
+	if (!force && g_aa_ev.last_file_check_ms > 0.0 &&
+	    (now_ms - g_aa_ev.last_file_check_ms) < 1000.0) {
+		return;
+	}
+	g_aa_ev.last_file_check_ms = now_ms;
+
+	int fd = open(AAW_EV_BIN_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;
+
+	off_t fsize = lseek(fd, 0, SEEK_END);
+	if (fsize < (off_t)sizeof(AaEvSnapshotHdr) ||
+	    fsize > (off_t)(sizeof(AaEvSnapshotHdr) + AA_EV_MAX_MODEL_LEN)) {
+		close(fd);
+		return;
+	}
+
+	AaEvSnapshotHdr hdr;
+	if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+	    hdr.magic != AA_EV_MAGIC ||
+	    hdr.version != AA_EV_VERSION ||
+	    hdr.model_len > AA_EV_MAX_MODEL_LEN ||
+	    sizeof(AaEvSnapshotHdr) + (size_t)hdr.model_len > (size_t)fsize) {
+		close(fd);
+		return;
+	}
+
+	if (!g_aa_ev.have_hdr || hdr.seq != g_aa_ev.hdr.seq) {
+		if (hdr.model_len > 0) {
+			ssize_t nr = pread(fd, g_aa_ev.model, hdr.model_len, (off_t)sizeof(AaEvSnapshotHdr));
+			if (nr != (ssize_t)hdr.model_len) {
+				close(fd);
+				return;
+			}
+		}
+		g_aa_ev.hdr = hdr;
+		g_aa_ev.have_hdr = 1;
+	}
+	close(fd);
+}
+
+/* ---- Minimal bounds-checked Protobuf wire reader/writer ---- */
+typedef struct {
+	uint8_t *data;
+	size_t   len;
+	size_t   cap;
+	int      oom;
+} PbBuf;
+
+static void pb_buf_init(PbBuf *b)
+{
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+	b->oom = 0;
+}
+
+static void pb_buf_free(PbBuf *b)
+{
+	free(b->data);
+	b->data = NULL;
+	b->len = b->cap = 0;
+}
+
+static void pb_buf_put(PbBuf *b, const uint8_t *src, size_t n)
+{
+	if (b->oom || n == 0) return;
+	if (b->len + n > b->cap) {
+		size_t ncap = b->cap ? b->cap * 2 : 256;
+		while (ncap < b->len + n) ncap *= 2;
+		uint8_t *p = (uint8_t *)realloc(b->data, ncap);
+		if (!p) {
+			b->oom = 1;
+			return;
+		}
+		b->data = p;
+		b->cap = ncap;
+	}
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void pb_buf_varint(PbBuf *b, uint64_t v)
+{
+	uint8_t tmp[10];
+	size_t n = 0;
+	while (v >= 0x80) {
+		tmp[n++] = (uint8_t)(v | 0x80u);
+		v >>= 7;
+	}
+	tmp[n++] = (uint8_t)v;
+	pb_buf_put(b, tmp, n);
+}
+
+static void pb_buf_tag(PbBuf *b, uint32_t field, uint8_t wt)
+{
+	pb_buf_varint(b, ((uint64_t)field << 3) | (uint64_t)wt);
+}
+
+static void pb_buf_bytes(PbBuf *b, uint32_t field, const uint8_t *payload, size_t plen)
+{
+	pb_buf_tag(b, field, 2);
+	pb_buf_varint(b, (uint64_t)plen);
+	pb_buf_put(b, payload, plen);
+}
+
+static int pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out)
+{
+	uint64_t val = 0;
+	unsigned shift = 0;
+	while (*pos < len && shift <= 63) {
+		uint8_t byte = buf[(*pos)++];
+		if (shift == 63 && byte > 1) return -1;
+		val |= ((uint64_t)(byte & 0x7Fu)) << shift;
+		if ((byte & 0x80u) == 0) {
+			*out = val;
+			return 0;
+		}
+		shift += 7;
+	}
+	return -1;
+}
+
+typedef struct {
+	uint32_t       field;
+	uint8_t        wt;
+	size_t         raw_off;
+	size_t         raw_len;
+	uint64_t       varint;
+	const uint8_t *bytes;
+	size_t         blen;
+} PbField;
+
+static int pb_next(const uint8_t *buf, size_t len, size_t *pos, PbField *f)
+{
+	if (*pos >= len) return 0;
+	size_t start = *pos;
+	uint64_t tag = 0;
+	if (pb_read_varint(buf, len, pos, &tag) != 0) return -1;
+	uint32_t field = (uint32_t)(tag >> 3);
+	uint8_t wt = (uint8_t)(tag & 0x07u);
+	if (field == 0) return -1;
+
+	memset(f, 0, sizeof(*f));
+	f->field = field;
+	f->wt = wt;
+	f->raw_off = start;
+
+	if (wt == 0) {
+		if (pb_read_varint(buf, len, pos, &f->varint) != 0) return -1;
+	} else if (wt == 1) {
+		if (*pos + 8 > len) return -1;
+		*pos += 8;
+	} else if (wt == 2) {
+		uint64_t bl = 0;
+		if (pb_read_varint(buf, len, pos, &bl) != 0 || bl > len - *pos) return -1;
+		f->bytes = buf + *pos;
+		f->blen = (size_t)bl;
+		*pos += (size_t)bl;
+	} else if (wt == 5) {
+		if (*pos + 4 > len) return -1;
+		*pos += 4;
+	} else {
+		return -1;
+	}
+	f->raw_len = *pos - start;
+	return 1;
+}
+
+static int aa_parse_sensor_entry_type(const uint8_t *buf, size_t len, uint32_t *out_type)
+{
+	size_t pos = 0;
+	PbField f;
+	int rc;
+	while ((rc = pb_next(buf, len, &pos, &f)) > 0) {
+		if (f.field == 1 && f.wt == 0) {
+			*out_type = (uint32_t)f.varint;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int aa_ev_rewrite_sdr(const uint8_t *in_proto, size_t in_len,
+			     const uint8_t *conns, size_t n_conns,
+			     int *out_sensor_ch, uint8_t **out_frame, size_t *out_frame_len)
+{
+	*out_sensor_ch = -1;
+	*out_frame = NULL;
+	*out_frame_len = 0;
+
+	PbBuf top;
+	pb_buf_init(&top);
+	static const uint8_t sdr_hdr[2] = { 0x00, 0x06 };
+	pb_buf_put(&top, sdr_hdr, 2);
+
+	size_t pos = 0;
+	PbField f;
+	int rc;
+	int found_sss = 0;
+
+	while ((rc = pb_next(in_proto, in_len, &pos, &f)) > 0) {
+		if (f.field != 1 || f.wt != 2) {
+			pb_buf_put(&top, in_proto + f.raw_off, f.raw_len);
+			continue;
+		}
+
+		/* Inspect Service submessage for field 1 (id) and field 2 (SensorSourceService) */
+		size_t spos = 0;
+		PbField sf;
+		int src;
+		int svc_id = -1;
+		int has_sss = 0;
+		while ((src = pb_next(f.bytes, f.blen, &spos, &sf)) > 0) {
+			if (sf.field == 1 && sf.wt == 0) svc_id = (int)sf.varint;
+			else if (sf.field == 2 && sf.wt == 2) has_sss = 1;
+		}
+		if (src < 0) {
+			pb_buf_free(&top);
+			return -1;
+		}
+		if (!has_sss || svc_id <= 0 || svc_id > 255) {
+			pb_buf_put(&top, in_proto + f.raw_off, f.raw_len);
+			continue;
+		}
+
+		found_sss = 1;
+		*out_sensor_ch = svc_id;
+
+		PbBuf svc_out;
+		pb_buf_init(&svc_out);
+		spos = 0;
+		while ((src = pb_next(f.bytes, f.blen, &spos, &sf)) > 0) {
+			if (sf.field != 2 || sf.wt != 2) {
+				pb_buf_put(&svc_out, f.bytes + sf.raw_off, sf.raw_len);
+				continue;
+			}
+
+			PbBuf sss_out;
+			pb_buf_init(&sss_out);
+			int had_6 = 0, had_23 = 0, had_25 = 0;
+			size_t ppos = 0;
+			PbField pf;
+			int prc;
+			while ((prc = pb_next(sf.bytes, sf.blen, &ppos, &pf)) > 0) {
+				if (pf.field == 3 || pf.field == 4) {
+					/* Replace existing fuel/connector lists cleanly below */
+					continue;
+				}
+				if (pf.field == 1 && pf.wt == 2) {
+					uint32_t st = 0;
+					if (aa_parse_sensor_entry_type(pf.bytes, pf.blen, &st) == 0) {
+						if (st == 6) had_6 = 1;
+						else if (st == 23) had_23 = 1;
+						else if (st == 25) had_25 = 1;
+					}
+				}
+				pb_buf_put(&sss_out, sf.bytes + pf.raw_off, pf.raw_len);
+			}
+			if (prc < 0) {
+				pb_buf_free(&sss_out);
+				pb_buf_free(&svc_out);
+				pb_buf_free(&top);
+				return -1;
+			}
+
+			if (!had_6) {
+				static const uint8_t s6[4] = { 0x0A, 0x02, 0x08, 0x06 };
+				pb_buf_put(&sss_out, s6, sizeof(s6));
+			}
+			if (!had_23) {
+				static const uint8_t s23[4] = { 0x0A, 0x02, 0x08, 0x17 };
+				pb_buf_put(&sss_out, s23, sizeof(s23));
+			}
+			if (!had_25) {
+				static const uint8_t s25[4] = { 0x0A, 0x02, 0x08, 0x19 };
+				pb_buf_put(&sss_out, s25, sizeof(s25));
+			}
+
+			/* Unpacked supported_fuel_types = FUEL_TYPE_ELECTRIC (10) */
+			static const uint8_t fuel_ev[2] = { 0x18, 0x0A };
+			pb_buf_put(&sss_out, fuel_ev, sizeof(fuel_ev));
+
+			/* Unpacked supported_ev_connector_types */
+			for (size_t i = 0; i < n_conns; i++) {
+				if (conns[i] == 0) continue;
+				uint8_t cev[2] = { 0x20, conns[i] };
+				pb_buf_put(&sss_out, cev, sizeof(cev));
+			}
+
+			pb_buf_bytes(&svc_out, 2, sss_out.data, sss_out.len);
+			pb_buf_free(&sss_out);
+		}
+		pb_buf_bytes(&top, 1, svc_out.data, svc_out.len);
+		pb_buf_free(&svc_out);
+	}
+
+	if (rc < 0 || !found_sss || top.oom) {
+		pb_buf_free(&top);
+		return -1;
+	}
+
+	*out_frame = top.data;
+	*out_frame_len = top.len;
+	return 0;
+}
+
+static uint8_t *aa_ev_build_batch_locked(size_t *out_len)
+{
+	*out_len = 0;
+	if (!g_aa_ev.have_hdr ||
+	    !(g_aa_ev.hdr.flags & AA_EV_FLAG_READY) ||
+	    g_aa_ev.hdr.model_len == 0) {
+		return NULL;
+	}
+	if (!g_aa_ev.sub_6 && !g_aa_ev.sub_23 && !g_aa_ev.sub_25) {
+		return NULL;
+	}
+
+	PbBuf batch;
+	pb_buf_init(&batch);
+	static const uint8_t hdr_8003[2] = { 0x80, 0x03 };
+	pb_buf_put(&batch, hdr_8003, 2);
+
+	if (g_aa_ev.sub_6) {
+		PbBuf fl;
+		pb_buf_init(&fl);
+		pb_buf_tag(&fl, 1, 0);
+		pb_buf_varint(&fl, (uint64_t)g_aa_ev.hdr.soc_pct);
+		if (g_aa_ev.hdr.range_km > 0) {
+			pb_buf_tag(&fl, 2, 0);
+			pb_buf_varint(&fl, (uint64_t)g_aa_ev.hdr.range_km);
+		}
+		pb_buf_tag(&fl, 3, 0);
+		pb_buf_varint(&fl, (g_aa_ev.hdr.flags & AA_EV_FLAG_LOW_BATTERY) ? 1u : 0u);
+		pb_buf_bytes(&batch, 6, fl.data, fl.len);
+		pb_buf_free(&fl);
+	}
+	if (g_aa_ev.sub_23) {
+		pb_buf_bytes(&batch, 23, g_aa_ev.model, g_aa_ev.hdr.model_len);
+	}
+	if (g_aa_ev.sub_25) {
+		PbBuf raw;
+		pb_buf_init(&raw);
+		pb_buf_bytes(&raw, 1, g_aa_ev.model, g_aa_ev.hdr.model_len);
+		pb_buf_bytes(&batch, 25, raw.data, raw.len);
+		pb_buf_free(&raw);
+	}
+
+	if (batch.oom || batch.len <= 2) {
+		pb_buf_free(&batch);
+		return NULL;
+	}
+	*out_len = batch.len;
+	return batch.data;
+}
+
+__attribute__((visibility("default")))
+void _ZN13MessageRouter13queueOutgoingEhPvm(void *router, uint8_t ch, void *buf, size_t len)
+{
+	QueueOutgoingFn fn = real_queue_outgoing_fn();
+	if (!fn) return;
+	uintptr_t self_tid = (uintptr_t)pthread_self();
+	if (self_tid != 0 && __atomic_load_n(&g_ev_reentry_tid, __ATOMIC_ACQUIRE) == self_tid) {
+		fn(router, ch, buf, len);
+		return;
+	}
+
+	if (ch == 0 && buf != NULL && len >= 4) {
+		const uint8_t *u8 = (const uint8_t *)buf;
+		if (u8[0] == 0x00 && u8[1] == 0x06) {
+			if (!aa_ev_enabled()) {
+				__atomic_store_n(&g_aa_ev_active_fast, 0, __ATOMIC_RELEASE);
+				fn(router, ch, buf, len);
+				return;
+			}
+
+			double now_ms = aaw_mono_ms();
+			uint8_t conns[8] = { 5, 2, 0, 0, 0, 0, 0, 0 }; /* CCS2 + Type 2 fallback */
+			size_t n_conns = 2;
+			int sensor_ch = -1;
+			uint8_t *rewritten = NULL;
+			size_t rewritten_len = 0;
+
+			pthread_mutex_lock(&g_aa_ev_mu);
+			aa_ev_refresh_locked(now_ms, 1);
+			if (g_aa_ev.have_hdr && g_aa_ev.hdr.n_connectors > 0 && g_aa_ev.hdr.n_connectors <= 8) {
+				n_conns = g_aa_ev.hdr.n_connectors;
+				memcpy(conns, g_aa_ev.hdr.connectors, n_conns);
+			}
+			if (aa_ev_rewrite_sdr(u8 + 2, len - 2, conns, n_conns,
+					      &sensor_ch, &rewritten, &rewritten_len) == 0 &&
+			    rewritten != NULL && sensor_ch > 0) {
+				g_aa_ev.router = router;
+				g_aa_ev.sensor_self = NULL;
+				g_aa_ev.sensor_ch = (uint8_t)sensor_ch;
+				g_aa_ev.active = 1;
+				g_aa_ev.sub_6 = 0;
+				g_aa_ev.sub_23 = 0;
+				g_aa_ev.sub_25 = 0;
+				g_aa_ev.period_ms = 5000;
+				g_aa_ev.last_push_ms = 0.0;
+				g_aa_ev.last_pushed_seq = 0;
+				g_aa_ev.sent_batches = 0;
+				__atomic_store_n(&g_aa_ev_active_fast, 1, __ATOMIC_RELEASE);
+			} else {
+				free(rewritten);
+				rewritten = NULL;
+			}
+			pthread_mutex_unlock(&g_aa_ev_mu);
+
+			if (rewritten != NULL) {
+				cpaac_log_ext("aaw-ev: advertised EV SensorSource in ServiceDiscoveryResponse (ch=%d, fuel=ELECTRIC, connectors=%zu, %zu->%zu B)",
+					      sensor_ch, n_conns, len, rewritten_len);
+				__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+				fn(router, 0, rewritten, rewritten_len);
+				__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+				free(rewritten);
+				return;
+			}
+		}
+	}
+
+	fn(router, ch, buf, len);
+
+	/* Piggyback periodic 0x8003 SensorBatch updates on GAL's own MessageRouter thread */
+	if (ch != 0 && __atomic_load_n(&g_aa_ev_active_fast, __ATOMIC_ACQUIRE) && aa_ev_enabled()) {
+		uint8_t *batch = NULL;
+		size_t batch_len = 0;
+		uint8_t send_ch = 0;
+		uint8_t log_soc = 0;
+		uint16_t log_range = 0;
+		uint64_t log_cnt = 0;
+
+		pthread_mutex_lock(&g_aa_ev_mu);
+		if (g_aa_ev.active && router == g_aa_ev.router && g_aa_ev.sensor_ch > 0 &&
+		    (g_aa_ev.sub_6 || g_aa_ev.sub_23 || g_aa_ev.sub_25)) {
+			int ch_open = 1;
+			if (g_aa_ev.sensor_self != NULL) {
+				ch_open = (*(const uint8_t *)((const char *)g_aa_ev.sensor_self + 0x08) != 0);
+			}
+			if (ch_open) {
+				double now_ms = aaw_mono_ms();
+				aa_ev_refresh_locked(now_ms, 0);
+				if (g_aa_ev.have_hdr && (g_aa_ev.hdr.flags & AA_EV_FLAG_READY) &&
+				    g_aa_ev.hdr.model_len > 0) {
+					double gap = (g_aa_ev.hdr.seq != g_aa_ev.last_pushed_seq)
+						? 1000.0
+						: (double)g_aa_ev.period_ms;
+					if (g_aa_ev.last_push_ms <= 0.0 ||
+					    (now_ms - g_aa_ev.last_push_ms) >= gap) {
+						batch = aa_ev_build_batch_locked(&batch_len);
+						if (batch != NULL) {
+							send_ch = g_aa_ev.sensor_ch;
+							g_aa_ev.last_push_ms = now_ms;
+							g_aa_ev.last_pushed_seq = g_aa_ev.hdr.seq;
+							log_cnt = ++g_aa_ev.sent_batches;
+							log_soc = g_aa_ev.hdr.soc_pct;
+							log_range = g_aa_ev.hdr.range_km;
+						}
+					}
+				}
+			}
+		}
+		pthread_mutex_unlock(&g_aa_ev_mu);
+
+		if (batch != NULL) {
+			__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+			fn(router, send_ch, batch, batch_len);
+			__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+			free(batch);
+			if (log_cnt <= 3 || (log_cnt % 60) == 0) {
+				cpaac_log_ext("aaw-ev: sent SensorBatch #%llu (%zu B, soc=%u%%, range=%u km) on ch=%u",
+					      (unsigned long long)log_cnt, batch_len,
+					      (unsigned)log_soc, (unsigned)log_range, (unsigned)send_ch);
+			}
+		}
+	}
+}
+
+__attribute__((visibility("default")))
+int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
+	void *self, uint8_t ch, uint16_t msg_id, const void *io_sp)
+{
+	static SensorRouteMsgFn real = NULL;
+	SensorRouteMsgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SensorRouteMsgFn)dlsym(RTLD_NEXT,
+			"_ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+
+	if (msg_id == 0x8001 && self != NULL && io_sp != NULL &&
+	    __atomic_load_n(&g_aa_ev_active_fast, __ATOMIC_ACQUIRE) && aa_ev_enabled()) {
+		const void *iob = *(void * const *)((const char *)io_sp + 0x08);
+		if (iob != NULL) {
+			const uint8_t *base = *(const uint8_t * const *)iob;
+			size_t start = *(const size_t *)((const char *)iob + 0x10);
+			size_t end   = *(const size_t *)((const char *)iob + 0x18);
+			if (base != NULL && end >= start + 2 && (end - start) <= 65536) {
+				const uint8_t *proto = base + start + 2;
+				size_t plen = (end - start) - 2;
+				size_t pos = 0;
+				PbField f;
+				int rc;
+				uint32_t req_type = 0;
+				int64_t req_period = -1;
+				int got_type = 0;
+				while ((rc = pb_next(proto, plen, &pos, &f)) > 0) {
+					if (f.field == 1 && f.wt == 0) {
+						req_type = (uint32_t)f.varint;
+						got_type = 1;
+					} else if (f.field == 2 && f.wt == 0) {
+						req_period = (int64_t)f.varint;
+					}
+				}
+				if (rc >= 0 && got_type &&
+				    (req_type == 6 || req_type == 23 || req_type == 25)) {
+					uint8_t opened  = *(const uint8_t *)((const char *)self + 0x08);
+					uint8_t self_ch = *(const uint8_t *)((const char *)self + 0x09);
+					void   *router  = *(void * const *)((const char *)self + 0x10);
+					uint8_t send_ch = (self_ch != 0) ? self_ch : ch;
+					uint8_t *init_batch = NULL;
+					size_t init_len = 0;
+					uint8_t log_soc = 0;
+					uint16_t log_range = 0;
+
+					pthread_mutex_lock(&g_aa_ev_mu);
+					g_aa_ev.sensor_self = self;
+					if (router != NULL) g_aa_ev.router = router;
+					if (send_ch != 0) g_aa_ev.sensor_ch = send_ch;
+					else send_ch = g_aa_ev.sensor_ch;
+
+					if (req_type == 6) g_aa_ev.sub_6 = 1;
+					else if (req_type == 23) g_aa_ev.sub_23 = 1;
+					else if (req_type == 25) g_aa_ev.sub_25 = 1;
+
+					if (req_period >= 1000 && req_period <= 10000) {
+						g_aa_ev.period_ms = req_period;
+					} else if (req_period > 10000) {
+						g_aa_ev.period_ms = 10000;
+					}
+
+					double now_ms = aaw_mono_ms();
+					aa_ev_refresh_locked(now_ms, 1);
+					if (opened && router != NULL && send_ch != 0) {
+						init_batch = aa_ev_build_batch_locked(&init_len);
+						if (init_batch != NULL) {
+							g_aa_ev.last_push_ms = now_ms;
+							g_aa_ev.last_pushed_seq = g_aa_ev.hdr.seq;
+							g_aa_ev.sent_batches++;
+							log_soc = g_aa_ev.hdr.soc_pct;
+							log_range = g_aa_ev.hdr.range_km;
+						}
+					}
+					pthread_mutex_unlock(&g_aa_ev_mu);
+
+					QueueOutgoingFn qfn = real_queue_outgoing_fn();
+					if (qfn && router != NULL && send_ch != 0) {
+						uint8_t ok_resp[4] = { 0x80, 0x02, 0x08, 0x00 };
+						uintptr_t stid = (uintptr_t)pthread_self();
+						__atomic_store_n(&g_ev_reentry_tid, stid, __ATOMIC_RELEASE);
+						qfn(router, send_ch, ok_resp, sizeof(ok_resp));
+						if (init_batch != NULL) {
+							qfn(router, send_ch, init_batch, init_len);
+						}
+						__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+					}
+					free(init_batch);
+					cpaac_log_ext("aaw-ev: subscribed SensorRequest(type=%u, period=%lld ms) on ch=%u -> STATUS_SUCCESS (init_batch=%zu B, soc=%u%%, range=%u km)",
+						      (unsigned)req_type, (long long)req_period, (unsigned)send_ch,
+						      init_len, (unsigned)log_soc, (unsigned)log_range);
+					return 0;
+				}
+			}
+		}
+	}
+
+	return fn(self, ch, msg_id, io_sp);
+}
+
 /* ---- Qt5 QTimer::QTimer(QObject *parent) interposer ---- */
 __attribute__((visibility("default")))
 void _ZN6QTimerC1EP7QObject(void *timer_this, void *parent)
@@ -1324,6 +2028,8 @@ void aaw_init(const char *exe)
 		cpaac_log_ext("aaw: disabled by aa.off");
 		return;
 	}
+
+	__atomic_store_n(&g_aa_ev_exe_ok, 1, __ATOMIC_RELEASE);
 
 	char mode[32] = "";
 	if (read_small_file(AAW_MODE_FILE, mode, sizeof(mode)) != 0) return;

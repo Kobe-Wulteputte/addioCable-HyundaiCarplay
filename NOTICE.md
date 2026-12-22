@@ -11,6 +11,10 @@
 - **cohaolain/ndg** — https://github.com/cohaolain/ndg: Hyundai Inster (`2D` classic) cluster CAN
   frame documentation (`0x115`, `0x123`, `0x1E7`, ISO-TP `0x49B`) used as reference for the `2d`
   profile in `third_party/ioniq5-mods/iap2-bridge/src/hud.rs`.
+- **Open Android Auto** — https://github.com/mrmees/open-android-auto (GPL-3.0-or-later):
+  Android Auto sensor channel (`SensorSourceService`, `SensorRequest`, `SensorBatch`,
+  `FuelType`, `EVConnectorType`) protocol message definitions used as a clean-room reference for
+  Android Auto EV telemetry in `vendor/aawireless.c` and `third_party/ioniq5-mods/iap2-bridge/src/ev.rs`.
 - **Apple CarPlay / AirPlay frameworks** referenced in the documentation are the car's own vendor
   files; they are not redistributed in this repository.
 

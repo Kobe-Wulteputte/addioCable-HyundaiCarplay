@@ -208,7 +208,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -604,7 +604,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 			log "deployed collect_logs.sh (from scripts/)"
 		fi
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -619,6 +619,10 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	done
 	if [ -f "$usb_root/sniff-on" ]; then : > /rw_data/om/iap2/sniff; open_smack /rw_data/om/iap2/sniff; rm -f /rw_data/om/iap2/nosniff; mv "$usb_root/sniff-on" "$usb_root/sniff-on.done"; log "sniff-on with deploy"; fi
 	if [ -f "$usb_root/sniff-off" ]; then rm -f /rw_data/om/iap2/sniff; : > /rw_data/om/iap2/nosniff; open_smack /rw_data/om/iap2/nosniff; mv "$usb_root/sniff-off" "$usb_root/sniff-off.done"; log "sniff-off with deploy"; fi
+	if has_marker ht40-on; then rm -f /rw_data/om/iap2/vht80; : > /rw_data/om/iap2/ht40; open_smack /rw_data/om/iap2/ht40; consume_marker ht40-on; log "ht40-on with deploy (5 GHz 40 MHz ch 149+153)"; fi
+	if has_marker ht40-off; then rm -f /rw_data/om/iap2/ht40; consume_marker ht40-off; log "ht40-off with deploy"; fi
+	if has_marker vht80-on; then rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80; consume_marker vht80-on; log "vht80-on with deploy (5 GHz 80 MHz ch 149/80)"; fi
+	if has_marker vht80-off; then rm -f /rw_data/om/iap2/vht80; consume_marker vht80-off; log "vht80-off with deploy"; fi
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
 	if [ -f "$usb_root/wireless" ]; then rm -f /rw_data/om/iap2/wiredboot; mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null; log "wiredboot flag removed (deploy)"; fi
 	if [ -f "$usb_root/display-stock" ]; then rm -f /rw_data/om/iap2/display.conf; : > /rw_data/om/iap2/display_stock; open_smack /rw_data/om/iap2/display_stock; mv "$usb_root/display-stock" "$usb_root/display-stock.done" 2>/dev/null; log "display-stock flag set (deploy)"; fi
@@ -771,6 +775,34 @@ if [ -f "$usb_root/chanim-on" ]; then
 	rm -f /rw_data/om/iap2/chanim_off
 	mv "$usb_root/chanim-on" "$usb_root/chanim-on.done" 2>/dev/null
 	log "chanim-on: CIM restored to firmware default - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker ht40-on; then
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/vht80; : > /rw_data/om/iap2/ht40; open_smack /rw_data/om/iap2/ht40
+	consume_marker ht40-on
+	log "ht40-on: 5 GHz AP pinned to 40 MHz HT40 (ch 149+153, clear of 5.8 GHz DSRC) - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker ht40-off; then
+	rm -f /rw_data/om/iap2/ht40
+	consume_marker ht40-off
+	log "ht40-off: cleared explicit HT40 pin - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker vht80-on; then
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80
+	consume_marker vht80-on
+	log "vht80-on: 5 GHz AP pinned to 80 MHz VHT80 (ch 149/80) - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker vht80-off; then
+	rm -f /rw_data/om/iap2/vht80
+	consume_marker vht80-off
+	log "vht80-off: cleared explicit VHT80 pin - rebooting"
 	reboot_hu; exit 0
 fi
 

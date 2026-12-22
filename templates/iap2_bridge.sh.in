@@ -316,11 +316,23 @@ conf_24(){
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
 no_vht_wanted(){ [ -f "$OM/iap2/no_vht" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done; return 1; }
+# On European (.EUR.) head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
+# CEN DSRC 2W road-toll beacon band (ch 161), causing periodic AMPDU puncturing and 3-5 s Wi-Fi
+# stalls under motorway/city toll gantries. Default .EUR. units (or explicit ht40 marker) to 40 MHz
+# HT40 (ch 149+153 = 5735-5775 MHz, 20 MHz clear of DSRC) unless vht80 is explicitly requested.
+ht40_only_wanted(){
+  [ -f "$OM/iap2/vht80" ] && return 1
+  for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
+  [ -f "$OM/iap2/ht40" ] && return 0
+  for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 0; done
+  grep -q '\.EUR\.' /etc/version.txt 2>/dev/null && return 0
+  return 1
+}
 conf_5(){
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
-      echo "p2p_go_vht=1"
+      ht40_only_wanted || echo "p2p_go_vht=1"
     fi
     sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
@@ -805,7 +817,13 @@ EOF
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
 # the HU's own Bluetooth MAC (VBTConfig.json, as iap2bt reads it). Stick file iap2_noids skips it.
 write_ids(){
-  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R/cpaac.altopus48" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R/cpaac.altopus48" "$R/aa.no_ev" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  if [ -f "$OM/iap2/no_aa_ev" ]; then
+    : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null
+    L "Android Auto EV energy model: off ($OM/iap2/no_aa_ev)"
+  else
+    for m in $(usb_mounts); do [ -f "$m/iap2_no_aa_ev" ] && { : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null; L "Android Auto EV energy model: off ($m/iap2_no_aa_ev)"; }; done
+  fi
   # Opus on the microphone entries at 16/24 kHz only: the car's echo canceller has no 48 kHz tuning
   # (run 32: 48 kHz call, ECNR off, the far end heard itself); stick iap2_opus48 offers 48 kHz too
   for m in $(usb_mounts); do [ -f "$m/iap2_opus48" ] && { : > "$R/cpaac.opus48"; chmod 644 "$R/cpaac.opus48"; chsmack -a '*' "$R/cpaac.opus48" 2>/dev/null; L "Opus 48 kHz offered for calls/Siri ($m/iap2_opus48) - no echo cancelling"; }; done
@@ -1192,8 +1210,14 @@ ap_up_saved(){
   [ -s "$BOOTAP" ] || return 1
   if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then c=$R/5g-wpa_ap.conf; else c=$R/wpa_ap.conf; fi
   cp "$BOOTAP" "$c"
-  if [ "$c" = "$R/5g-wpa_ap.conf" ] && ! no_vht_wanted && ! grep -q '^p2p_go_vht=1' "$c"; then
-    { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.vht" && mv -f "$c.vht" "$c"
+  if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
+    if no_vht_wanted; then
+      sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"
+    elif ht40_only_wanted; then
+      { echo "p2p_go_ht40=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
+    elif ! grep -q '^p2p_go_vht=1' "$c"; then
+      { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
+    fi
   fi
   echo "$c" > "$R/ap_conf"
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done

@@ -1198,6 +1198,13 @@ async fn run(mut c: conf::Conf) {
         if c.ev_soc.or(live).is_some() {
             vehicle.push_status(&st);
         }
+        ev::write_aa_ev_snapshot(
+            ev::AA_EV_BIN_PATH,
+            &ev_profile,
+            &init_tel,
+            c.ev_soc,
+            c.ev_range,
+        );
         tokio::spawn(ev::follow_live(
             vehicle.clone(),
             ev_profile.clone(),
@@ -1207,6 +1214,7 @@ async fn run(mut c: conf::Conf) {
             c.ev_range,
         ));
     } else {
+        ev::clear_aa_ev_snapshot(ev::AA_EV_BIN_PATH);
         log!("ev: EV routing off (ev=0)");
     }
     let feed = |on: bool| if on { vehicle.feed() } else { VehicleFeed::quiet() };
