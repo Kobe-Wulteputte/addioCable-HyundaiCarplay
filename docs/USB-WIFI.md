@@ -36,6 +36,25 @@ software off. Wait about 90 seconds. Check `EV6-BIND.log` for
 also follow a refusal. `ListenSPP=true` is a capability check only. Device
 and serial-port methods can be absent until a phone connects.
 
+### vbtd-63 receive-tap patch (standalone, no NDG)
+
+The tested `vbtd-51` SPP receive-tap patch is also built for the EV6's
+`vbtd-63` daemon (260128 rootfs, stock sha `c56b68fd…`, patched sha
+`d5f69219…`). All patch points were resolved from the binary's own dynamic
+symbol table and confirmed by disassembly; `VBTSppReceivedDataCfm` is 853
+bytes in both daemons, so the cave layout is identical. The profile ships in
+every bundle (`build/iap2-bridge/vbtd_patch_vbtd63.inc`).
+
+On a standalone EV6 (active `vbtd-63`, supported USB adapter, **no** running
+NDG provider) `preflight.sh` verifies the stock `vbtd-63` hash and reports
+`bluetooth: vbtd-63 patch`. The payload then does **not** stage `ndg63.sh`, so
+the bridge runs the same patch path as `vbtd-51`: `patch_vbtd` installs the
+patched daemon at `/tmp/vbtd`, restarts it, and `iap2bt` reads the RX/TX FIFOs
+with Android Auto routed to the receiver socket. Teardown restores
+`/tmp/vbtd -> /app/bin/vbtd-63`. If a ready NDG provider **is** present,
+preflight still prefers the NDG path below. End-to-end projection on `vbtd-63`
+is build- and emulation-verified only; it still needs vehicle validation.
+
 ### NDG Bluetooth transport (experimental)
 
 The 260128 profile uses the [NDG fingerprint](https://github.com/arvkmr/ndg/blob/479a5733e4376e5e0c899fab3dcdc16702d8a739/tooling/modules/android-auto/projection-config.sh)

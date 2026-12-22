@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **EV6 standalone wireless projection — port the tested `vbtd-51` receive-tap patch to `vbtd-63` (`build/iap2-bridge/mkpatch_mac.py`, `vbtd_patch_vbtd63.inc`, `make_bundle.sh`, `gen_iap2_bridge.py`, `templates/iap2_bridge.sh.in`, `scripts/preflight.sh`, `tests/usb-wifi.sh`):**
+  - The stock 260128 EV6 runs `vbtd-63`, previously resolvable only through an external NDG Bluetooth provider. Added a third `mkpatch` profile for `vbtd-63` (stock `c56b68fd…`, patched `d5f69219…`); every patch point was resolved from the daemon's own dynamic symbol table and confirmed by disassembly, and all `vbtd-51` values were cross-checked against the same binary. `VBTSppReceivedDataCfm` is 853 bytes in both daemons so the cave layout is identical.
+  - `select_vbtd_profile` recognises the `vbtd-63` stock by sha and caches the resolved stock path; `patch_vbtd` records it so `unbind_vbtd` restores `/tmp/vbtd -> /app/bin/vbtd-63` (not `vbtd-51`) on teardown. `preflight.sh` accepts a standalone `vbtd-63` unit (no NDG) and reports `bluetooth: vbtd-63 patch`, still preferring a ready NDG provider when present; the payload stages `ndg63.sh` only on the NDG path, so the standalone case runs the same patch path as `vbtd-51`.
+  - Verified: patched control flow lands in the cave and returns to `BrcmSpp_uipc_cback+6`, `open_kick` calls the real `UIPC_Open_Client` and returns, and stock vs patched `vbtd-63` start up identically under amd64 emulation with the rootfs's own libraries. Build- and emulation-verified only — **not yet car-verified** (the tapped path needs a live phone SPP session). See `todo.md`.
+
 ## 2026-12-22 (`v1.1.12`: Harden dual-mode (`Both`) CarPlay/AA protocol resolution & per-device UI icons, align Apple Maps EV SoC with speedometer, fix post-arrival cluster oscillation, and bundle `IONIQ Tools v2.4.1`)
 
 - **Apple Maps EV Routing SoC speedometer alignment & startup cache safety (`src/ev.rs`, `src/main.rs` — diagnosed from `@sjepper`'s Issue #15 2022 Kia EV6 77.4 kWh EU `260820` logs & OBD verification):**

@@ -100,3 +100,11 @@ A preflight refusal means the unit's stock files differ: build/port per unit (`c
   `0x115`/`0x123`/`0x1E7`/TP `0x49B`, `Inster-CarPlay` AP auto-naming, PCIe Broadcom preflight)
   is **car-verified** on 2026-12-11. Supported vehicles: **Hyundai IONIQ 6** (verified),
   **Hyundai Inster** (verified), **Hyundai IONIQ 5** (potentially supported, untested).
+- **EV6 `vbtd-63` patch (2026-12-22, build- & emulation-verified, car test pending):** the tested
+  `vbtd-51` receive-tap patch is ported to the EV6's `vbtd-63` daemon (stock `c56b68fd…`, patched
+  `d5f69219…`), so a standalone EV6 no longer needs an external NDG provider. All patch points were
+  resolved from the daemon's dynamic symbol table and confirmed by disassembly; `preflight.sh`
+  accepts a standalone `vbtd-63` unit and reports `bluetooth: vbtd-63 patch`. Not yet car-verified —
+  treat EV6 installs as experimental until the `todo.md` car test passes. Collecting `vbtd-63`
+  requires the 260128 rootfs (TE2-decrypt with the firmware's own reader); it is proprietary and
+  must never be committed.
