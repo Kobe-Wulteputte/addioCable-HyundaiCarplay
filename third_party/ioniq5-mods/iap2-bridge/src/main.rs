@@ -879,7 +879,11 @@ async fn inspect_new_serial_port(
 /// Our replies go to the TX thread the vbtd patch starts (D-Bus SerialPort.SendData is useless in
 /// this build: it hands VBTSppManager an empty address, so every send ends in "Not connected"). Fixed
 /// 1028-byte FIFO frames - u16 UIPC channel, u16 length, up to 1024 payload bytes - so each atomic
-/// write is exactly one frame for the reader. The write end stays open for the whole session.
+/// write is exactly one frame for the reader. The pipe is opened read+write (not write-only): a
+/// FIFO opened O_WRONLY|O_NONBLOCK fails with ENXIO until a reader exists, which dropped/stalled the
+/// first reply when the patched vbtd TX thread had not opened its read end yet. Holding a reader fd
+/// ourselves makes the open always succeed; we never read it, so the vbtd TX thread drains every
+/// frame. The handle stays open for the whole session.
 async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Option<u16>>, path: String) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -908,7 +912,7 @@ async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Optio
             let mut ok = false;
             for attempt in 0..50 {
                 if fifo.is_none() {
-                    match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                    match std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
                         Ok(f) => fifo = Some(f),
                         Err(e) => {
                             if attempt == 0 {

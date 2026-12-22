@@ -389,7 +389,15 @@ async fn write_tx_fifo(
         let mut ok = false;
         for attempt in 0..50 {
             if fifo.is_none() {
+                // Open read+write (not write-only): a FIFO opened O_WRONLY|O_NONBLOCK fails with
+                // ENXIO ("No such device or address") until a reader exists, so the phone's very
+                // first handshake frame was lost/stalled when the patched vbtd TX thread had not
+                // opened its read end yet. Holding a reader fd ourselves makes the open always
+                // succeed; the first frame buffers in the pipe and the vbtd TX thread drains it
+                // once it opens. We never read from this fd, so no frame is stolen. (Mirrors the
+                // RX FIFO, which is opened read+write for the same reason.)
                 match std::fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(path)
@@ -696,5 +704,54 @@ mod tests {
         assert!(request_ctrl_disconnect(sock_path.to_str().unwrap(), "Android Auto").await);
         srv.await.expect("server task");
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    // Regression: the phone's first WPP frame must not be lost when the patched vbtd TX thread has
+    // not opened its read end of the TX FIFO yet. A write-only O_NONBLOCK open would return ENXIO
+    // and drop the frame; the read+write open buffers it for the vbtd reader to drain in order.
+    #[tokio::test]
+    async fn tx_fifo_open_tolerates_reader_not_ready() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("iap2bt-txrace-{}.fifo", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo failed");
+
+        // No external reader is open yet.
+        let mut fifo: Option<std::fs::File> = None;
+        assert!(
+            write_tx_fifo(&mut fifo, path.to_str().unwrap(), 13, b"hello").await,
+            "first frame must buffer even before the vbtd TX reader opens"
+        );
+
+        // A reader that opens afterwards drains exactly the framed bytes, in order.
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .expect("open reader");
+        let mut frame = [0u8; 1028];
+        let mut got = 0;
+        for _ in 0..50 {
+            match reader.read(&mut frame[got..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got += n;
+                    if got >= 1028 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(got, 1028, "one full 1028-byte frame");
+        assert_eq!(u16::from_le_bytes([frame[0], frame[1]]), 13, "uipc channel");
+        assert_eq!(u16::from_le_bytes([frame[2], frame[3]]), 5, "payload length");
+        assert_eq!(&frame[4..9], b"hello", "payload");
+        let _ = std::fs::remove_file(&path);
     }
 }
