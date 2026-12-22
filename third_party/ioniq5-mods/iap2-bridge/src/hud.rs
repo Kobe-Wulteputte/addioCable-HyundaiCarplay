@@ -363,7 +363,11 @@ fn roundabout_for_profile(exit_angle: Option<i16>, left_hand: bool, profile: Pro
     let (k, arrow) = exit_angle.map_or((0, 0x00), roundabout_octant);
     let code = base + k;
     let mode = match profile {
-        Profile::Gen3 => code,
+        // IONIQ 6 built-in nav (RHT, 2026-12-22 16:46/16:47): within 400 m of a roundabout 0x4CC
+        // d0 is 0x20 with the exit in `arrow` (`20 00 00 24 2c 01 00 00`, 3/4 left at 300 m;
+        // `20 00 00 0c 90 01 00 00`, 1/4 right at 400 m) and the cluster draws its 3D roundabout
+        // view. Left-hand traffic keeps 0xC0+k (no capture yet).
+        Profile::Gen3 => if left_hand { code } else { 0x20 },
         // OEM 2D AppNavi (`sendClusterTurnData_Linux`) uses 0x21 (LHT clockwise) / 0x20 (RHT
         // anticlockwise) with `dir = arrow` within 400 m, and `0xC0+k` / `0x60+k` + `dir = 0xFF` far.
         Profile::Classic2D => if left_hand { 0x21 } else { 0x20 },
@@ -580,6 +584,11 @@ fn be(v: u32) -> [u8; 2] {
 }
 
 /// The approach bar: 90 at 400 m down to 10, as the built-in nav draws it; 0 farther out.
+/// A roundabout sprite (`0x60+k` right-hand, `0xC0+k` left-hand traffic).
+fn is_roundabout_code(code: u8) -> bool {
+    matches!(code, 0x60..=0x6B | 0xC0..=0xCB)
+}
+
 fn bar(dist: u32, near: bool) -> u8 {
     if !near { 0 } else { (dist.div_ceil(40) * 10).clamp(10, 90) as u8 }
 }
@@ -1355,7 +1364,12 @@ impl Hud {
                 // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
-                f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
+                // the built-in nav sends no metres in 0x640 for a roundabout: `ff ff ff 00 ff ff ff <bar>`
+                f.can.push((0x640, if is_roundabout_code(lk.code) {
+                    [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                } else {
+                    [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                }));
                 f.can.push((0x4E8, match r.dist_remaining {
                     Some(rem_m) => {
                         let (nb, val, t) = enc(rem_m, sub_for(rem_m, imp, r.dist_remaining_units));
@@ -1911,17 +1925,18 @@ mod tests {
 
     #[test]
     fn roundabout_and_lane_angles() {
-        // RHT (counter-clockwise 0x60 + k, quantized to factory AppNavi octants)
-        assert_eq!(roundabout(None, false), Look { code: 0x60, arrow: 0x00, mode: 0x60 });
-        assert_eq!(roundabout(Some(0), false), Look { code: 0x60, arrow: 0x00, mode: 0x60 });
-        assert_eq!(roundabout(Some(45), false), Look { code: 0x61, arrow: 0x06, mode: 0x61 });
-        assert_eq!(roundabout(Some(55), false), Look { code: 0x61, arrow: 0x06, mode: 0x61 });
-        assert_eq!(roundabout(Some(90), false), Look { code: 0x63, arrow: 0x0C, mode: 0x63 });
-        assert_eq!(roundabout(Some(135), false), Look { code: 0x64, arrow: 0x12, mode: 0x64 });
-        assert_eq!(roundabout(Some(180), false), Look { code: 0x66, arrow: 0x18, mode: 0x66 });
-        assert_eq!(roundabout(Some(-135), false), Look { code: 0x68, arrow: 0x1E, mode: 0x68 });
-        assert_eq!(roundabout(Some(-90), false), Look { code: 0x69, arrow: 0x24, mode: 0x69 });
-        assert_eq!(roundabout(Some(-45), false), Look { code: 0x6B, arrow: 0x2A, mode: 0x6B });
+        // RHT (counter-clockwise 0x60 + k, quantized to factory AppNavi octants); near mode 0x20
+        // (the built-in nav's 3D roundabout view on the IONIQ 6 cluster)
+        assert_eq!(roundabout(None, false), Look { code: 0x60, arrow: 0x00, mode: 0x20 });
+        assert_eq!(roundabout(Some(0), false), Look { code: 0x60, arrow: 0x00, mode: 0x20 });
+        assert_eq!(roundabout(Some(45), false), Look { code: 0x61, arrow: 0x06, mode: 0x20 });
+        assert_eq!(roundabout(Some(55), false), Look { code: 0x61, arrow: 0x06, mode: 0x20 });
+        assert_eq!(roundabout(Some(90), false), Look { code: 0x63, arrow: 0x0C, mode: 0x20 });
+        assert_eq!(roundabout(Some(135), false), Look { code: 0x64, arrow: 0x12, mode: 0x20 });
+        assert_eq!(roundabout(Some(180), false), Look { code: 0x66, arrow: 0x18, mode: 0x20 });
+        assert_eq!(roundabout(Some(-135), false), Look { code: 0x68, arrow: 0x1E, mode: 0x20 });
+        assert_eq!(roundabout(Some(-90), false), Look { code: 0x69, arrow: 0x24, mode: 0x20 });
+        assert_eq!(roundabout(Some(-45), false), Look { code: 0x6B, arrow: 0x2A, mode: 0x20 });
 
         // LHT (clockwise 0xC0 + k, e.g. Australia / UK)
         assert_eq!(roundabout(Some(0), true), Look { code: 0xC0, arrow: 0x00, mode: 0xC0 });
@@ -1945,7 +1960,7 @@ mod tests {
             exit_info: None,
         };
         assert_eq!(look(&rb_man(0, 19, Some(1), None, "U")), Look { code: 0xC6, arrow: 0x18, mode: 0xC6 });
-        assert_eq!(look(&rb_man(0, 19, Some(0), None, "U")), Look { code: 0x66, arrow: 0x18, mode: 0x66 });
+        assert_eq!(look(&rb_man(0, 19, Some(0), None, "U")), Look { code: 0x66, arrow: 0x18, mode: 0x20 });
 
         let upd_near = |cur: u16, to: u32| {
             let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
@@ -1963,6 +1978,21 @@ mod tests {
         assert_eq!(f3.can[0], (0x4CC, [0xC0, 0, 0, 0x00, 0x67, 0x00, 0x00, 0x00]));
         assert_eq!(f3.can[2].1[7], 30);
         assert_eq!(f3.list, Some(text_list(&[0xC0, 0xC3], "The Broadway")));
+
+        // Gen3 RHT roundabout, 1/4 right, as the IONIQ 6 built-in nav sent it (2026-12-22 16:47):
+        // far at 800 m `63 00 00 ff 20 03 f0 00`, 0x640 `ff ff ff 00 ff ff ff 00`;
+        // near at 400 m `20 00 00 0c 90 01 00 00` (3D view), 0x640 `ff ff ff 00 ff ff ff 5a`
+        let mut hr = hud();
+        hr.on_frame(&rb_man(0, 28, Some(0), Some(90), "D 626").encode());
+        hr.on_frame(&rb_man(1, 28, Some(0), Some(0), "Next Rd").encode());
+        hr.on_frame(&upd_near(0, 800));
+        let fr = hr.frames().unwrap();
+        assert_eq!(fr.can[0], (0x4CC, [0x63, 0, 0, 0xFF, 0x20, 0x03, 0xF0, 0x00]));
+        assert_eq!(fr.can[2], (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]));
+        hr.on_frame(&upd_near(0, 400));
+        let fr = hr.frames().unwrap();
+        assert_eq!(fr.can[0], (0x4CC, [0x20, 0, 0, 0x0C, 0x90, 0x01, 0x00, 0x00]));
+        assert_eq!(fr.can[2], (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x5A]));
 
         // Classic 2D near roundabout (103 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
         let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
