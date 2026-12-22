@@ -292,8 +292,46 @@ typedef void (*NavDistCbFn)(void *self, int dist_m, int time_s, int disp_e3, int
 static NavStatusCbFn g_orig_nav_status = NULL;
 static NavTurnCbFn   g_orig_nav_turn   = NULL;
 static NavDistCbFn   g_orig_nav_dist   = NULL;
+static int g_nav_dummy_installed = 0;
 static pthread_mutex_t g_nav_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_nav_fd = -1;
+
+/* Crash-proof dummy INavigationStatusServiceCB (zero hardcoded offsets).
+ * Stock AppProjection never calls setInstanceINavigationStatusServiceCB, leaving
+ * CAndroidAutoMain::mEnableNavigationStatusService == 0 so NavigationStatusService is omitted
+ * from ServiceDiscoveryResponse. Passing this dummy instance enables the service and gives
+ * CEventThread::handleOptionCallbackEvent a valid vtable if it ever dispatches to mNavStatusCB. */
+static void aaw_dummy_nav_cb_noop(void) {}
+static void *const g_dummy_nav_cb_vtable[8] = {
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+};
+typedef struct {
+	void *const *vptr;
+} DummyNavServiceCb;
+static const DummyNavServiceCb g_dummy_nav_cb = { g_dummy_nav_cb_vtable };
+
+static void enable_nav_status_service(void *aa_main)
+{
+	if (!aa_main) return;
+	typedef void (*SetNavCbFn)(void *, void *);
+	static SetNavCbFn set_nav_cb = NULL;
+	SetNavCbFn fn = __atomic_load_n(&set_nav_cb, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetNavCbFn)dlsym(RTLD_DEFAULT,
+			"_ZN16CAndroidAutoMain37setInstanceINavigationStatusServiceCBEP26INavigationStatusServiceCB");
+		if (fn) __atomic_store_n(&set_nav_cb, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return;
+	__atomic_store_n(&g_nav_dummy_installed, 1, __ATOMIC_RELEASE);
+	fn(aa_main, (void *)&g_dummy_nav_cb);
+	static int logged = 0;
+	if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+		cpaac_log_ext("aaw-nav: enabled NavigationStatusService in ServiceDiscoveryResponse");
+	}
+}
 
 static void aaw_nav_send(const char *msg, size_t len)
 {
@@ -324,8 +362,10 @@ static void aaw_nav_status_cb(void *self, int status)
 	int n = snprintf(pkt, sizeof(pkt), "S\t%d\n", status);
 	if (n > 0) aaw_nav_send(pkt, (size_t)n);
 	cpaac_log_ext("aaw-nav: status=%d", status);
-	NavStatusCbFn orig = __atomic_load_n(&g_orig_nav_status, __ATOMIC_ACQUIRE);
-	if (orig) orig(self, status);
+	if (!__atomic_load_n(&g_nav_dummy_installed, __ATOMIC_ACQUIRE)) {
+		NavStatusCbFn orig = __atomic_load_n(&g_orig_nav_status, __ATOMIC_ACQUIRE);
+		if (orig) orig(self, status);
+	}
 }
 
 static void aaw_nav_turn_cb(void *self, const CxxString *road, int turn_side, int event,
@@ -349,8 +389,10 @@ static void aaw_nav_turn_cb(void *self, const CxxString *road, int turn_side, in
 	}
 	cpaac_log_ext("aaw-nav: turn event=%d side=%d angle=%d num=%d road='%s'",
 		      event, turn_side, turn_angle, turn_number, clean_road);
-	NavTurnCbFn orig = __atomic_load_n(&g_orig_nav_turn, __ATOMIC_ACQUIRE);
-	if (orig) orig(self, road, turn_side, event, image, turn_angle, turn_number);
+	if (!__atomic_load_n(&g_nav_dummy_installed, __ATOMIC_ACQUIRE)) {
+		NavTurnCbFn orig = __atomic_load_n(&g_orig_nav_turn, __ATOMIC_ACQUIRE);
+		if (orig) orig(self, road, turn_side, event, image, turn_angle, turn_number);
+	}
 }
 
 static void aaw_nav_dist_cb(void *self, int dist_m, int time_s, int disp_e3, int unit)
@@ -359,8 +401,10 @@ static void aaw_nav_dist_cb(void *self, int dist_m, int time_s, int disp_e3, int
 	int n = snprintf(pkt, sizeof(pkt), "D\t%d\t%d\t%d\t%d\n",
 			 dist_m, time_s, disp_e3, unit);
 	if (n > 0) aaw_nav_send(pkt, (size_t)n);
-	NavDistCbFn orig = __atomic_load_n(&g_orig_nav_dist, __ATOMIC_ACQUIRE);
-	if (orig) orig(self, dist_m, time_s, disp_e3, unit);
+	if (!__atomic_load_n(&g_nav_dummy_installed, __ATOMIC_ACQUIRE)) {
+		NavDistCbFn orig = __atomic_load_n(&g_orig_nav_dist, __ATOMIC_ACQUIRE);
+		if (orig) orig(self, dist_m, time_s, disp_e3, unit);
+	}
 }
 
 static void install_nav_vtable_hooks(void)
@@ -739,6 +783,29 @@ void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenIn
 	fn(self, max_unacked, screens);
 }
 
+/* ---- CAndroidAutoMain::initOptionalServices PLT interposer ---- */
+__attribute__((visibility("default")))
+unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsigned char *next_chan_id)
+{
+	typedef unsigned char (*InitOptSvcFn)(void *, unsigned char *);
+	static InitOptSvcFn real = NULL;
+	InitOptSvcFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (InitOptSvcFn)dlsym(RTLD_NEXT, "_ZN16CAndroidAutoMain20initOptionalServicesEPh");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0;
+
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0 &&
+	    aa_main != NULL) {
+		install_nav_vtable_hooks();
+		enable_nav_status_service(aa_main);
+	}
+	return fn(aa_main, next_chan_id);
+}
+
 /* ---- Qt5 QTimer::QTimer(QObject *parent) interposer ---- */
 __attribute__((visibility("default")))
 void _ZN6QTimerC1EP7QObject(void *timer_this, void *parent)
@@ -844,6 +911,9 @@ static void *aaw_thread(void *arg)
 	}
 
 	if (syms.set_aa_setting) syms.set_aa_setting(aa_main, 1);
+	if (access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0) {
+		enable_nav_status_service(aa_main);
+	}
 	void *dm = get_device_manager(aa_main, syms.p_dm_cb);
 	if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
 	cpaac_log_ext("aaw: CAndroidAutoMain=%p DeviceManager=%p initialized", aa_main, dm);

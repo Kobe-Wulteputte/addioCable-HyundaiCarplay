@@ -70,6 +70,12 @@ jobs:
           test -f "$TU/payload.sh"
           test -f "$TU/uninstall"
           rm -rf "$TU"
+          TC=$(mktemp -d)
+          python3 -m zipfile -e dist/zips/addioCable-USB-Collect-Logs.zip "$TC"
+          test -f "$TC/payload.sh"
+          test -f "$TC/collect"
+          test -f "$TC/scripts/collect_logs.sh"
+          rm -rf "$TC"
           ( cd dist/zips && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt )
 
       - name: Upload USB zip artifacts
@@ -81,6 +87,7 @@ jobs:
             dist/zips/addioCable-USB-Install-CarPlay-Only.zip
             dist/zips/addioCable-USB-Install-AndroidAuto-Only.zip
             dist/zips/addioCable-USB-Uninstall.zip
+            dist/zips/addioCable-USB-Collect-Logs.zip
             dist/zips/SHA256SUMS.txt
 
       - name: Publish GitHub Release

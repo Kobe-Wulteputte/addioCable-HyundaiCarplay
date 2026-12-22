@@ -402,6 +402,8 @@ async fn write_tx_fifo(
     all_ok
 }
 
+const AA_SOCK_CONNECT_ATTEMPTS: usize = 150;
+
 async fn run_session(
     aid: u64,
     uipc_ch: u16,
@@ -412,7 +414,7 @@ async fn run_session(
     end_tx: mpsc::UnboundedSender<SessionEnd>,
 ) {
     let mut stream = None;
-    for attempt in 0..15 {
+    for attempt in 0..AA_SOCK_CONNECT_ATTEMPTS {
         match UnixStream::connect(&aa_sock).await {
             Ok(s) => {
                 stream = Some(s);
@@ -420,9 +422,16 @@ async fn run_session(
             }
             Err(e) => {
                 if attempt == 0 {
-                    crate::log!("AA session #{aid}: connect {aa_sock} failed ({e}), retrying up to 1.5 s");
+                    crate::log!("AA session #{aid}: connect {aa_sock} failed ({e}), retrying up to 15.0 s");
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        crate::log!("AA session #{aid}: shutdown requested while waiting for {aa_sock}");
+                        let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
         }
     }

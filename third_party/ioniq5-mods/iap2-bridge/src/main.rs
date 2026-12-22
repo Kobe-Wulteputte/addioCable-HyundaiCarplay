@@ -618,6 +618,89 @@ async fn infer_active_mac(conn: &Connection) -> Option<String> {
     None
 }
 
+/// Resolve the connected Bluetooth peer's wireless projection protocol from `PhoneCache` or
+/// vbtd `Device` attributes (`VendorId`, `Modalias`, `UUIDs`, `EirUuid128`).
+async fn resolve_connected_peer_proto(
+    conn: &Connection,
+    hint_mac: Option<&str>,
+    phone_cache: &mut aa::PhoneCache,
+) -> (Option<aa::SppProto>, Option<String>) {
+    let mut mac = hint_mac.map(str::to_string);
+    if mac.is_none() {
+        mac = infer_active_mac(conn).await;
+    }
+    if let Some(m) = mac.as_deref() {
+        if let Some(p) = phone_cache.get(m) {
+            return (Some(p), mac);
+        }
+    }
+    let Some(pid) = vbtd::vbtd_pid() else {
+        return (None, mac);
+    };
+    let devs: Vec<vbtd::Obj> = vbtd::discover(conn, pid)
+        .await
+        .into_iter()
+        .filter(|o| o.has("ConnectSPP"))
+        .collect();
+
+    let mut matched: Option<vbtd::Obj> = None;
+    if let Some(target) = mac.as_deref() {
+        for d in devs {
+            if aa::extract_mac(&d.path).as_deref().is_some_and(|m| mac_eq(m, target)) {
+                matched = Some(d);
+                break;
+            }
+            if d.has("getAddressAttribute") {
+                if let Some(a) = vbtd::attr(conn, &d, "getAddressAttribute").await {
+                    if aa::extract_mac(&a).as_deref().is_some_and(|m| mac_eq(m, target)) {
+                        matched = Some(d);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let mut connected = Vec::new();
+        for d in devs {
+            if d.has("getConnectedAttribute")
+                && vbtd::attr_bool(conn, &d, "getConnectedAttribute").await == Some(true)
+            {
+                connected.push(d);
+            }
+        }
+        if connected.len() == 1 {
+            let d = connected.remove(0);
+            if d.has("getAddressAttribute") {
+                if let Some(a) = vbtd::attr(conn, &d, "getAddressAttribute").await {
+                    mac = aa::extract_mac(&a);
+                }
+            }
+            if mac.is_none() {
+                mac = aa::extract_mac(&d.path);
+            }
+            matched = Some(d);
+        }
+    }
+
+    if let Some(d) = matched {
+        let proto = resolve_phone_proto(conn, &d, mac.as_deref(), phone_cache).await;
+        return (proto, mac);
+    }
+    (None, mac)
+}
+
+/// Fallback protocol when an inbound RFCOMM channel stays silent and neither `SerialPort` UUIDs
+/// nor vbtd `Device` attributes identified the peer. iAP2 peers send `FF 55` immediately on open
+/// and Apple devices are caught by `VendorId`/`Modalias`, whereas Android Auto WPP mandates that
+/// the Head Unit sends `WifiVersionRequest` first.
+fn fallback_after_inbound_silence(mode: conf::WirelessMode) -> aa::SppProto {
+    if mode.has_aa() {
+        aa::SppProto::AndroidAuto
+    } else {
+        aa::SppProto::CarPlay
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialOutcome {
     NotReady,
@@ -1376,15 +1459,27 @@ async fn run(c: conf::Conf) {
                                 conf::WirelessMode::Both => {
                                     if sp_proto.is_some() {
                                         sp_proto
-                                    } else if let Some((p, mac, at)) = last_outbound.as_ref() {
-                                        if at.elapsed() < Duration::from_secs(8) {
-                                            if incoming_mac.is_none() {
-                                                incoming_mac = mac.clone();
-                                            }
-                                            Some(*p)
-                                        } else {
-                                            None
+                                    } else if let Some((p, mac, _)) = last_outbound
+                                        .as_ref()
+                                        .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(8))
+                                    {
+                                        if incoming_mac.is_none() {
+                                            incoming_mac = mac.clone();
                                         }
+                                        Some(*p)
+                                    } else if tun.is_none() && !aa_was_active {
+                                        let (p, resolved_mac) = resolve_connected_peer_proto(
+                                            &conn,
+                                            incoming_mac.as_deref().or(active_bt_mac.as_deref()),
+                                            &mut phone_cache,
+                                        )
+                                        .await;
+                                        if incoming_mac.is_none() {
+                                            incoming_mac = resolved_mac;
+                                        }
+                                        p
+                                    } else if let Some(inc) = incoming_mac.as_deref() {
+                                        phone_cache.get(inc)
                                     } else {
                                         None
                                     }
@@ -1812,11 +1907,16 @@ async fn run(c: conf::Conf) {
                     let chosen = match found {
                         Some(p) => p,
                         None => {
-                            if c.mode.has_carplay() && receiver_ready(&c.airplay_ports, &c.shim_identity).await {
-                                aa::SppProto::CarPlay
-                            } else {
-                                aa::SppProto::AndroidAuto
+                            let (p, resolved_mac) = resolve_connected_peer_proto(
+                                &conn,
+                                active_bt_mac.as_deref(),
+                                &mut phone_cache,
+                            )
+                            .await;
+                            if active_bt_mac.is_none() {
+                                active_bt_mac = resolved_mac;
                             }
+                            p.unwrap_or_else(|| fallback_after_inbound_silence(c.mode))
                         }
                     };
                     log!("Both mode: 250 ms silence on ch={pch} -> starting {chosen:?}");
@@ -2032,10 +2132,18 @@ async fn run(c: conf::Conf) {
                             }
                         }
                     }
-                    let chosen = chosen.unwrap_or(match c.mode {
-                        conf::WirelessMode::AndroidAuto => aa::SppProto::AndroidAuto,
-                        _ => aa::SppProto::CarPlay,
-                    });
+                    let chosen = match chosen {
+                        Some(p) => p,
+                        None => {
+                            let hint = inspected.iter().find_map(|(_, _, m)| m.as_deref());
+                            let (p, resolved_mac) =
+                                resolve_connected_peer_proto(&conn, hint, &mut phone_cache).await;
+                            if active_bt_mac.is_none() {
+                                active_bt_mac = resolved_mac;
+                            }
+                            p.unwrap_or_else(|| fallback_after_inbound_silence(c.mode))
+                        }
+                    };
                     fresh_conn = false;
                     bt_watch.cancel_pending();
                     match chosen {
@@ -2881,5 +2989,21 @@ mod tests {
             Some(aa::SppProto::CarPlay),
             Some("AA:BB:CC:DD:EE:01"),
         ));
+    }
+
+    #[test]
+    fn inbound_silence_fallback_prefers_android_auto_when_enabled() {
+        assert_eq!(
+            super::fallback_after_inbound_silence(conf::WirelessMode::Both),
+            aa::SppProto::AndroidAuto
+        );
+        assert_eq!(
+            super::fallback_after_inbound_silence(conf::WirelessMode::AndroidAuto),
+            aa::SppProto::AndroidAuto
+        );
+        assert_eq!(
+            super::fallback_after_inbound_silence(conf::WirelessMode::CarPlay),
+            aa::SppProto::CarPlay
+        );
     }
 }

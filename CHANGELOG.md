@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-22 (`Unreleased`: Fix Wireless Android Auto Cluster/HUD Turn-by-Turn discovery & first-pair/early-boot WPP races)
+
+- **Wireless Android Auto Cluster/HUD Turn-by-Turn service discovery (`vendor/aawireless.c` — diagnosed from `@Neekaulth`'s Issue #8 EU IONIQ 5 `addioCable-bugreport.txt` & firmware disassembly, live Gen5W_L VM verified):**
+  - Stock Gen5W_L `/app/bin/AppProjection` registers `IMediaPlayBackStatusServiceCB` and `IPhoneStatusServiceCB` but never calls `CAndroidAutoInterface::setInstanceINavigationStatusServiceCB`, leaving `CAndroidAutoMain::mEnableNavigationStatusService` (`+0x80831`) at `0` so `CAndroidAutoMain::initOptionalServices` skipped `LinuxNavigationStatusEndpoint` and omitted `NavigationStatusService` from `ServiceDiscoveryResponse` (causing Android phones to send `callbackNaviFocusRequest(1)` without streaming `0x8003..0x8005` TBT events).
+  - Added a zero-offset PLT interposer on `_ZN16CAndroidAutoMain20initOptionalServicesEPh` (and early arming on `CAndroidAutoMain` initialization) that registers a crash-proof static `INavigationStatusServiceCB` dummy vtable via `CAndroidAutoMain::setInstanceINavigationStatusServiceCB` (opt-out via `/run/iap2bt/aa.no_tbt`), enabling `NavigationStatusService` in `ServiceDiscoveryResponse` so Google Maps / Waze stream live Turn-by-Turn guidance to `NavigationStatusCallback` -> `/run/iap2bt/aa_nav.sock` -> `iap2bt` (`hud.rs`).
+- **First-pair & early-boot Wireless Android Auto WPP connection race fixes (`third_party/ioniq5-mods/iap2-bridge/src/{aa.rs,main.rs}` — diagnosed from `@Neekaulth`'s `flight-recorder.log`):**
+  - Extended `aa::run_session`'s early-boot connect retry window on `/run/iap2bt/aa_spp.sock` from `1.5 s` (`15 x 100 ms`) to `15.0 s` (`150 x 100 ms`, cancellable immediately on session close) so phones opening inbound RFCOMM at `up ~13 s` before `AppProjection` finishes launching (`up ~16–22 s`) connect on the first attempt without `DisconnectSPP`/`ConnectSPP` churn.
+  - Resolved peer protocol via `PhoneCache` and `vbtd` device attributes (`VendorId` `0x004C`/`0x05AC`, `Modalias`, `UUIDs`, `EirUuid128`) when `0xF0` (`TAP: channel opened`) arrives ahead of D-Bus `SerialPort` registration (while preserving multi-device background-SPP isolation when a session is active), and switched the 250 ms silent-peer fallback in `Both` mode to `AndroidAuto` (since iAP2 peers transmit `FF 55` immediately on open whereas WPP peers remain silent waiting for the Head Unit's `WifiVersionRequest`).
+
 ## 2026-12-22 (`v1.1.5`: Fix Gen3 cluster TBT next-maneuver distance & `< 1 km` metric approach units)
 
 - **Gen3 (`IONIQ 6`, `IONIQ 5`, `EV6`) cluster Turn-by-Turn distance fixes (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified by `@kelyaenn` in PR #7):**
