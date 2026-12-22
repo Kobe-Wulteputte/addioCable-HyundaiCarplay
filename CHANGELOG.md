@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.4`: Auto-name 5 GHz AP SSID per vehicle model — IONIQ 5/6, Inster, EV6)
+
+- **Per-model 5 GHz AP SSID auto-naming (`templates/iap2_bridge.sh.in`, `build/iap2-bridge/`, `scripts/make-release.sh`, `src/conf.rs` — contributed by `@thewillwilson` in PR #6):**
+  - Auto-names the wireless AP from `VBTConfig.json` (`Default Device Name`): `IONIQ5-CarPlay` (`IONIQ 5`), `IONIQ6-CarPlay` (`IONIQ 6`), `Inster-CarPlay` (`Inster`), `EV6-CarPlay` (`EV6`), and `Hyundai-CarPlay` generic fallback, migrating cached `boot.conf` / `boot-ap.conf` across updates while ignoring LG's early-boot `"Soul"` placeholder.
+
 ## 2026-12-22 (`v1.1.3`: 1-step privacy-redacted USB log collector, `addioCable-USB-Collect-Logs.zip`, and GitHub Issue templates)
 
 - **1-step privacy-safe USB log collector (`scripts/collect_logs.sh`, `usb-control/payload.sh`, `install.sh --collect`, `scripts/make-release.sh`):**

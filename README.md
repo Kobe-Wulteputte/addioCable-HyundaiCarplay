@@ -334,7 +334,7 @@ scripts/make-release.sh
 Built on `ioniq5-mods` by **cloudpapi** and [LIVI](https://github.com/f-io/LIVI) (**GPL-3.0-or-later**):
 - **Hyundai Inster `2D` cluster CAN layout:** informed by [cohaolain/ndg](https://github.com/cohaolain/ndg), road-tested on Inster by **Keevy**
 - **Early zero-restart `libhudshim.so` compass filter, `> 1 km` cluster TBT traces, `Gen3`/`2d` profile diagnosis, and IONIQ 6 EV routing & CAN-FD captures:** **[Kelyaenn](https://github.com/kelyaenn)**
-- **Imperial miles/yards Gen3 cluster TBT support (verified on IONIQ 5):** **[Will Wilson (@thewillwilson)](https://github.com/thewillwilson)**
+- **Imperial miles/yards Gen3 cluster TBT support & per-model AP SSID auto-naming (verified on IONIQ 5):** **[Will Wilson (@thewillwilson)](https://github.com/thewillwilson)**
 - **Linux host build support & Wireless Android Auto / multi-device feedback:** **[Lucy (@GooseyTheLucy)](https://github.com/GooseyTheLucy)**
 
 See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Proprietary Hyundai/LG binaries, Wi-Fi passwords (`AP.txt`), and unit logs are strictly excluded and never committed.
