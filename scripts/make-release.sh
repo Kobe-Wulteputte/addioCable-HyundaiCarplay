@@ -81,6 +81,8 @@ install -m 644 "$SVC" "$OUT/usb/iap2/om-iap2-boot.service"
 HSVC="$D/build/iap2-bridge/out/om-hudshim-early.service"
 if [ -s "$HSVC" ] && [ -s "$B/libhudshim.so" ]; then install -m 644 "$HSVC" "$OUT/usb/iap2/om-hudshim-early.service"; fi
 install -m 755 "$D/scripts/capture-cluster.sh" "$OUT/usb/scripts/capture-cluster.sh"
+install -m 755 "$D/scripts/collect_logs.sh" "$OUT/usb/scripts/collect_logs.sh"
+install -m 755 "$D/scripts/collect_logs.sh" "$OUT/usb/iap2/collect_logs.sh"
 install -m 755 "$D/scripts/flight_watch.sh" "$OUT/usb/scripts/flight_watch.sh"
 install -m 755 "$D/scripts/flight_collect.sh" "$OUT/usb/scripts/flight_collect.sh"
 install -m 755 "$D/scripts/flight_watch.sh" "$OUT/usb/iap2/flight_watch.sh"
@@ -195,6 +197,24 @@ Source code & documentation:
   https://github.com/LocalPaperAI/addioCable-HyundaiCarplay
 """
 
+COLLECT_README = f"""addioCable ({ver}) — 1-Step Privacy-Safe Log Collector USB Package
+====================================================================
+
+HOW TO COLLECT DIAGNOSTIC LOGS (NO REBOOT, CHANGES NOTHING):
+  1. Copy ALL files and folders from this zip ('payload.sh', 'scripts', 'collect')
+     directly onto the main (top) folder of your FAT32/exFAT USB stick (click Replace if asked).
+  2. Turn your car ON (parked) and wait for the screen to finish loading.
+  3. Plug the USB stick into the car's front USB data port and wait ~15 seconds
+     until the car screen pops up "addioCable - Logs Ready".
+  4. Unplug the USB stick, plug it into your computer, and drag-and-drop
+     'addioCable-bugreport.txt' directly into your GitHub Issue:
+       https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose
+
+PRIVACY:
+  All Wi-Fi passwords, VINs, phone numbers, and unique device MAC addresses are
+  automatically redacted before the report is written to the USB stick.
+"""
+
 def add_file(zf, arcname, src_path, exec_bit=False):
     st = os.stat(src_path)
     zi = zipfile.ZipInfo.from_file(src_path, arcname)
@@ -244,5 +264,17 @@ with zipfile.ZipFile(uninst_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if os.path.isfile(p):
             add_file(zf, doc, p)
 print(f"usb-zip: {uninst_path} ({os.path.getsize(uninst_path)} B)")
+
+collect_path = os.path.join(zips_dir, "addioCable-USB-Collect-Logs.zip")
+with zipfile.ZipFile(collect_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    add_text(zf, "README-FIRST.txt", COLLECT_README)
+    add_file(zf, "payload.sh", os.path.join(usb_dir, "payload.sh"), exec_bit=True)
+    add_file(zf, "scripts/collect_logs.sh", os.path.join(usb_dir, "scripts", "collect_logs.sh"), exec_bit=True)
+    add_text(zf, "collect", "1\n")
+    for doc in ("LICENSE", "NOTICE.md"):
+        p = os.path.join(repo_dir, doc)
+        if os.path.isfile(p):
+            add_file(zf, doc, p)
+print(f"usb-zip: {collect_path} ({os.path.getsize(collect_path)} B)")
 PYEOF
 fi

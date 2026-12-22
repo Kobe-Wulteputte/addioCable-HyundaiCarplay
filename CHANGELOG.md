@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.3`: 1-step privacy-redacted USB log collector, `addioCable-USB-Collect-Logs.zip`, and GitHub Issue templates)
+
+- **1-step privacy-safe USB log collector (`scripts/collect_logs.sh`, `usb-control/payload.sh`, `install.sh --collect`, `scripts/make-release.sh`):**
+  - Added `addioCable-USB-Collect-Logs.zip` (~17 KB ready-to-unzip package on Releases), `./install.sh --collect`, and case-insensitive `.txt` marker handling (`collect.txt`, `logs.txt`, `mode-*.txt`, `disable-ap.txt`, `enable-ap.txt`, `reboot.txt`) so Windows users with hidden `.txt` extensions never hit a silent no-op.
+  - Produces a single self-contained, Notepad-readable `addioCable-bugreport.txt` (plus `addioCable-logs.tar.gz` and `LOGS-READY.txt`) at the top of the USB stick and triggers a native on-screen `"addioCable - Logs Ready"` popup via `NotificationManager` (`NotifySystemPopupRequest`) once synced (no reboot, no interruption to CarPlay / Android Auto).
+  - Automatically scrubs literal Wi-Fi PSKs (`ap.psk`, `aa.env`, `wpa5.conf`), VINs, dialled/caller phone numbers, and middle MAC address bytes (`AA:BB:CC:xx:xx:FF`, preserving vendor OUI + last byte for multi-phone correlation), while capturing `SINON`/`ERIS` + Smack state, `/etc/version.txt`, process cmdlines/maps (`AppProjection`, `CANService`, `micommanager_userspace`), Android Auto `:5288` / `wpa5` / `dhcp` logs, SocketCAN EV status, and decoded `dlt-convert` projection & cluster TBT extracts.
+- **GitHub Issue forms & reporting guide (`.github/ISSUE_TEMPLATE/{config,bug_report,new_car_or_tbt}.yml`, `docs/REPORTING-ISSUES.md`, `README.md`):**
+  - Added structured GitHub Issue forms for bug reports and new Hyundai/Kia model / cluster Turn-by-Turn support, plus step-by-step instructions in `docs/REPORTING-ISSUES.md`.
+
 ## 2026-12-21 (`v1.1.2`: Fix continuous 5 Hz `can1` AC/DC EV charging & unplug detection + DC fast-charge bit offset)
 
 - **Physical E-GMP / Inster EV charging & unplug tracking (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — diagnosed from `@Kelyaenn`'s 60 s real-car IONIQ 6 AC-charging capture vs. driving capture and OEM `AppHomeScreen` / `TmsVcrmApp`):**

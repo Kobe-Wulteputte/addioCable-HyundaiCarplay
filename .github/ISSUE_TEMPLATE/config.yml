@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "📖 How to Grab Logs From Your Car (15 Seconds, No Terminal)"
+    url: https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/blob/main/docs/REPORTING-ISSUES.md
+    about: "Step-by-step guide to safely export an auto-redacted addioCable-bugreport.txt onto your USB stick."
+  - name: "📦 Download Ready-to-Use USB Packages (Install / Collect-Logs / Uninstall)"
+    url: https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest
+    about: "Download addioCable-USB-Collect-Logs.zip or the latest addioCable-USB-Install.zip."

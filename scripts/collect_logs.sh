@@ -1,0 +1,451 @@
+#!/bin/sh
+# collect_logs.sh - 1-step, privacy-safe USB diagnostic collector for addioCable (Gen5W_L Linux 4.1).
+# Usage: sh /path/to/collect_logs.sh <usb_root>
+#
+# Collects system summary, addioCable logs, DLT extracts, and kernel/crash info,
+# automatically redacting Wi-Fi passwords/PSKs, MAC addresses (preserving OUI + last byte),
+# VINs, and HFP phone numbers, then writes:
+#   - <usb_root>/addioCable-bugreport.txt  (single self-contained file for GitHub Issues)
+#   - <usb_root>/addioCable-logs.tar.gz    (full redacted archive)
+#   - <usb_root>/collected/ & diag/        (redacted copies for backward compatibility)
+#   - <usb_root>/LOGS-READY.txt            (written last after sync)
+
+USB=$1
+if [ -z "$USB" ] || [ ! -d "$USB" ]; then
+	echo "usage: $0 <usb_root>" >&2
+	exit 1
+fi
+
+# Overridable paths (defaults are the real Gen5W_L head-unit paths; overridable for host testing)
+RW_OM="${COLLECT_RW_OM:-/rw_data/om}"
+RUN_DIR="${COLLECT_RUN_DIR:-/run/iap2bt}"
+LOG_DATA="${COLLECT_LOG_DATA:-/log_data}"
+ETC_DIR="${COLLECT_ETC_DIR:-/etc}"
+APP_DIR="${COLLECT_APP_DIR:-/app}"
+
+STAGE="/tmp/addiocollect.$$"
+trap 'rm -rf "$STAGE"' EXIT INT TERM
+mkdir -p "$STAGE/logs" || exit 1
+
+# ---- Secret discovery (RAM only; never printed or saved) -----------------------------------
+ADDIO_SECRETS=""
+add_secret() {
+	_s=$(printf '%s' "$1" | tr -d '\r\n')
+	[ "${#_s}" -ge 4 ] || return 0
+	case "
+$ADDIO_SECRETS
+" in
+		*"
+$_s
+"*) return 0 ;;
+	esac
+	if [ -z "$ADDIO_SECRETS" ]; then
+		ADDIO_SECRETS="$_s"
+	else
+		ADDIO_SECRETS="$ADDIO_SECRETS
+$_s"
+	fi
+}
+
+[ -f "$RW_OM/iap2/ap.psk" ] && add_secret "$(head -n 1 "$RW_OM/iap2/ap.psk" 2>/dev/null)"
+[ -f "$RW_OM/iap2/AP.txt" ] && add_secret "$(head -n 1 "$RW_OM/iap2/AP.txt" 2>/dev/null)"
+if [ -f "$RUN_DIR/aa.env" ]; then
+	_p=$(sed -n 's/^psk=//p' "$RUN_DIR/aa.env" 2>/dev/null | head -n 1)
+	[ -n "$_p" ] && add_secret "$_p"
+fi
+if [ -f "$RW_OM/iap2/wpa5.conf" ]; then
+	_p=$(sed -n 's/^[[:space:]]*wpa_passphrase=//p' "$RW_OM/iap2/wpa5.conf" 2>/dev/null | head -n 1)
+	[ -n "$_p" ] && add_secret "$_p"
+fi
+export ADDIO_SECRETS
+
+# ---- Privacy & secret redaction helper (POSIX/BusyBox awk compatible) ----------------------
+redact_stream() {
+	awk '
+	BEGIN {
+		n_sec = split(ENVIRON["ADDIO_SECRETS"], sec, "\n")
+		hx = "[0-9A-Fa-f][0-9A-Fa-f]"
+		mac_re = hx ":" hx ":" hx ":" hx ":" hx ":" hx
+		vc = "[A-HJ-NPR-Z0-9]"
+		vin_re = "(KMH|KNA|KNM|KNC|TMA|5NM|5XY|5XX|MAL)" vc vc vc vc vc vc vc vc vc vc vc vc vc vc
+	}
+	function replace_literal(str, pat, rep,    idx, out, plen) {
+		plen = length(pat)
+		if (plen == 0) return str
+		out = ""
+		while ((idx = index(str, pat)) > 0) {
+			out = out substr(str, 1, idx - 1) rep
+			str = substr(str, idx + plen)
+		}
+		return out str
+	}
+	function mask_macs(str,    out, m) {
+		out = ""
+		while (match(str, mac_re)) {
+			m = substr(str, RSTART, RLENGTH)
+			out = out substr(str, 1, RSTART - 1) substr(m, 1, 8) ":xx:xx:" substr(m, 16, 2)
+			str = substr(str, RSTART + RLENGTH)
+		}
+		return out str
+	}
+	{
+		line = $0
+		for (i = 1; i <= n_sec; i++) {
+			if (length(sec[i]) >= 4) {
+				line = replace_literal(line, sec[i], "<PSK-REDACTED>")
+			}
+		}
+		gsub(/wpa_passphrase[[:space:]]*=[[:space:]]*"[^"]*"/, "wpa_passphrase=\"<PSK-REDACTED>\"", line)
+		gsub(/wpa_passphrase[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "wpa_passphrase=<PSK-REDACTED>", line)
+		gsub(/passphrase[[:space:]]*=[[:space:]]*"[^"]*"/, "passphrase=\"<PSK-REDACTED>\"", line)
+		gsub(/passphrase[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "passphrase=<PSK-REDACTED>", line)
+		gsub(/passphrase[[:space:]]*:[[:space:]]*"[^"]*"/, "passphrase: \"<PSK-REDACTED>\"", line)
+		gsub(/psk[[:space:]]*=[[:space:]]*"[^"]*"/, "psk=\"<PSK-REDACTED>\"", line)
+		gsub(/psk[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "psk=<PSK-REDACTED>", line)
+		gsub(/PSK[[:space:]]*=[[:space:]]*"[^"]*"/, "PSK=\"<PSK-REDACTED>\"", line)
+		gsub(/PSK[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "PSK=<PSK-REDACTED>", line)
+		line = mask_macs(line)
+		gsub(vin_re, "<VIN-REDACTED>", line)
+		gsub(/ATD[0-9+*#]+/, "ATD<PHONE-REDACTED>", line)
+		gsub(/\+CLIP:[[:space:]]*"[^"]*"/, "+CLIP: \"<PHONE-REDACTED>\"", line)
+		print line
+	}
+	'
+}
+
+redact_file() {
+	_src=$1; _dst=$2; _max=${3:-0}
+	[ -f "$_src" ] || return 0
+	if [ "$_max" -gt 0 ] 2>/dev/null; then
+		( tail -c "$_max" "$_src" 2>/dev/null || cat "$_src" 2>/dev/null ) | redact_stream > "$_dst"
+	else
+		redact_stream < "$_src" > "$_dst"
+	fi
+}
+
+# ---- 1. Build 01-summary.txt ---------------------------------------------------------------
+{
+	echo "=== addioCable Diagnostic Summary ==="
+	echo "Timestamp: $(date 2>/dev/null || echo unknown)"
+	echo "Uptime: $(cat /proc/uptime 2>/dev/null || echo unknown)"
+	echo "Kernel: $(uname -a 2>/dev/null || echo unknown)"
+	echo ""
+
+	echo "== Installed addioCable Hashes =="
+	for f in "$RW_OM/iap2/iap2bt" "$RW_OM/iap2/libcpaac.so" "$RW_OM/iap2/libhudshim.so" "$RW_OM/iap2/iap2_bridge.sh"; do
+		if [ -f "$f" ]; then
+			sha256sum "$f" 2>&1 || shasum -a 256 "$f" 2>&1 || ls -la "$f" 2>&1
+		else
+			echo "absent: $f"
+		fi
+	done
+	echo ""
+
+	echo "== Firmware & Platform =="
+	[ -f "$ETC_DIR/version.txt" ] && { echo "-- $ETC_DIR/version.txt --"; cat "$ETC_DIR/version.txt" 2>/dev/null; }
+	for vf in "$APP_DIR"/share/version/* "$APP_DIR"/share/version/MAINCONFIG.json; do
+		[ -f "$vf" ] && { echo "-- $vf (head) --"; head -n 30 "$vf" 2>/dev/null; break; }
+	done
+	[ -f /proc/cmdline ] && { echo "-- /proc/cmdline --"; cat /proc/cmdline 2>/dev/null; }
+	echo ""
+
+	echo "== Jailbreak & Smack State =="
+	ls -ld "$RW_OM"/../sinon* "$RW_OM"/../eris* /rw_data/sinon* /rw_data/eris* 2>/dev/null | head -n 20 || true
+	[ -f "$ETC_DIR/smack_setup.sh" ] && { echo "-- smack_setup.sh bringup-switch --"; grep -n 'bringup-switch' "$ETC_DIR/smack_setup.sh" 2>/dev/null || true; }
+	[ -f /sys/fs/smackfs/enforce ] && echo "smackfs/enforce: $(cat /sys/fs/smackfs/enforce 2>/dev/null)"
+	[ -f /sys/fs/smackfs/bringup-switch ] && echo "smackfs/bringup-switch: $(cat /sys/fs/smackfs/bringup-switch 2>/dev/null)"
+	if command -v chsmack >/dev/null 2>&1; then
+		echo "-- chsmack --"
+		chsmack "$RW_OM" "$RW_OM"/iap2/* "$RUN_DIR" "$RUN_DIR"/* 2>/dev/null | head -n 80 || true
+	fi
+	echo ""
+
+	echo "== Wireless Mode & Config =="
+	for cf in "$RW_OM/iap2/mode.conf" "$RUN_DIR/mode" "$RW_OM/iap2/extra.conf" "$RW_OM/iap2_extra.conf" \
+	          "$RW_OM/iap2/boot.trial" "$RW_OM/iap2/hudshim.trial" "$RW_OM/iap2/phones.cache"; do
+		if [ -f "$cf" ]; then
+			echo "-- $cf --"
+			cat "$cf" 2>/dev/null
+		fi
+	done
+	echo "-- flags --"
+	ls -la "$RW_OM/iap2/autostart" "$RW_OM/iap2/nohudshim" "$RW_OM/iap2/wiredboot" "$RW_OM/iap2/display.conf" "$RW_OM/iap2/display_stock" 2>&1 || true
+	echo ""
+
+	echo "== Key Processes =="
+	for pdir in /proc/[0-9]*; do
+		[ -r "$pdir/comm" ] || continue
+		_comm=$(cat "$pdir/comm" 2>/dev/null)
+		_cmd=$(tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null)
+		case "$_comm $_cmd" in
+			*AppProjection*|*iap2bt*|*vbtd*|*micommanager_userspace*|*CANService*|*AppNavi*|*AppHomeScreen*|*BluetoothHMI*|*ApplicationManager*|*wpa_supplicant*|*dhcpd*)
+				_pid=${pdir#/proc/}
+				_rss=$(awk '/^VmRSS:/{print $2 " " $3}' "$pdir/status" 2>/dev/null)
+				_smk=$(tr -d '\0\n' < "$pdir/attr/current" 2>/dev/null)
+				echo "PID=$_pid COMM=$_comm RSS=[${_rss:-?}] SMACK=[${_smk:-?}] CMD=$_cmd"
+				case "$_comm" in
+					AppProjection)
+						echo "  -- AppProjection maps --"
+						grep -E 'cpaac|CarPlay|AirPlay|AAP|linux-head-unit' "$pdir/maps" 2>/dev/null | head -n 30 || true
+						;;
+					micommanager_us*)
+						echo "  -- micommanager_userspace maps --"
+						grep -E 'libdlt|hudshim' "$pdir/maps" 2>/dev/null | head -n 20 || true
+						;;
+				esac
+				;;
+		esac
+	done
+	echo ""
+
+	echo "== Android Auto & CarPlay Runtime =="
+	ls -la "$RUN_DIR" /tmp/iAp2Socket* 2>&1 || true
+	if [ -f "$RUN_DIR/aa.env" ]; then
+		echo "-- $RUN_DIR/aa.env --"
+		cat "$RUN_DIR/aa.env" 2>/dev/null
+	fi
+	if [ -f "$RUN_DIR/state" ]; then
+		echo "-- $RUN_DIR/state (last 40 non-tap_event lines) --"
+		grep -v 'tap_event' "$RUN_DIR/state" 2>/dev/null | tail -n 40
+	fi
+	echo "-- active TCP/UDP sockets (:5288=14A8, :7000=1B58, :7099=1BBB) --"
+	if [ -r /proc/net/tcp ]; then
+		grep -iE ':14A8|:1B58|:1BBB' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | head -n 30 || true
+	fi
+	echo "-- active UNIX sockets (iAp2, aa_, cp_) --"
+	if [ -r /proc/net/unix ]; then
+		grep -E 'iAp2|aa_|cp_' /proc/net/unix 2>/dev/null | head -n 30 || true
+	fi
+	echo ""
+
+	echo "== Wi-Fi & RF =="
+	command -v wpa_cli >/dev/null 2>&1 && { echo "-- wpa_cli status --"; wpa_cli -p /var/run/wpa_supplicant -i wlan0 status 2>&1 || true; }
+	command -v iw >/dev/null 2>&1 && {
+		echo "-- iw dev wlan0 info --"; iw dev wlan0 info 2>&1 || true
+		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
+	}
+	if command -v wl >/dev/null 2>&1; then
+		echo "-- wl status/rate/chanspec/chanim_mode/assoclist --"
+		wl -i wlan0 status 2>&1 || true
+		wl -i wlan0 rate 2>&1 || true
+		wl -i wlan0 chanspec 2>&1 || true
+		wl -i wlan0 chanim_mode 2>&1 || true
+		wl -i wlan0 assoclist 2>&1 || true
+	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
+		echo "-- iap2bt wlcmd --"
+		"$RW_OM/iap2/iap2bt" wlcmd status 2>&1 || true
+		"$RW_OM/iap2/iap2bt" wlcmd chanspec 2>&1 || true
+	fi
+	command -v ip >/dev/null 2>&1 && { echo "-- ip addr wlan0 --"; ip addr show dev wlan0 2>&1 || true; }
+	echo ""
+
+	echo "== SocketCAN & EV SoC =="
+	command -v ip >/dev/null 2>&1 && { ip -details link show can0 2>&1 || true; ip -details link show can1 2>&1 || true; }
+	[ -f "$RUN_DIR/ev-soc" ] && { echo "-- ev-soc --"; cat "$RUN_DIR/ev-soc" 2>/dev/null; }
+	echo ""
+
+	echo "== VBTConfig.json =="
+	[ -f "$APP_DIR/data/vbt/VBTConfig.json" ] && cat "$APP_DIR/data/vbt/VBTConfig.json" 2>/dev/null || echo "absent"
+	echo ""
+
+	echo "== Systemd Services =="
+	if command -v systemctl >/dev/null 2>&1; then
+		for svc in om-iap2-boot.service om-hudshim-early.service vbtd.service; do
+			echo "-- $svc --"
+			systemctl is-enabled "$svc" 2>&1 || true
+			systemctl is-active "$svc" 2>&1 || true
+			systemctl status --no-pager -n 10 "$svc" 2>&1 || true
+		done
+		echo "-- failed units --"
+		systemctl --failed --no-legend 2>&1 | head -n 20 || true
+	else
+		echo "systemctl unavailable"
+	fi
+} | redact_stream > "$STAGE/01-summary.txt"
+
+# ---- 2. Copy & redact individual logs into staging logs/ -----------------------------------
+for f in INSTALL.log CONTROL.log SINON.log ERIS.log; do
+	redact_file "$USB/$f" "$STAGE/logs/$f" 204800
+done
+
+redact_file "$RW_OM/iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 262144
+redact_file "$RW_OM/iap2bt.log" "$STAGE/logs/iap2bt.log" 524288
+redact_file "$RW_OM/iap2-hudshim.log" "$STAGE/logs/iap2-hudshim.log" 262144
+redact_file "$RW_OM/iap2-ap.log" "$STAGE/logs/iap2-ap.log" 262144
+redact_file "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
+redact_file "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
+redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
+redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
+
+redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
+redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
+if [ -f "$RUN_DIR/iap2-chanmon.log" ]; then
+	redact_file "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
+elif [ -f "$RW_OM/iap2-chanmon.log" ]; then
+	redact_file "$RW_OM/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
+fi
+
+# ---- 3. Decoded DLT extracts (newest 2 .dlt files if dlt-convert exists) -------------------
+if command -v dlt-convert >/dev/null 2>&1; then
+	_dlt_files=""
+	for _dd in "$LOG_DATA/dltlog" "$LOG_DATA/standarddlt"; do
+		[ -d "$_dd" ] || continue
+		_found=$(ls -t "$_dd"/*.dlt 2>/dev/null | head -n 2)
+		if [ -n "$_found" ]; then
+			_dlt_files="$_found"
+			break
+		fi
+	done
+	if [ -n "$_dlt_files" ]; then
+		{
+			for _df in $_dlt_files; do
+				echo "--- DLT: $_df ---"
+				dlt-convert -a "$_df" 2>/dev/null
+			done
+		} | grep -aE ' APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|AAP|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
+		  | tail -n 400 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
+
+		{
+			for _df in $_dlt_files; do
+				echo "--- DLT: $_df ---"
+				dlt-convert -a "$_df" 2>/dev/null
+			done
+		} | grep -aE 'MMUS.*WRITE Data|04 cc|04 e8|06 3e|06 e7|01 15|01 23|01 e7|04 9b|sendTurnData|sendCluster|PE02|AppNavi|NaviInfo|TurnByTurn' \
+		  | tail -n 300 | redact_stream > "$STAGE/logs/dlt-cluster-tbt-can.txt"
+	fi
+fi
+
+# ---- 4. Kernel & crash summary -------------------------------------------------------------
+{
+	echo "== Backtraces & Ramoops =="
+	ls -lt "$LOG_DATA/backtrace" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/backtrace"
+	ls -lt "$LOG_DATA/ramoops" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/ramoops"
+	_newest_bt=$(ls -t "$LOG_DATA/backtrace"/* 2>/dev/null | head -n 1)
+	if [ -n "$_newest_bt" ] && [ -f "$_newest_bt" ]; then
+		echo "-- newest backtrace ($_newest_bt, last 8 KB) --"
+		tail -c 8192 "$_newest_bt" 2>/dev/null | tr -cd '\11\12\15\40-\176'
+		echo ""
+	fi
+	echo "== dmesg (last 300 lines) =="
+	dmesg 2>/dev/null | tail -n 300 || echo "dmesg unavailable"
+} | redact_stream > "$STAGE/logs/kernel-and-crashes.txt"
+
+# ---- 5. Assemble single-file addioCable-bugreport.txt (~100-400 KB, capped < 512 KB) -------
+append_section() {
+	_title=$1; _file=$2; _maxbytes=$3
+	[ -s "$_file" ] || return 0
+	echo ""
+	echo "===== $_title ====="
+	( tail -c "$_maxbytes" "$_file" 2>/dev/null || cat "$_file" 2>/dev/null )
+	echo ""
+}
+
+{
+	cat <<'EOF'
+================================================================================
+  addioCable Diagnostic Bug Report (Privacy-Redacted)
+================================================================================
+Wi-Fi passwords/PSKs, VINs, phone numbers, and unique device MAC addresses have
+been automatically redacted from this report.
+
+Attach THIS file (addioCable-bugreport.txt) directly to your GitHub Issue at:
+  https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose
+================================================================================
+
+EOF
+	cat "$STAGE/01-summary.txt"
+	append_section "INSTALL.log" "$STAGE/logs/INSTALL.log" 24576
+	append_section "CONTROL.log" "$STAGE/logs/CONTROL.log" 24576
+	append_section "iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 40960
+	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
+	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
+	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768
+	for _af in iap2-ap.log iap2-wpa5.log iap2-dhcp.log; do
+		append_section "$_af" "$STAGE/logs/$_af" 24576
+	done
+	append_section "dlt-projection-bt-wifi.txt" "$STAGE/logs/dlt-projection-bt-wifi.txt" 49152
+	append_section "dlt-cluster-tbt-can.txt" "$STAGE/logs/dlt-cluster-tbt-can.txt" 32768
+	append_section "kernel-and-crashes.txt" "$STAGE/logs/kernel-and-crashes.txt" 40960
+} > "$USB/addioCable-bugreport.txt"
+
+# ---- 6. Build addioCable-logs.tar.gz -------------------------------------------------------
+tar -czf "$USB/addioCable-logs.tar.gz" -C "$STAGE" . 2>/dev/null || true
+
+# ---- 7. Populate USB/collected/ and USB/diag/system.txt with REDACTED copies ---------------
+if [ -d "$USB/collected" ]; then
+	rm -rf "$USB/collected-prev"
+	mv "$USB/collected" "$USB/collected-prev" 2>/dev/null || true
+fi
+mkdir -p "$USB/collected" "$USB/diag"
+for _lf in "$STAGE"/logs/*; do
+	[ -f "$_lf" ] && cp "$_lf" "$USB/collected/$(basename "$_lf")" 2>/dev/null || true
+done
+# Only copy pcap if user explicitly armed collect-pcap
+if [ -f "$USB/collect-pcap" ] && [ -f "$RW_OM/iap2-udp.pcap" ]; then
+	cp "$RW_OM/iap2-udp.pcap" "$USB/collected/iap2-udp.pcap" 2>/dev/null || true
+fi
+cp "$STAGE/01-summary.txt" "$USB/diag/system.txt" 2>/dev/null || true
+
+sync 2>/dev/null || true
+
+# ---- 8. Write LOGS-READY.txt LAST after sync -----------------------------------------------
+_fw=$(head -n 1 "$ETC_DIR/version.txt" 2>/dev/null | tr -d '\r\n')
+[ -n "$_fw" ] || _fw="unknown"
+_mode=$(cat "$RUN_DIR/mode" 2>/dev/null || sed -n 's/^mode=//p' "$RW_OM/iap2/mode.conf" 2>/dev/null | head -n 1)
+[ -n "$_mode" ] || _mode="unknown"
+
+cat > "$USB/LOGS-READY.txt" <<EOF
+addioCable Diagnostic Logs Ready!
+=================================
+Timestamp: $(date 2>/dev/null || echo unknown)
+Firmware:  $_fw
+Mode:      $_mode
+
+All Wi-Fi passwords, VINs, phone numbers, and unique device MACs have been
+automatically redacted.
+
+HOW TO SHARE YOUR LOGS:
+  Drag and drop 'addioCable-bugreport.txt' (or 'addioCable-logs.tar.gz') into
+  your GitHub Issue:
+    https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose
+
+You can safely unplug this USB stick from your car now.
+EOF
+
+sync 2>/dev/null || true
+
+# ---- 9. Best-effort native head-unit popup (non-blocking, max 2s timeout) ------------------
+show_popup() {
+	command -v dbus-send >/dev/null 2>&1 || return 0
+	[ -f /tmp/session_appmgr.env ] && . /tmp/session_appmgr.env 2>/dev/null || true
+	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/session_appmgr 2>/dev/null)
+	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+		for _sp in $(pidof NotificationManager ApplicationManager AppHomeScreen 2>/dev/null); do
+			[ -r "/proc/$_sp/environ" ] || continue
+			DBUS_SESSION_BUS_ADDRESS=$(tr '\0' '\n' < "/proc/$_sp/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
+			[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && break
+		done
+	fi
+	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
+	export DBUS_SESSION_BUS_ADDRESS
+
+	_T="addioCable - Logs Ready"
+	_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+	_MS=10000
+	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }
+	_bytes() { printf %s "$1" | od -An -v -tu1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
+
+	_p="$(_le 1),$(_le 1),$(_le 0),$(_le 1028),$(_le "$_MS"),$(_le "$(printf %s "$_T" | wc -c)"),$(_le "$(printf %s "$_B" | wc -c)"),$(_le 1),$(_le 0),$(_le 0)"
+	_tb=$(_bytes "$_T"); _bb=$(_bytes "$_B")
+	[ -n "$_tb" ] && _p="$_p,$_tb"
+	[ -n "$_bb" ] && _p="$_p,$_bb"
+
+	dbus-send --session --print-reply --reply-timeout=2000 \
+		--dest=com.lge.hkmc.avn.appfunc.NotificationManager \
+		/com/lge/hkmc/avn/appfunc/notification \
+		com.lge.hkmc.avn.appfunc.appInterface.NotifySystemPopupRequest \
+		int32:250 "array:byte:$_p" >/dev/null 2>&1 || true
+}
+show_popup
+
+exit 0

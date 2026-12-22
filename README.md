@@ -13,7 +13,7 @@
 *Get in your car and drive — CarPlay & Android Auto start automatically over 5 GHz Wi-Fi.*
 *No external adapter box. No cable. No permanent firmware changes. 100% reversible in 20 seconds.*
 
-[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users)
+[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [Get Help & Logs](#troubleshooting--reporting-an-issue) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users)
 
 </div>
 
@@ -179,7 +179,7 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 <summary><strong>How do I set up Apple Maps EV Routing (charging stops & arrival battery %)?</strong></summary>
 
 1. If your iPhone was already paired on an older version of addioCable (or if Apple Maps previously added a `(null)` / `0%` vehicle on `v1.1.0`), first remove any old vehicle card in **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle**, then forget the car once in **iPhone Settings -> General -> CarPlay** and pair again so iOS caches your car's EV connectors and charging profile.
-2. Once CarPlay connects, open **Apple Maps** on your iPhone -> tap your **profile picture -> Vehicles -> Connect** and choose your preferred charging networks.
+2. Once CarPlay connects, open **Apple Maps** on your iPhone -> tap your **profile picture -> Vehicles -> Connect** and choose your preferred charging networks *(if the `Vehicles` section doesn't appear right away after pairing, restart the car screen once using the tiny pinhole button)*.
 3. Defaults are automatic (`77.4 kWh` + CCS2/Type 2 on IONIQ 6/5; `49.0 kWh` + CCS2/Type 2 on Inster). To customize battery capacity or North American CCS1 plugs, add `ev_battery_kwh=53.0` or `ev_plugs=Combo1:235000,J1772:10900` to `iap2/extra.conf` on the USB stick before installing (or `/rw_data/om/iap2_extra.conf` on the car).
 4. Note on charging indicators: Apple Maps' **Vehicles** list card on iPhone only displays battery `%` and *Last connected* (Apple's `VehicleBatteryView` has no charging bolt icon even on factory EV Routing vehicles); iOS uses the live charging & connector status during active EV charging-stop navigation (target-charge progress) and Siri battery queries.
 </details>
@@ -199,12 +199,26 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 
 ---
 
+## Troubleshooting & Reporting an Issue
+
+Running into a connection snag, Android Auto hang, or missing Turn-by-Turn on a new car model? Please open a [**GitHub Issue**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose) (rather than Discord chat, where logs get buried) and attach **`addioCable-bugreport.txt`**:
+
+1. **Prepare your USB stick:** Download **`addioCable-USB-Collect-Logs.zip`** from [**Releases**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) and unzip it onto your USB stick — **or** simply create an empty file named **`collect.txt`** *(or `collect`)* on your existing addioCable USB stick *(Mac/Linux CLI: `./install.sh --collect`)*.
+2. **Plug into your car (~15 seconds, no reboot):** Right after the issue happens (car **ON** and parked), plug the USB stick in and wait **10–15 seconds** until **"addioCable - Logs Ready"** pops up on the car screen, then unplug it.
+3. **Open a GitHub Issue:** Go to [**New Issue**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose) and drag **`addioCable-bugreport.txt`** from your USB stick directly into the issue box.
+
+> [!TIP]
+> **Safe to share publicly:** Wi-Fi passwords (`ap.psk`), VINs, phone numbers, and unique device MAC addresses are **automatically removed on the car** before writing `addioCable-bugreport.txt`. You can double-click `addioCable-bugreport.txt` in Notepad/TextEdit to review it yourself before uploading! Full guide: [docs/REPORTING-ISSUES.md](docs/REPORTING-ISSUES.md).
+
+---
+
 ## For Developers & Advanced Users
 
 Everything under the hood is preserved and documented in full:
 
 - **Detailed Guides:**
   - [docs/INSTALL.md](docs/INSTALL.md) — Full step-by-step install, update, mode switching, and troubleshooting guide
+  - [docs/REPORTING-ISSUES.md](docs/REPORTING-ISSUES.md) — How to grab auto-redacted logs (`addioCable-bugreport.txt`) and open a GitHub Issue
   - [docs/SUPPORTED.md](docs/SUPPORTED.md) — Supported vehicles, firmware builds, and exact SHA-256 preflight hashes
   - [docs/REPRODUCE.md](docs/REPRODUCE.md) — Manual from-scratch build commands & verification hashes
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Data path, boot sequence, and OEM integration

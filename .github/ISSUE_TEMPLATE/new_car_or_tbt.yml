@@ -1,0 +1,63 @@
+name: "New Car Compatibility / Missing Cluster or HUD Turn-by-Turn"
+description: "Report a new Hyundai/Kia Linux Gen5W_L model (e.g. i30 N, Kona, EV6, Sportage, e-Niro) or missing instrument-cluster / HUD Turn-by-Turn."
+title: "[Car / TBT Support]: "
+labels: ["enhancement", "car-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### How to capture everything we need to add Turn-by-Turn or model support (~1 minute)
+        Different Hyundai/Kia models use different instrument-cluster generations (`Gen3` E-GMP, `Classic 2D` Inster, `Gen2` i30 N / Kona / etc.). To help us support your cluster in one shot:
+        1. Start your car (**READY** mode, parked) and start any destination in the **car's built-in Hyundai/Kia Navigation** for **~15 seconds** (so the head unit logs your car's native cluster format), then cancel it.
+        2. Connect Wireless CarPlay (Apple Maps) or Wireless Android Auto (Google Maps) and start a route for **~15 seconds**.
+        3. Plug in your USB stick with **`addioCable-USB-Collect-Logs.zip`** (or an empty **`collect.txt`** file) and wait **10–15 seconds** until **"addioCable - Logs Ready"** appears on the car screen.
+        4. Unplug the USB stick and drag **`addioCable-bugreport.txt`** + **`addioCable-logs.tar.gz`** + a **photo of your instrument cluster** into the box below!
+
+  - type: input
+    id: car
+    attributes:
+      label: "Exact Car Brand, Model, Year & Trim / Region"
+      placeholder: "e.g. 2024 Hyundai i30 Sedan N (AUS), 2022 Kia EV6 GT-Line (EU), 2021 Kia e-Niro (EU)"
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: "Software & Model String (Settings -> General -> Version Info)"
+      placeholder: "e.g. CN7_N.AUS.S5W_L.001.001.260820 · Model: CN7AS.S5BLC.AAU"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: jailbreak
+    attributes:
+      label: "Jailbreak Used"
+      options:
+        - "SINON"
+        - "ERIS"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: status
+    attributes:
+      label: "What currently works and what is missing?"
+      placeholder: |
+        - Preflight / install: Passed
+        - Wireless CarPlay: Working
+        - Wireless Android Auto: Working
+        - Instrument cluster TBT: Not showing
+        - Windscreen HUD TBT: N/A (or Not showing)
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: "Attach addioCable-bugreport.txt, addioCable-logs.tar.gz, and a photo of your cluster / Version Info"
+      description: "Drag and drop the files directly into this box."
+      placeholder: "Drag and drop addioCable-bugreport.txt, addioCable-logs.tar.gz, and cluster photo here..."
+    validations:
+      required: true

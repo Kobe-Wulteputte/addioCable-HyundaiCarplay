@@ -25,6 +25,7 @@ Usage:
   ./install.sh /path/to/USB                      Install or update onto a specific USB stick
   ./install.sh --both /path/to/USB               Choose mode without prompt (--carplay, --aa, or --both)
   ./install.sh --rebuild [/path/to/USB]          Force a fresh build before copying to the USB stick
+  ./install.sh --collect [/path/to/USB]          Prepare the USB stick to collect privacy-redacted logs (no reboot)
   ./install.sh --uninstall [/path/to/USB]        Prepare the USB stick to completely uninstall addioCable
 
 Need to uninstall? You can also run: ./uninstall.sh
@@ -202,6 +203,8 @@ while [ $# -gt 0 ]; do
 			usage; exit 0 ;;
 		--uninstall)
 			MODE=uninstall; shift ;;
+		--collect|--logs)
+			MODE=collect; shift ;;
 		--rebuild)
 			REBUILD=1; shift ;;
 		--carplay)
@@ -231,6 +234,8 @@ done
 if [ -z "$V" ]; then
 	if [ "$MODE" = "uninstall" ]; then
 		pick_usb_stick "UNINSTALL addioCable"
+	elif [ "$MODE" = "collect" ]; then
+		pick_usb_stick "collect diagnostic logs"
 	else
 		pick_usb_stick "install/update addioCable"
 	fi
@@ -258,8 +263,46 @@ clear_markers() {
 	local m
 	for m in "${ALL_MARKERS[@]}"; do rm -f "$V/$m"; done
 	rm -f "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$V"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt] "$V/UNINSTALLED.txt"
+	rm -f "$V"/[Cc][Oo][Ll][Ll][Ee][Cc][Tt].[Tt][Xx][Tt] "$V"/[Cc][Oo][Ll][Ll][Ee][Cc][Tt]-[Kk][Ee][Ee][Pp].[Tt][Xx][Tt]
+	rm -f "$V"/[Ll][Oo][Gg][Ss] "$V"/[Ll][Oo][Gg][Ss].[Tt][Xx][Tt] "$V/LOGS-READY.txt"
 	rm -f "$V"/*.done
 }
+
+if [ "$MODE" = "collect" ]; then
+	if [ -f "$D/usb/payload.sh" ]; then
+		cp "$D/usb/payload.sh" "$V/payload.sh"
+	elif [ -f "$D/usb-control/payload.sh" ]; then
+		cp "$D/usb-control/payload.sh" "$V/payload.sh"
+	elif [ ! -f "$V/payload.sh" ]; then
+		echo "error: no payload.sh on $V and none found in $D" >&2; exit 1
+	fi
+	mkdir -p "$V/scripts"
+	if [ -f "$D/usb/scripts/collect_logs.sh" ]; then
+		cp "$D/usb/scripts/collect_logs.sh" "$V/scripts/collect_logs.sh"
+	elif [ -f "$D/scripts/collect_logs.sh" ]; then
+		cp "$D/scripts/collect_logs.sh" "$V/scripts/collect_logs.sh"
+	else
+		echo "error: collect_logs.sh not found in $D" >&2; exit 1
+	fi
+	clear_markers
+	printf '1\n' > "$V/collect"
+	sync
+	echo ""
+	echo "================================================================"
+	echo "  USB stick is ready to COLLECT DIAGNOSTIC LOGS ($V)"
+	echo "================================================================"
+	echo ""
+	echo "In your car (parked, car ON — does NOT reboot or change settings):"
+	echo "  1. Safely eject this USB stick from your computer."
+	echo "  2. Plug the USB stick into the car's front USB data port."
+	echo "  3. Wait ~15 seconds until the car screen pops up 'addioCable - Logs Ready'."
+	echo "  4. Unplug the USB stick, plug it into your computer, and attach"
+	echo "     'addioCable-bugreport.txt' to your GitHub Issue:"
+	echo "       https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose"
+	echo ""
+	echo "(Wi-Fi passwords, VINs, phone numbers, and unique MACs are automatically redacted.)"
+	exit 0
+fi
 
 if [ "$MODE" = "uninstall" ]; then
 	if [ ! -f "$V/payload.sh" ]; then

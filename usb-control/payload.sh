@@ -57,6 +57,29 @@ open_smack() {
 	chmod 666 "$1" 2>/dev/null
 	chsmack -a '*' "$1" 2>/dev/null
 }
+find_marker() {
+	_fm_want=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+	for _fm_f in "$usb_root"/*; do
+		[ -f "$_fm_f" ] || continue
+		_fm_b=$(basename "$_fm_f" | tr 'A-Z' 'a-z')
+		if [ "$_fm_b" = "$_fm_want" ] || [ "$_fm_b" = "${_fm_want}.txt" ]; then
+			printf '%s\n' "$_fm_f"
+			return 0
+		fi
+	done
+	return 1
+}
+has_marker() { [ -n "$(find_marker "$1")" ]; }
+consume_marker() {
+	_cm_want=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+	for _cm_f in "$usb_root"/*; do
+		[ -f "$_cm_f" ] || continue
+		_cm_b=$(basename "$_cm_f" | tr 'A-Z' 'a-z')
+		if [ "$_cm_b" = "$_cm_want" ] || [ "$_cm_b" = "${_cm_want}.txt" ]; then
+			mv -f "$_cm_f" "$usb_root/$1.done" 2>/dev/null
+		fi
+	done
+}
 
 log "=== control start usb_root=[$usb_root] bb=[$BB]"
 
@@ -226,68 +249,77 @@ if [ -f "$usb_root/pull-libs" ]; then
 fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
-if [ -f "$usb_root/collect" ] || [ -f "$usb_root/collect-keep" ]; then
-	if [ -d "$usb_root/collected" ]; then
-		rm -rf "$usb_root/collected-prev"
-		mv "$usb_root/collected" "$usb_root/collected-prev"
+if has_marker collect || has_marker logs || has_marker collect-keep; then
+	if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
+		sh "$usb_root/scripts/collect_logs.sh" "$usb_root"
+		log "collect: ran usb scripts/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+	elif [ -f /rw_data/om/iap2/collect_logs.sh ]; then
+		sh /rw_data/om/iap2/collect_logs.sh "$usb_root"
+		log "collect: ran /rw_data/om/iap2/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+	else
+		if [ -d "$usb_root/collected" ]; then
+			rm -rf "$usb_root/collected-prev"
+			mv "$usb_root/collected" "$usb_root/collected-prev"
+		fi
+		mkdir -p "$usb_root/collected"
+		for f in cpaac-live.log iap2bt.log iap2-bridge-boot.log iap2-hudshim.log iap2-on.out cluster-dbus.log iap2-ap.log; do
+			[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f" && log "collected $f"; }
+		done
+		[ -f /run/iap2bt/cpaac.log ] && { cp /run/iap2bt/cpaac.log "$usb_root/collected/cpaac-run.log"; log "collected cpaac-run.log"; }
+		[ -f /run/iap2bt/hud-shim.log ] && { cp /run/iap2bt/hud-shim.log "$usb_root/collected/hud-shim.log"; log "collected hud-shim.log"; }
+		for f in /run/iap2bt/iap2-chanmon.log /rw_data/om/iap2-chanmon.log; do
+			[ -f "$f" ] && { cp "$f" "$usb_root/collected/chanmon.log"; log "collected chanmon.log"; break; }
+		done
+		for f in settings-capture.log settings-capture-sys.log settings-capture.done; do
+			[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f"; log "collected $f"; }
+		done
+		[ -f /tmp/cluster-capture.out ] && { cp /tmp/cluster-capture.out "$usb_root/collected/cluster-capture.out"; log "collected cluster-capture.out"; }
+		for f in mode.conf phones.cache; do
+			[ -f "/rw_data/om/iap2/$f" ] && { cp "/rw_data/om/iap2/$f" "$usb_root/collected/$f"; log "collected $f"; }
+		done
+		mkdir -p "$usb_root/diag"
+		{
+			echo "== drm =="; ls /sys/class/drm 2>/dev/null
+			for st in /sys/class/drm/*/status; do [ -f "$st" ] && echo "$st: $(cat "$st" 2>/dev/null)"; done
+			echo "== connectors/modes =="; for m in /sys/class/drm/*/modes; do [ -f "$m" ] && echo "$m: $(head -3 "$m" 2>/dev/null | tr '\n' ' ')"; done
+			echo "== fb/graphics =="; ls -l /dev/fb* 2>/dev/null; ls /sys/class/graphics 2>/dev/null
+			echo "== dri =="; ls -l /dev/dri 2>/dev/null
+			echo "== wayland =="; command -v wayland-info >/dev/null 2>&1 && wayland-info 2>/dev/null | head -80
+			echo "== weston =="; command -v weston-info >/dev/null 2>&1 && weston-info 2>/dev/null | head -40
+			echo "== cmdline =="; cat /proc/cmdline 2>/dev/null
+			echo "== drm log =="; dmesg 2>/dev/null | grep -iE 'drm|display|cluster|dsi|panel|hdmi' | tail -40
+			echo "== procs =="; ps 2>/dev/null | grep -iE 'cluster|display|weston|wayland|qt' | head -20
+		} > "$usb_root/diag/display.txt" 2>&1
+		{
+			echo "== loadavg =="; cat /proc/loadavg 2>/dev/null
+			echo "== top =="; top -bn1 2>/dev/null | head -30
+			echo "== ps =="; ps 2>/dev/null | head -40
+			echo "== free =="; free 2>/dev/null
+			echo "== thermal/errors =="; dmesg 2>/dev/null | grep -iE 'thermal|throttl|watchdog|soft lockup|hung|oom|killed' | tail -40
+			echo "== wifi wl =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 status 2>&1; wl -i wlan0 rate 2>&1; wl -i wlan0 counters 2>&1; wl -i wlan0 assoclist 2>&1; }
+			echo "== wifi iw =="; command -v iw >/dev/null 2>&1 && { iw dev wlan0 info 2>&1; iw dev wlan0 link 2>&1; iw dev wlan0 station dump 2>&1; }
+			echo "== wifi chanspec =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 chanspec 2>&1; wl -i wlan0 chanim_mode 2>&1; wl -i wlan0 chanim_stats 2>&1; wl -i wlan0 interference 2>&1; }
+			echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_off 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
+			echo "== boot service =="; cat /rw_data/om/iap2/boot.trial 2>&1; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/once 2>&1
+			systemctl is-enabled om-iap2-boot.service 2>&1; systemctl is-active om-iap2-boot.service 2>&1
+			echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
+			echo "-- boot time --"; uptime 2>&1; cat /proc/uptime 2>&1; dmesg 2>/dev/null | grep -iE 'watchdog|soft lockup|oom|killed process|reboot' | tail -10
+			echo "== display override =="; ls -l /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock 2>&1; cat /rw_data/om/iap2/display.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.display 2>&1
+			echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
+			echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
+			echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
+			echo "== wireless mode & aa =="
+			echo "-- /rw_data/om/iap2/mode.conf --"; cat /rw_data/om/iap2/mode.conf 2>&1
+			echo "-- /run/iap2bt/mode --"; cat /run/iap2bt/mode 2>&1
+			echo "-- aa state --"; ls -l /run/iap2bt/aa.ready /run/iap2bt/aa.active /run/iap2bt/aa_spp.sock 2>&1
+			echo "-- /run/iap2bt/aa.env (redacted) --"; [ -f /run/iap2bt/aa.env ] && sed 's/^psk=.*/psk=<redacted>/' /run/iap2bt/aa.env 2>&1 || echo "absent"
+		} > "$usb_root/diag/system.txt" 2>&1
 	fi
-	mkdir -p "$usb_root/collected"
-	for f in cpaac-live.log iap2bt.log iap2-bridge-boot.log iap2-hudshim.log iap2-on.out cluster-dbus.log iap2-udp.pcap iap2-ap.log; do
-		[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f" && log "collected $f"; }
-	done
-	[ -f /run/iap2bt/cpaac.log ] && { cp /run/iap2bt/cpaac.log "$usb_root/collected/cpaac-run.log"; log "collected cpaac-run.log"; }
-	[ -f /run/iap2bt/hud-shim.log ] && { cp /run/iap2bt/hud-shim.log "$usb_root/collected/hud-shim.log"; log "collected hud-shim.log"; }
-	for f in /run/iap2bt/iap2-chanmon.log /rw_data/om/iap2-chanmon.log; do
-		[ -f "$f" ] && { cp "$f" "$usb_root/collected/chanmon.log"; log "collected chanmon.log"; break; }
-	done
-	for f in settings-capture.log settings-capture-sys.log settings-capture.done; do
-		[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f"; log "collected $f"; }
-	done
-	[ -f /tmp/cluster-capture.out ] && { cp /tmp/cluster-capture.out "$usb_root/collected/cluster-capture.out"; log "collected cluster-capture.out"; }
-	for f in mode.conf phones.cache; do
-		[ -f "/rw_data/om/iap2/$f" ] && { cp "/rw_data/om/iap2/$f" "$usb_root/collected/$f"; log "collected $f"; }
-	done
-	mkdir -p "$usb_root/diag"
-	{
-		echo "== drm =="; ls /sys/class/drm 2>/dev/null
-		for st in /sys/class/drm/*/status; do [ -f "$st" ] && echo "$st: $(cat "$st" 2>/dev/null)"; done
-		echo "== connectors/modes =="; for m in /sys/class/drm/*/modes; do [ -f "$m" ] && echo "$m: $(head -3 "$m" 2>/dev/null | tr '\n' ' ')"; done
-		echo "== fb/graphics =="; ls -l /dev/fb* 2>/dev/null; ls /sys/class/graphics 2>/dev/null
-		echo "== dri =="; ls -l /dev/dri 2>/dev/null
-		echo "== wayland =="; command -v wayland-info >/dev/null 2>&1 && wayland-info 2>/dev/null | head -80
-		echo "== weston =="; command -v weston-info >/dev/null 2>&1 && weston-info 2>/dev/null | head -40
-		echo "== cmdline =="; cat /proc/cmdline 2>/dev/null
-		echo "== drm log =="; dmesg 2>/dev/null | grep -iE 'drm|display|cluster|dsi|panel|hdmi' | tail -40
-		echo "== procs =="; ps 2>/dev/null | grep -iE 'cluster|display|weston|wayland|qt' | head -20
-	} > "$usb_root/diag/display.txt" 2>&1
-	{
-		echo "== loadavg =="; cat /proc/loadavg 2>/dev/null
-		echo "== top =="; top -bn1 2>/dev/null | head -30
-		echo "== ps =="; ps 2>/dev/null | head -40
-		echo "== free =="; free 2>/dev/null
-		echo "== thermal/errors =="; dmesg 2>/dev/null | grep -iE 'thermal|throttl|watchdog|soft lockup|hung|oom|killed' | tail -40
-		echo "== wifi wl =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 status 2>&1; wl -i wlan0 rate 2>&1; wl -i wlan0 counters 2>&1; wl -i wlan0 assoclist 2>&1; }
-		echo "== wifi iw =="; command -v iw >/dev/null 2>&1 && { iw dev wlan0 info 2>&1; iw dev wlan0 link 2>&1; iw dev wlan0 station dump 2>&1; }
-		echo "== wifi chanspec =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 chanspec 2>&1; wl -i wlan0 chanim_mode 2>&1; wl -i wlan0 chanim_stats 2>&1; wl -i wlan0 interference 2>&1; }
-		echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_off 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
-		echo "== boot service =="; cat /rw_data/om/iap2/boot.trial 2>&1; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/once 2>&1
-		systemctl is-enabled om-iap2-boot.service 2>&1; systemctl is-active om-iap2-boot.service 2>&1
-		echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
-		echo "-- boot time --"; uptime 2>&1; cat /proc/uptime 2>&1; dmesg 2>/dev/null | grep -iE 'watchdog|soft lockup|oom|killed process|reboot' | tail -10
-		echo "== display override =="; ls -l /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock 2>&1; cat /rw_data/om/iap2/display.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.display 2>&1
-		echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
-		echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
-		echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
-		echo "== wireless mode & aa =="
-		echo "-- /rw_data/om/iap2/mode.conf --"; cat /rw_data/om/iap2/mode.conf 2>&1
-		echo "-- /run/iap2bt/mode --"; cat /run/iap2bt/mode 2>&1
-		echo "-- aa state --"; ls -l /run/iap2bt/aa.ready /run/iap2bt/aa.active /run/iap2bt/aa_spp.sock 2>&1
-		echo "-- /run/iap2bt/aa.env (redacted) --"; [ -f /run/iap2bt/aa.env ] && sed 's/^psk=.*/psk=<redacted>/' /run/iap2bt/aa.env 2>&1 || echo "absent"
-	} > "$usb_root/diag/system.txt" 2>&1
-	if [ -f "$usb_root/collect-keep" ]; then
+	if has_marker collect-keep; then
 		log "collect done (collect-keep stays armed for the next insert)"
 	else
-		mv "$usb_root/collect" "$usb_root/collect.done" 2>/dev/null
+		consume_marker collect
+		consume_marker logs
 		log "collect done (no reboot)"
 	fi
 	[ -f "$usb_root/deploy" ] && log "collect done - deploy follows in this insert"
@@ -466,7 +498,7 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 	mkdir -p /rw_data/om/iap2 || { log "deploy: FAILED creating /rw_data/om/iap2 - aborting"; exit 1; }
 	chsmack -a '_' /rw_data/om /rw_data/om/iap2 2>/dev/null || true
 	rm -f /rw_data/om/iap2/hudshim_on
-	for f in iap2_bridge.sh iap2bt libcpaac.so libhudshim.so flight_watch.sh; do
+	for f in iap2_bridge.sh iap2bt libcpaac.so libhudshim.so flight_watch.sh collect_logs.sh; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if ! ( cp "$usb_root/iap2/$f" "/rw_data/om/iap2/$f.new" && chmod 755 "/rw_data/om/iap2/$f.new" && mv -f "/rw_data/om/iap2/$f.new" "/rw_data/om/iap2/$f" ); then
 			rm -f "/rw_data/om/iap2/$f.new"
@@ -476,6 +508,14 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		chsmack -a '_' "/rw_data/om/iap2/$f" 2>/dev/null || true
 		log "deployed $f"
 	done
+	if [ ! -f /rw_data/om/iap2/collect_logs.sh ] && [ -f "$usb_root/scripts/collect_logs.sh" ]; then
+		if cp "$usb_root/scripts/collect_logs.sh" /rw_data/om/iap2/collect_logs.sh.new 2>/dev/null && \
+		   chmod 755 /rw_data/om/iap2/collect_logs.sh.new 2>/dev/null && \
+		   mv -f /rw_data/om/iap2/collect_logs.sh.new /rw_data/om/iap2/collect_logs.sh 2>/dev/null; then
+			chsmack -a '_' /rw_data/om/iap2/collect_logs.sh 2>/dev/null || true
+			log "deployed collect_logs.sh (from scripts/)"
+		fi
+	fi
 	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
@@ -504,15 +544,15 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		log "hudshim-on with deploy"
 	fi
 	_wmode=""
-	if [ -f "$usb_root/mode-both" ]; then _wmode=both
-	elif [ -f "$usb_root/mode-aa" ]; then _wmode=aa
-	elif [ -f "$usb_root/mode-carplay" ]; then _wmode=carplay
+	if has_marker mode-both; then _wmode=both
+	elif has_marker mode-aa; then _wmode=aa
+	elif has_marker mode-carplay; then _wmode=carplay
 	fi
 	if [ -n "$_wmode" ]; then
 		printf 'mode=%s\n' "$_wmode" > /rw_data/om/iap2/mode.conf
 		open_smack /rw_data/om/iap2/mode.conf
 		for _mm in mode-carplay mode-aa mode-both; do
-			[ -f "$usb_root/$_mm" ] && mv "$usb_root/$_mm" "$usb_root/$_mm.done" 2>/dev/null
+			consume_marker "$_mm"
 		done
 		log "deploy: wireless mode set to $_wmode"
 	elif [ ! -f /rw_data/om/iap2/mode.conf ]; then
@@ -602,16 +642,16 @@ if [ -f "$usb_root/hudshim-on" ]; then
 fi
 
 # ---- Rebooting mode toggles ----------------------------------------------------------------
-if [ -f "$usb_root/mode-both" ] || [ -f "$usb_root/mode-aa" ] || [ -f "$usb_root/mode-carplay" ]; then
-	if [ -f "$usb_root/mode-both" ]; then _wmode=both
-	elif [ -f "$usb_root/mode-aa" ]; then _wmode=aa
+if has_marker mode-both || has_marker mode-aa || has_marker mode-carplay; then
+	if has_marker mode-both; then _wmode=both
+	elif has_marker mode-aa; then _wmode=aa
 	else _wmode=carplay; fi
 	mkdir -p /rw_data/om/iap2
 	printf 'mode=%s\n' "$_wmode" > /rw_data/om/iap2/mode.conf
 	open_smack /rw_data/om/iap2/mode.conf
 	echo 0 > /rw_data/om/iap2/boot.trial
 	for _mm in mode-carplay mode-aa mode-both; do
-		[ -f "$usb_root/$_mm" ] && mv "$usb_root/$_mm" "$usb_root/$_mm.done" 2>/dev/null
+		consume_marker "$_mm"
 	done
 	log "mode-$_wmode: wireless mode switched to $_wmode - rebooting"
 	reboot_hu; exit 0
@@ -645,9 +685,9 @@ if [ -f "$usb_root/chanim-on" ]; then
 	reboot_hu; exit 0
 fi
 
-if [ -f "$usb_root/reboot" ] || [ -f "$usb_root/reboot-hu" ]; then
-	mv "$usb_root/reboot" "$usb_root/reboot.done" 2>/dev/null
-	mv "$usb_root/reboot-hu" "$usb_root/reboot-hu.done" 2>/dev/null
+if has_marker reboot || has_marker reboot-hu; then
+	consume_marker reboot
+	consume_marker reboot-hu
 	log "reboot marker: restarting head unit"
 	reboot_hu; exit 0
 fi
@@ -688,19 +728,19 @@ if [ -f "$usb_root/display-stock" ]; then
 	reboot_hu; exit 0
 fi
 
-if [ -f "$usb_root/disable-ap" ]; then
+if has_marker disable-ap; then
 	rm -f /rw_data/om/iap2/autostart
-	mv "$usb_root/disable-ap" "$usb_root/disable-ap.done" 2>/dev/null
+	consume_marker disable-ap
 	log "disable-ap: autostart removed -> rebooting to stock (home Wi-Fi + SSH)"
 	reboot_hu; exit 0
 fi
 
-if [ -f "$usb_root/enable-ap" ]; then
+if has_marker enable-ap; then
 	mkdir -p /rw_data/om/iap2
 	: > /rw_data/om/iap2/autostart
 	echo 0 > /rw_data/om/iap2/boot.trial
 	[ -f /rw_data/om/iap2/hudshim.trial ] && echo 0 > /rw_data/om/iap2/hudshim.trial
-	mv "$usb_root/enable-ap" "$usb_root/enable-ap.done" 2>/dev/null
+	consume_marker enable-ap
 	log "enable-ap: autostart set, trial reset -> rebooting to CarPlay AP"
 	reboot_hu; exit 0
 fi

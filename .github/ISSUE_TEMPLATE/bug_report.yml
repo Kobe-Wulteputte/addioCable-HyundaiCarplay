@@ -1,0 +1,113 @@
+name: "Bug Report (CarPlay / Android Auto / TBT / EV Routing / Audio)"
+description: "Report a connection, display, audio, EV routing, or multi-phone switching issue with your auto-redacted USB log report."
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Before submitting — grab `addioCable-bugreport.txt` from your car (~15 seconds, no terminal!)
+        1. **Easiest:** Download **`addioCable-USB-Collect-Logs.zip`** from [**Latest Release**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) and unzip onto your USB stick *(or simply create an empty file named **`collect.txt`** on your existing addioCable USB stick)*.
+        2. Right after reproducing the issue (with your car **ON** and parked), plug the USB stick into the front USB data port and wait **10–15 seconds** until **"addioCable - Logs Ready"** pops up on the car screen (no reboot!).
+        3. Unplug the USB stick and drag **`addioCable-bugreport.txt`** into the **Logs** box below.
+        *(Wi-Fi passwords, VINs, phone numbers, and unique device MAC addresses are automatically removed on the car — you can open `addioCable-bugreport.txt` in Notepad/TextEdit to inspect it first. Full guide: [`docs/REPORTING-ISSUES.md`](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/blob/main/docs/REPORTING-ISSUES.md).)*
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Which feature is affected?"
+      options:
+        - "Wireless Android Auto (connection / startup / video)"
+        - "Wireless Apple CarPlay (connection / startup / video)"
+        - "Switching between multiple phones (Phone Connection menu)"
+        - "Dashboard / HUD Turn-by-Turn directions"
+        - "Apple Maps EV Routing / Battery %"
+        - "Audio / Microphone / Calls"
+        - "USB Install / Update / Screen Reboot"
+        - "Other"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "addioCable Version"
+      description: "Which release did you install? (Please test the latest release first if possible.)"
+      placeholder: "e.g. v1.1.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: "Which USB package / wireless mode are you using?"
+      options:
+        - "Both CarPlay & Android Auto (addioCable-USB-Install.zip — default)"
+        - "Apple CarPlay Only (addioCable-USB-Install-CarPlay-Only.zip / mode-carplay)"
+        - "Android Auto Only (addioCable-USB-Install-AndroidAuto-Only.zip / mode-aa)"
+    validations:
+      required: true
+
+  - type: input
+    id: car
+    attributes:
+      label: "Car Model, Model Year & Region"
+      placeholder: "e.g. 2023 Hyundai IONIQ 5 (EU), 2024 Hyundai IONIQ 6 (AU), 2025 Hyundai Inster (UK)"
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: "Car Software Version (Settings -> General -> Version Info)"
+      placeholder: "e.g. CE_E.EUR.S5W_L.001.001.260128 (or 260820)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: jailbreak
+    attributes:
+      label: "Which jailbreak is installed on the head unit?"
+      options:
+        - "SINON"
+        - "ERIS"
+        - "Other / Not sure"
+    validations:
+      required: true
+
+  - type: input
+    id: phone
+    attributes:
+      label: "Phone Model & OS Version"
+      placeholder: "e.g. Samsung Galaxy S24 Ultra (Android 16) / iPhone 16 Pro (iOS 26.2)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: "What happened & steps to reproduce?"
+      description: "Tell us what you did, what appeared on the car screen and phone screen, and whether a pinhole reset changed anything."
+      placeholder: |
+        1. Installed v1.1.2 and paired phone via Bluetooth.
+        2. Phone connected to Wi-Fi and showed "To continue, select Android Auto on your vehicle screen", while the car screen stayed on Phone Connection.
+        3. After a pinhole reset: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Attach addioCable-bugreport.txt (and optional photos/screenshots)"
+      description: "Drag and drop `addioCable-bugreport.txt` (and/or `addioCable-logs.tar.gz`) from your USB stick directly into this box so GitHub uploads it as a clickable link."
+      placeholder: "Drag and drop addioCable-bugreport.txt here..."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "Checklist"
+      options:
+        - label: "I attached `addioCable-bugreport.txt` (or `INSTALL.log` if installation was refused) and removed any personal photos/plates I don't want public."
+          required: true

@@ -16,15 +16,16 @@ After the car runs your action, it automatically renames the file to `<name>.don
 | **Switch to Both CarPlay & Android Auto** | `mode-both` | Yes |
 | **Pause addioCable (boot stock for home Wi-Fi / SSH)** | `disable-ap` | Yes |
 | **Turn addioCable back on** | `enable-ap` | Yes |
-| **Grab logs for troubleshooting** | `collect` | No |
+| **Grab safe, redacted logs (`addioCable-bugreport.txt`)** | `collect.txt` *(or `collect` / `logs.txt`)* | No *(shows on-screen popup)* |
 | **Restart the head unit cleanly (no pinhole needed)** | `reboot` | Yes |
 
 ### How to Create a Marker File (No Terminal)
-- **Windows:** Open the USB drive -> right-click empty space -> **New -> Text Document** -> name it e.g. `uninstall.txt` (or `disable-ap`).
-- **macOS / Linux:** In Terminal, `touch /Volumes/<YOUR_USB>/uninstall.txt` (or run `./uninstall.sh`).
+- **Windows:** Open the USB drive -> right-click empty space -> **New -> Text Document** -> name it e.g. `collect.txt`, `uninstall.txt`, or `disable-ap.txt` *(both with and without `.txt` are accepted automatically!)*.
+- **macOS / Linux:** In Terminal, run `./install.sh --collect` / `./uninstall.sh` (or `touch /Volumes/<YOUR_USB>/collect.txt`).
+- **Or download a 1-step zip:** `addioCable-USB-Collect-Logs.zip` and `addioCable-USB-Uninstall.zip` on [**Releases**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) require zero file creation.
 
 > [!NOTE]
-> Always plug in the USB stick while **parked** with the car in **READY** mode and the infotainment screen fully booted. For actions that reboot, wait ~10–20 seconds for the screen to restart, then unplug the stick. For non-rebooting actions like `collect`, wait ~10–15 seconds before unplugging.
+> Always plug in the USB stick while **parked** with the car in **READY** mode and the infotainment screen fully booted. For actions that reboot, wait ~10–20 seconds for the screen to restart, then unplug the stick. For `collect.txt`, wait ~10–15 seconds until **"addioCable - Logs Ready"** pops up on the car screen, then unplug and attach **`addioCable-bugreport.txt`** to a [GitHub Issue](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose) (see [`docs/REPORTING-ISSUES.md`](../docs/REPORTING-ISSUES.md)).
 
 ---
 
