@@ -254,7 +254,7 @@ Step 1 works: iOS accepts the description and opens both lanes. CarPlay itself s
 
 - One iOS button does both: heating 3-2-1-off, then ventilation 3-2-1-off. The whole cycle was sent and done by the
   car on the driver's seat, one frame per step, in about 0.15 s. Levels set in the car reach the phone.
-- Passenger seat: heating 3-2-1-off seen; ventilation not tried.
+- Passenger seat: heating 3-2-1-off seen in the log; ventilation works according to the driver (no log).
 - Known display fault: CarPlay shows ventilation 2 as 3 and 1 as 2. The phone itself writes -2 and -1 and gets the
   same values back, so the level is right and only iOS's drawing is off. No workaround known.
 
