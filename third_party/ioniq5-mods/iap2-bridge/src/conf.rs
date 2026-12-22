@@ -120,6 +120,11 @@ pub struct Conf {
 
 impl std::fmt::Debug for Conf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bt_mac_hex = format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            self.bt_mac[0], self.bt_mac[1], self.bt_mac[2],
+            self.bt_mac[3], self.bt_mac[4], self.bt_mac[5]
+        );
         f.debug_struct("Conf")
             .field("mode", &self.mode)
             .field("ssid", &self.ssid)
@@ -128,7 +133,7 @@ impl std::fmt::Debug for Conf {
             .field("wifi_iface", &self.wifi_iface)
             .field("name", &self.name)
             .field("name_pinned", &self.name_pinned)
-            .field("bt_mac", &self.bt_mac)
+            .field("bt_mac", &bt_mac_hex)
             .field("bt_mac_source", &self.bt_mac_source)
             .field("fifo", &self.fifo)
             .field("tx_fifo", &self.tx_fifo)

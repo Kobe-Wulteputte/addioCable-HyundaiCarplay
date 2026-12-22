@@ -72,7 +72,8 @@
 #define AAC_LC_44K_STEREO (1ULL << 22)
 #define AAC_LC_48K_STEREO (1ULL << 23)
 #define OPUS_MONO_16K_24K ((1ULL << 28) | (1ULL << 29))
-#define OPUS_MONO_ALL (OPUS_MONO_16K_24K | (1ULL << 30))
+#define OPUS_MONO_48K (1ULL << 30)
+#define OPUS_MONO_ALL (OPUS_MONO_16K_24K | OPUS_MONO_48K)
 #define ERR_PARAM ((int32_t)0xffffe5a9)
 #define ERR_FORMAT ((int32_t)0xffffe5b1)
 #define CONV_MAGIC 0x63706161u
@@ -89,6 +90,7 @@
 #define LOG_MAX_BYTES (4u * 1024u * 1024u)
 #define OPUS48_FLAG CPAAC_RUNDIR "/cpaac.opus48"
 #define ALERTPCM_FLAG CPAAC_RUNDIR "/cpaac.alertpcm"
+#define ALTOPUS48_FLAG CPAAC_RUNDIR "/cpaac.altopus48"
 #define DISPLAY_CONF CPAAC_RUNDIR "/cpaac.display"
 #define MARGIN_CONF CPAAC_RUNDIR "/cpaac.margin"
 #define SMOOTH_CONF CPAAC_RUNDIR "/cpaac.smooth"
@@ -291,12 +293,15 @@ EXPORT int32_t AirPlayInfoArrayAddAudioFormat(void **arr, uint32_t type, const v
 		out_only = 0;
 	}
 	if (!disabled() && (both || out_only)) {
-		uint64_t opus = both && access(OPUS48_FLAG, F_OK) != 0 ? OPUS_MONO_16K_24K : OPUS_MONO_ALL;
-		L("audioFormats: %u/%s in 0x%llx -> 0x%llx, out 0x%llx -> 0x%llx (+Opus)", type,
+		uint64_t opus = both
+			? (access(OPUS48_FLAG, F_OK) != 0 ? OPUS_MONO_16K_24K : OPUS_MONO_ALL)
+			: (access(ALTOPUS48_FLAG, F_OK) == 0 ? OPUS_MONO_48K : OPUS_MONO_ALL);
+		L("audioFormats: %u/%s in 0x%llx -> 0x%llx, out 0x%llx -> 0x%llx (+Opus%s)", type,
 		  is_type(audio_type, "default") ? "default" : is_type(audio_type, "alert") ? "alert" :
 		  is_type(audio_type, "telephony") ? "telephony" : "speechRecognition",
 		  (unsigned long long)in, (unsigned long long)(both ? in | opus : in),
-		  (unsigned long long)out, (unsigned long long)(out | opus));
+		  (unsigned long long)out, (unsigned long long)(out | opus),
+		  (!both && opus == OPUS_MONO_48K) ? " 48k-only" : "");
 		if (both) in |= opus;
 		out |= opus;
 	}

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-22 (`v1.1.14`: Extend diagnostic log privacy redaction for D-Bus/decimal MACs & navigation routes, add persistent `AltAudio` 48 kHz PCM/Opus A/B controls, and bundle `IONIQ Tools v2.4.3`)
+
+- **Diagnostic Log Privacy Hardening (`scripts/collect_logs.sh`, `src/conf.rs` — reported & synthetic-verified by `@Adrixop95` in Issue #2):**
+  - Extended `redact_stream` (`--redact-stdin`) to sanitize BlueZ/`vbtd` D-Bus object-path MACs (`/dev_XX_XX_XX_XX_XX_XX` -> `/dev_XX_XX_XX_xx_xx_XX`), hyphenated MACs (`XX-XX-XX-XX-XX-XX`), and 6-byte decimal MAC arrays (`[d0, d1, d2, xx, xx, d5]`), and formatted `Conf::bt_mac` as colon-hex in `Debug` logs.
+  - Added comprehensive navigation PII redaction across `iap2bt.log`, `cpaac-run.log`, and DLT extracts: CarPlay/Android Auto street names (`after Some(...)`, `road Some(...)`, `road=`, `CurrentRoadName`), destinations (`destination Some(...)`, `DestinationName`), street names embedded in maneuver/lane descriptions (`hud: lane set ...`, `ManeuverDescription`, `description`), and UTF-16LE ISO-TP street payloads (`0x6E7` / `0x49B` in `MMUS WRITE Data`).
+- **Persistent `AltAudio` (`101/default` & `100/alert`) 48 kHz Audio A/B Switches (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh` — `#2`):**
+  - Over Wi-Fi, when `101/default` (`AltAudio` voice prompts, e.g. Yanosik / navigation announcements) advertises `OPUS_MONO_ALL` (`16/24/48 kHz`), iOS selects `0x10000000` (`Opus 16 kHz Mono`, 8 kHz Nyquist ceiling + `48k -> 16k -> 48k` resampling), whereas Wired CarPlay uses stock `0x8000` (`48 kHz 16-bit Stereo LPCM`).
+  - Added `cpaac.altopus48` (`OPUS_MONO_48K`, offering `48 kHz Opus + 48 kHz Stereo PCM` without the `16/24 kHz` Opus bits on output-only streams) alongside `cpaac.alertpcm` (`48 kHz Stereo PCM` only), and added persistent zero-rebuild USB marker toggles (`alertpcm-on`/`alertpcm-off`, `altopus48-on`/`altopus48-off` stored in `/rw_data/om/iap2/`).
+- **Bundled `IONIQ Tools v2.4.3` in `IONIQ-AIO-USB-*.zip`:**
+  - Includes matching diagnostic log privacy redaction in `IONIQ Tools` (`backend/collect_logs.sh`).
+
 ## 2026-12-22 (`v1.1.13`: Fix Wireless/Wired Android Auto `DeviceManager` `mDeviceType` permanent wedge & duplicate RFCOMM teardown race, fix USB installer black-screen reboot hang, and bundle `IONIQ Tools v2.4.2`)
 
 - **Wireless & Wired Android Auto `DeviceManager` `mDeviceType` permanent-wedge fix & reconnect hardening (`vendor/aawireless.c`, `src/main.rs` — diagnosed from `@TjanneAR`'s Issue #16 2024 Hyundai IONIQ 5 EU `260128` + Pixel 6a Android 17 logs & `liblinux-head-unit.so` disassembly):**

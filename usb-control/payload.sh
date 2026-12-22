@@ -208,7 +208,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -438,6 +438,40 @@ if [ -f "$usb_root/margin-off" ] || [ -f "$usb_root/margin-on" ]; then
 	open_smack /run/iap2bt/cpaac.margin
 	log "margin: extra_ms=$MV written live (run + persistent)"
 	for m in margin-off margin-on; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	exit 0
+fi
+
+if [ -f "$usb_root/alertpcm-on" ] || [ -f "$usb_root/alertpcm-off" ]; then
+	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	if [ -f "$usb_root/alertpcm-on" ]; then
+		rm -f /rw_data/om/iap2/altopus48 /run/iap2bt/cpaac.altopus48
+		: > /rw_data/om/iap2/alertpcm
+		: > /run/iap2bt/cpaac.alertpcm
+		open_smack /rw_data/om/iap2/alertpcm
+		open_smack /run/iap2bt/cpaac.alertpcm
+		log "alertpcm-on: 100/alert + 101/default (AltAudio prompts) set to 48 kHz stereo PCM only (persistent; reconnect CarPlay or reboot)"
+	else
+		rm -f /rw_data/om/iap2/alertpcm /run/iap2bt/cpaac.alertpcm
+		log "alertpcm-off: restored default Opus advertisement on 100/alert + 101/default"
+	fi
+	for m in alertpcm-on alertpcm-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	exit 0
+fi
+
+if [ -f "$usb_root/altopus48-on" ] || [ -f "$usb_root/altopus48-off" ]; then
+	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	if [ -f "$usb_root/altopus48-on" ]; then
+		rm -f /rw_data/om/iap2/alertpcm /run/iap2bt/cpaac.alertpcm
+		: > /rw_data/om/iap2/altopus48
+		: > /run/iap2bt/cpaac.altopus48
+		open_smack /rw_data/om/iap2/altopus48
+		open_smack /run/iap2bt/cpaac.altopus48
+		log "altopus48-on: 100/alert + 101/default (AltAudio prompts) set to 48 kHz Opus + 48 kHz PCM only (no 16/24 kHz Opus; persistent)"
+	else
+		rm -f /rw_data/om/iap2/altopus48 /run/iap2bt/cpaac.altopus48
+		log "altopus48-off: restored default Opus advertisement on 100/alert + 101/default"
+	fi
+	for m in altopus48-on altopus48-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
 fi
 
