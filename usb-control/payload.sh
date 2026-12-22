@@ -51,7 +51,33 @@ fi
 log() { echo "$(date 2>/dev/null) $*" >> "$usb_root/CONTROL.log"; "$BB" sync 2>/dev/null || sync; }
 reboot_hu() {
 	"$BB" sync 2>/dev/null || sync
-	/sbin/reboot 2>/dev/null || systemctl reboot 2>/dev/null || reboot
+	# Detach reboot into /tmp and exit payload.sh immediately so synchronous USB listeners
+	# (SINON usbautomount / ERIS) release open handles on $usb_root and never deadlock
+	# systemd's umount.target -> systemd-reboot.service on a black screen.
+	cat > /tmp/.hu-reboot.sh <<'EOF'
+#!/bin/sh
+cd /tmp || exit 0
+BB_BIN=${1:-/bin/busybox}
+USB_MNT=${2:-}
+sleep 1
+"$BB_BIN" sync 2>/dev/null || sync 2>/dev/null || true
+if [ -n "$USB_MNT" ]; then
+	umount -l "$USB_MNT" 2>/dev/null || "$BB_BIN" umount -l "$USB_MNT" 2>/dev/null || true
+fi
+/bin/systemctl --no-block reboot 2>/dev/null || systemctl --no-block reboot 2>/dev/null || true
+sleep 3
+"$BB_BIN" sync 2>/dev/null || sync 2>/dev/null || true
+/bin/systemctl --force reboot 2>/dev/null || /sbin/reboot -f 2>/dev/null || "$BB_BIN" reboot -f 2>/dev/null || reboot -f 2>/dev/null
+EOF
+	chmod 755 /tmp/.hu-reboot.sh 2>/dev/null || true
+	if command -v setsid >/dev/null 2>&1; then
+		( cd /tmp && setsid /bin/sh /tmp/.hu-reboot.sh "$BB" "$usb_root" </dev/null >/dev/null 2>&1 & )
+	elif "$BB" setsid true >/dev/null 2>&1; then
+		( cd /tmp && "$BB" setsid /bin/sh /tmp/.hu-reboot.sh "$BB" "$usb_root" </dev/null >/dev/null 2>&1 & )
+	else
+		( cd /tmp && nohup /bin/sh /tmp/.hu-reboot.sh "$BB" "$usb_root" </dev/null >/dev/null 2>&1 & )
+	fi
+	exit 0
 }
 open_smack() {
 	chmod 666 "$1" 2>/dev/null

@@ -42,10 +42,17 @@
 
 #define AAW_BUF_SIZE    4096
 
+/* liblinux-head-unit.so enum DeviceType (verified from DeviceManager::setDeviceType @ 0x5d9d0) */
+#define AA_DEV_TYPE_USB   0
+#define AA_DEV_TYPE_WIFI  1
+#define AA_DEV_TYPE_NONE  2
+
 /* ---- Global state for QTimer / TCP / VideoSink interposers ---- */
 static int g_aaw_want_capture = 0;
 static int g_aaw_hooks_active = 0;
 static int g_aa_tcp_fd = -1;
+static uint64_t g_aa_tcp_accept_gen = 0;
+static uint64_t g_aa_tcp_accept_ms = 0;
 static void *g_caap_ctrl = NULL;
 static pthread_t g_aaw_tid;
 static int g_aaw_tid_valid = 0;
@@ -99,6 +106,7 @@ typedef unsigned char (*IsAapEstFn)(void *);
 typedef void (*SetWifiSvcFn)(void *, unsigned char);
 typedef void (*CloseTcpConnFn)(void *, unsigned char);
 typedef int (*GetDevTypeFn)(void *);
+typedef void (*SetDevTypeFn)(void *, int);
 typedef void (*ClearDlmFn)(void *, const CxxString *, unsigned char);
 typedef const CxxString *(*GetConnDevIdFn)(void *);
 typedef void (*RemoveDevFn)(void *, const CxxString *);
@@ -116,6 +124,7 @@ typedef struct {
 	SetWifiSvcFn set_wifi_svc;
 	CloseTcpConnFn close_tcp_conn;
 	GetDevTypeFn get_dev_type;
+	SetDevTypeFn set_dev_type;
 	ClearDlmFn clear_dlm;
 	GetConnDevIdFn get_conn_dev_id;
 	RemoveDevFn remove_dev_id;
@@ -478,8 +487,14 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 
 	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
 	if (dm) {
-		if (wait_gal_stop && syms->get_dev_type) {
-			for (int w = 0; w < 12 && syms->get_dev_type(dm) == 1 /* DEVICE_TYPE_WIFI */; w++) {
+		/* Wait up to 2.5 s for GAL's reader thread to notice SHUT_RDWR / ByeBye and run
+		 * DeviceManager::disconnectDevice() BEFORE we clear DeviceListManager; otherwise
+		 * disconnectDevice() sees an empty connectedDeviceId and skips setDeviceType(NONE=2). */
+		if (wait_gal_stop) {
+			for (int w = 0; w < 125; w++) {
+				int est_now = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
+				int dt_now = syms->get_dev_type ? syms->get_dev_type(dm) : AA_DEV_TYPE_NONE;
+				if (!est_now && dt_now != AA_DEV_TYPE_WIFI) break;
 				usleep(20000);
 			}
 		}
@@ -506,6 +521,14 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 		}
 		if (dlm && syms->remove_dev_rfcomm && have_path) {
 			syms->remove_dev_rfcomm(dlm, &path_cxx);
+		}
+		/* Guarantee mDeviceType is restored from WIFI(1) to NONE(2) so subsequent Wireless AA
+		 * (:5288 setAcquirementDeviceType(1)) and physical Wired USB AA (setAcquirementDeviceType(0))
+		 * can never wedge on getDeviceType() != DEVICE_TYPE_NONE(2). Never overwrite USB(0). */
+		if (syms->get_dev_type && syms->set_dev_type &&
+		    syms->get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+			cpaac_log_ext("aaw: resetting stale DeviceManager mDeviceType WIFI(1) -> NONE(2)");
+			syms->set_dev_type(dm, AA_DEV_TYPE_NONE);
 		}
 	}
 
@@ -573,9 +596,14 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		     was_established, handover_deadline_ms, pty_to_bt, bt_to_pty);
 
 	if (syms->is_aap_est) {
-		for (int w = 0; w < 20 && syms->is_aap_est(aa_main) != 0; w++) {
+		for (int w = 0; w < 50 && syms->is_aap_est(aa_main) != 0; w++) {
 			usleep(20000);
 		}
+	}
+	if (dm && syms->get_dev_type && syms->set_dev_type &&
+	    (!syms->is_aap_est || !syms->is_aap_est(aa_main)) &&
+	    syms->get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+		syms->set_dev_type(dm, AA_DEV_TYPE_NONE);
 	}
 	unlink(AAW_ACTIVE_FILE);
 	return 1;
@@ -670,6 +698,8 @@ static void tune_accepted_aa_client(int cfd)
 			SetsockoptFn fn = real_setsockopt_fn();
 			if (fn) apply_aa_tcp_tuning(fn, cfd, local.ss_family);
 			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_aa_tcp_accept_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
+			__atomic_add_fetch(&g_aa_tcp_accept_gen, 1, __ATOMIC_ACQ_REL);
 			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
 		}
 	}
@@ -859,6 +889,7 @@ static void *aaw_thread(void *arg)
 	syms.set_wifi_svc    = (SetWifiSvcFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager14setWifiServiceEb");
 	syms.close_tcp_conn  = (CloseTcpConnFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager18closeTcpConnectionEb");
 	syms.get_dev_type    = (GetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13getDeviceTypeEv");
+	syms.set_dev_type    = (SetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13setDeviceTypeE10DeviceType");
 	syms.clear_dlm       = (ClearDlmFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager22clearDeviceListManagerERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
 	syms.get_conn_dev_id   = (GetConnDevIdFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager20getConnectedDeviceIdB5cxx11Ev");
 	syms.remove_dev_id     = (RemoveDevFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager28removeDeviceInfoWithDeviceIdERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
@@ -971,6 +1002,8 @@ static void *aaw_thread(void *arg)
 	char pty_path[128] = "";
 	int was_established = 0;
 	double handover_deadline_ms = 0.0;
+	double session_start_ms = 0.0;
+	uint64_t session_accept_gen = 0;
 	FwdBuf pty_to_bt = { {0}, 0, 0 };
 	FwdBuf bt_to_pty = { {0}, 0, 0 };
 
@@ -1079,11 +1112,11 @@ static void *aaw_thread(void *arg)
 					if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
 
 					if (dm && syms.get_dev_type && syms.is_aap_est) {
-						for (int w = 0; w < 50 && syms.get_dev_type(dm) == 1 && !syms.is_aap_est(aa_main); w++) {
+						for (int w = 0; w < 50 && syms.get_dev_type(dm) == AA_DEV_TYPE_WIFI && !syms.is_aap_est(aa_main); w++) {
 							usleep(20000);
 						}
 					}
-					/* Ensure no stale mDeviceId / TCP state lingers in DeviceListManager before setWifiConnectionInfo */
+					/* Ensure no stale mDeviceId / TCP / mDeviceType=WIFI(1) state lingers before setWifiConnectionInfo */
 					if (dm) {
 						void *dlm = *(void **)((char *)dm + 0x40);
 						const CxxString *cid = (dlm && syms.get_conn_dev_id) ? syms.get_conn_dev_id(dlm) : NULL;
@@ -1101,7 +1134,16 @@ static void *aaw_thread(void *arg)
 							if (syms.remove_dev_id) syms.remove_dev_id(dlm, &id_cxx);
 							cxx_str_destroy(&syms, &id_cxx);
 						}
+						if (syms.get_dev_type && syms.set_dev_type &&
+						    (!syms.is_aap_est || !syms.is_aap_est(aa_main)) &&
+						    syms.get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+							cpaac_log_ext("aaw: clearing stale DeviceManager mDeviceType WIFI(1) -> NONE(2) before WPP start");
+							syms.set_dev_type(dm, AA_DEV_TYPE_NONE);
+						}
 					}
+
+					session_start_ms = aaw_mono_ms();
+					session_accept_gen = __atomic_load_n(&g_aa_tcp_accept_gen, __ATOMIC_ACQUIRE);
 
 					int32_t freq_mhz = env.freq;
 					AaWifiInfo winfo;
@@ -1211,7 +1253,11 @@ static void *aaw_thread(void *arg)
 		/* 5. Periodic session state check */
 		if (pty_m >= 0) {
 			int est = syms.is_aap_est ? (syms.is_aap_est(aa_main) != 0) : 0;
-			if (est && !was_established) {
+			double now_ms = aaw_mono_ms();
+			uint64_t cur_accept_gen = __atomic_load_n(&g_aa_tcp_accept_gen, __ATOMIC_ACQUIRE);
+			uint64_t cur_accept_ms = __atomic_load_n(&g_aa_tcp_accept_ms, __ATOMIC_ACQUIRE);
+			if (est && !was_established &&
+			    (cur_accept_gen != session_accept_gen || (now_ms - session_start_ms) >= 1200.0)) {
 				was_established = 1;
 				handover_deadline_ms = 0.0;
 				write_status_file(AAW_ACTIVE_FILE, "1\n");
@@ -1220,8 +1266,13 @@ static void *aaw_thread(void *arg)
 				cpaac_log_ext("aaw: wireless Android Auto session ENDED - resetting PTY");
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+			} else if (!est && !was_established && cur_accept_gen != session_accept_gen &&
+				   cur_accept_ms > 0 && (now_ms - (double)cur_accept_ms) > 8000.0) {
+				cpaac_log_ext("aaw: :5288 client accepted but AAP not established after 8 s - resetting wedged DeviceManager state");
+				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			} else if (!est && rfcomm_fd < 0 && handover_deadline_ms > 0.0 &&
-				   aaw_mono_ms() > handover_deadline_ms) {
+				   now_ms > handover_deadline_ms) {
 				cpaac_log_ext("aaw: TCP :5288 handover timed out (45 s) - resetting PTY");
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
