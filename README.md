@@ -26,11 +26,12 @@ Check **3 things** before you start (takes 30 seconds in your car):
 1. **Supported car model (Linux Gen5W_L infotainment — *not* ccNC):**
    - **Hyundai IONIQ 6** — Verified
    - **Hyundai Inster** — Verified
-   - **Hyundai IONIQ 5** — Supported (Gen3 cluster & imperial miles/yards verified)
-   - *Not supported:* Android-based Gen5W screens, ccNC screens, or cars without a Wi-Fi chip inside the head unit (some Kia EV6 trims).
+   - **Kia EV6** *(Wi-Fi-equipped trims)* — Verified
+   - **Hyundai IONIQ 5** — Verified
+   - *Not supported:* Android-based Gen5W screens, ccNC screens, or cars physically built without a Wi-Fi chip inside the head unit (some base Kia EV6 trims).
 2. **Software version ends in `260128` or `260820`:**
    - In your car, open **Settings -> General -> Version Info** and check the last 6 digits of **Software Version** (e.g., `...S5W_L.001.001.260128` or `...260820`).
-3. **Your head unit is already rooted/jailbroken** (e.g. SINON) so it can run a `payload.sh` script from a USB stick.
+3. **Your head unit is already rooted/jailbroken** (e.g. `SINON` or `ERIS`) so it can run a `payload.sh` script from a USB stick.
 
 > [!TIP]
 > **Built-in safety check:** Before installing anything, the USB stick checks your exact car software and Wi-Fi hardware. If your car isn't supported, it stops immediately, writes why to `INSTALL.log` on the stick, and **changes nothing**.
@@ -43,7 +44,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 
 | Feature | Status | Notes |
 |---|:---:|---|
-| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6 & Inster) |
+| **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster & Kia EV6) |
 | **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |

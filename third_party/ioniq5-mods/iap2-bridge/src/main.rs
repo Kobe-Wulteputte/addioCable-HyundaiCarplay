@@ -1702,11 +1702,17 @@ async fn run(c: conf::Conf) {
                     if let Some(mut old) = tun.take() {
                         let _ = old.shutdown().await;
                     }
-                    if session.as_ref().is_some_and(|s| s.gated) {
-                        if let Some(mut old) = session.take() {
-                            log!("tunnel started - closing idle BT resync session #{}", old.sid);
-                            let _ = old.wr.shutdown().await;
-                        }
+                    if let Some(mut old) = session.take() {
+                        log!(
+                            "tunnel started - closing BT iAP2 session #{}{}",
+                            old.sid,
+                            if old.gated {
+                                " (idle resync)"
+                            } else {
+                                " (handed over to Wi-Fi tunnel)"
+                            }
+                        );
+                        let _ = old.wr.shutdown().await;
                     }
                     np.reset();
                     bt_watch.on_tunnel_start();
@@ -3005,5 +3011,18 @@ mod tests {
             super::fallback_after_inbound_silence(conf::WirelessMode::CarPlay),
             aa::SppProto::CarPlay
         );
+    }
+
+    #[tokio::test]
+    async fn closing_bt_duplex_write_half_signals_eof_to_link_reader() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let (_rd, mut wr) = tokio::io::split(ours);
+        // Simulate tunnel::Up::Start shutting down and dropping the old BT session write half
+        wr.shutdown().await.unwrap();
+        drop(wr);
+        let mut buf = [0u8; 16];
+        let n = theirs.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "BT link stream must observe immediate EOF on Wi-Fi tunnel handover");
     }
 }

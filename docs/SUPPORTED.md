@@ -7,7 +7,7 @@ On your car's infotainment screen, open:
 
 Check **Software Version**:
 - Look for **`S5W_L`** (Linux Gen5W_L) ending in **`260128`** or **`260820`** (for example: `CE_E.EUR.S5W_L.001.001.260128` or `...260820`).
-- Your head unit also needs to be **rooted/jailbroken** (able to run `payload.sh` from a USB stick, e.g. SINON).
+- Your head unit also needs to be **rooted/jailbroken** (able to run `payload.sh` from a USB stick, e.g. `SINON` or `ERIS`).
 
 > [!TIP]
 > **Not sure?** It is completely safe to try — the USB installer checks your exact system files and Wi-Fi chip *before* touching anything. If your car isn't supported, it stops cleanly, explains why in `INSTALL.log`, and changes nothing.
@@ -20,7 +20,8 @@ Check **Software Version**:
 |---|---|:---:|:---:|:---:|---|
 | **Hyundai IONIQ 6** | `260128` / `260820` | Verified | Working | Gen3 cluster + HUD (km & miles) | **Verified** |
 | **Hyundai Inster (EU)** | `260128` / `260820` | Verified | Working | 2D cluster (auto-detected) | **Verified** |
-| **Hyundai IONIQ 5** | `260128` / `260820` | Supported | Supported | Gen3 cluster + HUD (imperial miles/yards verified) | **Supported** |
+| **Kia EV6 (Wi-Fi-equipped trims)** | `260128` / `260820` | Verified | Working | Gen3 cluster + HUD + Apple Maps EV Routing | **Verified** |
+| **Hyundai IONIQ 5** | `260128` / `260820` | Verified | Verified | Gen3 cluster + HUD (km & miles) | **Verified** |
 | **Other Linux Gen5W_L cars** with matching software & Wi-Fi chip | `260128` / `260820` | Supported | Supported | Auto-detected (`3gen` default) | Allowed by safety check |
 | **Older or newer Gen5W_L builds** (not `260128` / `260820`) | Other | — | — | — | **Blocked by safety check** *(update car firmware or port via `docs/REPRODUCE.md`)* |
 | **Cars without a Wi-Fi chip** *(e.g. some Kia EV6 trims)* | Any | — | — | — | **Not supported** *(hardware has no Wi-Fi radio; wired CarPlay/AA only)* |

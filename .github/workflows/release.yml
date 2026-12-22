@@ -99,7 +99,7 @@ jobs:
           cat <<'NOTES' > /tmp/release-notes.md
           ## Ready-to-Use USB Stick Packages (No Building · No Terminal Required)
 
-          Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit (**IONIQ 6**, **IONIQ 5**, **Inster**).
+          Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit with Broadcom Wi-Fi (**Hyundai IONIQ 6**, **Hyundai IONIQ 5**, **Hyundai Inster**, **Kia EV6**).
 
           ### Which file should I download?
           - **`addioCable-USB-Install.zip`** *(Recommended for most people)* — Enables **Both Wireless Apple CarPlay & Wireless Android Auto** (also updates any existing installation in-place).

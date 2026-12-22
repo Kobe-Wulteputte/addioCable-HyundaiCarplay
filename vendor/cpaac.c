@@ -828,6 +828,8 @@ static int session_is_wireless(void *session)
 	return tt == 0x02 || tt == 0x20 || tt == 0x40;
 }
 
+static void cpaac_reset_screen_take_state(void);
+
 /* returns 1 if the command was ours (iAPSendMessage carried to the bridge) */
 static int session_command(void *session, const void *cmd, const void *params, const char *via)
 {
@@ -853,6 +855,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
 		pthread_mutex_unlock(&g_sess_mu);
+		cpaac_reset_screen_take_state();
 		tun_send(1, NULL, 0);
 		return 0;
 	}
@@ -900,10 +903,141 @@ EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 	}
 	pthread_mutex_unlock(&g_sess_mu);
 	if (ended) {
+		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended (%lu in, %lu out, %lu failed)", g_tun_in, g_tun_out, g_tun_fail);
 	}
 	if (real) real(session);
+}
+
+/* ---- CarPlay first-tap RequestUI screen-take promotion (Issue #9) ----
+ * When Wireless CarPlay connects while the head unit is still on the boot Safety Disclaimer
+ * (APP_STANDBY), AppProjection initializes CarPlay in screen(accessory) (Borrow, scr.type=2).
+ * On the user's FIRST tap on the Home Screen CarPlay icon (CCarPlayCtrl::showWindowFG, reason=41,
+ * m_enteredOnce==0), stock AppProjection calls CCarPlayCtrl::handleEventModes(13), which has an
+ * OEM bug (`if (history->screen.type == 1 || history->screen.type == 2) return;` at 0xcb0d9) that
+ * skips CarPlayAppFrameworkChangeModes(Screen=Take) and calls CarPlayAppFrameworkRequestUI("")
+ * while priv->currentModes.screen (+0x1f0) is still 2 (accessory). iOS ignores RequestUI until the
+ * accessory takes the screen resource, causing ApplicationManager to freeze for 10 s and abort
+ * with `ResponseHandler::rollbackTransition [1][11][110]` on the first tap.
+ *
+ * Fix: track CarPlayAppFrameworkChangeModes(Screen=Take) calls and, if AppProjection invokes
+ * CarPlayAppFrameworkRequestUI while priv->currentModes.screen (+0x1f0) != 1 (controller) with no
+ * recent Screen=Take, promote automatically with the exact Screen=Take ModeChanges struct that
+ * handleEventModes(14) sends (type=1, priority=500, takeConstraint=500, borrowConstraint=100).
+ * Opt-out: /run/iap2bt/cpaac.norequi_take. */
+#define NOREQUI_TAKE_FLAG CPAAC_RUNDIR "/cpaac.norequi_take"
+
+typedef struct {
+	char    *_M_p;
+	uint64_t _M_string_length;
+	char     _M_local_buf[16];
+} Cxx11EmptySsoString; /* 32 bytes: GCC libstdc++ std::__cxx11::basic_string<char> SSO */
+
+typedef struct {
+	int32_t             type;
+	int32_t             priority;
+	int32_t             take_constraint;
+	int32_t             borrow_constraint;
+	Cxx11EmptySsoString borrow_id;
+} CpFrameworkResourceChange; /* 48 bytes (0x30) */
+
+typedef struct {
+	CpFrameworkResourceChange audio;       /* +0x00..+0x2F */
+	CpFrameworkResourceChange screen;      /* +0x30..+0x5F */
+	int32_t                   speech;      /* +0x60 */
+	int32_t                   phone_call;  /* +0x64 */
+	int32_t                   turn_by_turn;/* +0x68 */
+	int32_t                   _pad;        /* +0x6C */
+	const char               *reason;      /* +0x70 */
+} CpFrameworkModeChanges; /* 120 bytes (0x78), passed by invisible reference in %rsi */
+
+typedef char CpModeChangesSizeCheck[(sizeof(CpFrameworkModeChanges) == 0x78) ? 1 : -1];
+
+typedef int32_t (*CpChangeModesFn)(void *priv, void *changes);
+typedef int32_t (*CpRequestUIFn)(void *priv, const char *in_url);
+
+static pthread_mutex_t g_mode_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_last_screen_take_priv;
+static double g_last_screen_take_ms;
+
+static void cpaac_reset_screen_take_state(void)
+{
+	pthread_mutex_lock(&g_mode_mu);
+	g_last_screen_take_priv = NULL;
+	g_last_screen_take_ms = 0.0;
+	pthread_mutex_unlock(&g_mode_mu);
+}
+
+EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges(
+	void *priv, void *changes)
+{
+	static CpChangeModesFn real;
+	if (!real)
+		real = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+	if (!real) return ERR_PARAM;
+	if (!disabled() && priv && changes) {
+		const CpFrameworkModeChanges *mc = (const CpFrameworkModeChanges *)changes;
+		if (mc->screen.type == 1) {
+			pthread_mutex_lock(&g_mode_mu);
+			g_last_screen_take_priv = priv;
+			g_last_screen_take_ms = mono_ms();
+			pthread_mutex_unlock(&g_mode_mu);
+		} else if (mc->screen.type == 2 || mc->screen.type == 3) {
+			pthread_mutex_lock(&g_mode_mu);
+			if (g_last_screen_take_priv == priv) {
+				g_last_screen_take_ms = 0.0;
+			}
+			pthread_mutex_unlock(&g_mode_mu);
+		}
+	}
+	return real(priv, changes);
+}
+
+EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
+	void *priv, const char *in_url)
+{
+	static CpRequestUIFn real;
+	static CpChangeModesFn real_cm;
+	if (!real)
+		real = (CpRequestUIFn)next("_Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc");
+	if (!real) return ERR_PARAM;
+
+	if (!disabled() && priv && access(NOREQUI_TAKE_FLAG, F_OK) != 0) {
+		void *sess = *(void * const *)((const unsigned char *)priv + 0x240);
+		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
+		if (sess != NULL && cur_screen != 1) {
+			double now = mono_ms();
+			int need_take = 0;
+			pthread_mutex_lock(&g_mode_mu);
+			if (g_last_screen_take_priv != priv || g_last_screen_take_ms <= 0.0 ||
+			    (now - g_last_screen_take_ms) >= 750.0) {
+				g_last_screen_take_priv = priv;
+				g_last_screen_take_ms = now;
+				need_take = 1;
+			}
+			pthread_mutex_unlock(&g_mode_mu);
+
+			if (need_take) {
+				if (!real_cm)
+					real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+				if (real_cm) {
+					CpFrameworkModeChanges mc;
+					memset(&mc, 0, sizeof mc);
+					mc.audio.borrow_id._M_p = mc.audio.borrow_id._M_local_buf;
+					mc.screen.type = 1;              /* kAirPlayTransferType_Take */
+					mc.screen.priority = 500;        /* kAirPlayTransferPriority_UserInitiated */
+					mc.screen.take_constraint = 500; /* kAirPlayConstraint_UserInitiated */
+					mc.screen.borrow_constraint = 100;/* kAirPlayConstraint_Anytime */
+					mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
+					int32_t cm_rc = real_cm(priv, &mc);
+					L("requestUI: screen mode=%d (not controller) - promoted with ChangeModes(Screen=Take) -> %d",
+					  (int)cur_screen, (int)cm_rc);
+				}
+			}
+		}
+	}
+	return real(priv, in_url);
 }
 
 /* the phone's SETUP requests (session, then streams) and the receiver's replies, for comparing
