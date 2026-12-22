@@ -42,7 +42,7 @@ done unless the logs on the stick say so.
 5. Car (user): engine/accessory on, head unit fully started; insert the stick. The payload runs
    `scripts/preflight.sh` first. If refused, read `INSTALL.log` and stop — nothing was changed.
    If OK, it deploys, sets autostart and reboots; remove the stick while it reboots.
-6. Pair the iPhone once over Bluetooth; the AP is `IONIQ6-CarPlay`. Verify `INSTALL.log`,
+6. Pair the iPhone once over Bluetooth; the AP is auto-named per model (`IONIQ5/6-CarPlay`, `Inster-CarPlay`, `EV6-CarPlay`; `Hyundai-CarPlay` fallback). Verify `INSTALL.log`,
    `CONTROL.log`, `collected/`, `/rw_data/om/iap2-bridge-boot.log`, `iap2bt.log`, and the
    screen/audio/Apple Maps TBT. The audio must show, in the boot log,
    `play-position mode: exact frames` and `delay smoothing: default`, and in

@@ -196,7 +196,7 @@ impl Conf {
         .into_iter()
         .find_map(|(m, src)| Some((parse_mac(&m?)?, src.to_string())))
         .unwrap_or(([0; 6], "NONE - identification will carry a zero Bluetooth address".to_string()));
-        let ssid = get("ssid", "Ioniq5-CarPlay");
+        let ssid = get("ssid", "Hyundai-CarPlay");
         let name_pinned = kv.get("name").is_some_and(|s| !s.trim().is_empty());
         let name = kv
             .get("name")

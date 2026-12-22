@@ -49,7 +49,7 @@ This guide walks you through installing, updating, or removing **addioCable** (W
 
 1. On the car screen, go to **Settings -> Device Connections -> Bluetooth -> Add New**.
 2. Pair your phone over Bluetooth:
-   - **iPhone:** Tap **"Use CarPlay"** when iOS prompts you. Wireless CarPlay launches automatically over the car's 5 GHz Wi-Fi hotspot (`IONIQ6-CarPlay`, `IONIQ5-CarPlay`, or `Inster-CarPlay`).
+   - **iPhone:** Tap **"Use CarPlay"** when iOS prompts you. Wireless CarPlay launches automatically over the 5 GHz Wi-Fi hotspot auto-named from the head unit's model (`IONIQ5-CarPlay`, `IONIQ6-CarPlay`, `Inster-CarPlay`, `EV6-CarPlay`; `Hyundai-CarPlay` fallback).
    - **Android:** Make sure **Wireless Android Auto** is enabled in your phone's Android Auto settings, then accept the prompt. Wireless Android Auto launches automatically over the 5 GHz hotspot.
 3. Next time you start the car, it connects automatically in a few seconds.
 

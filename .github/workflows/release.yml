@@ -61,7 +61,7 @@ jobs:
             test -f "$T/iap2/libcpaac.so"
             test -f "$T/iap2/libhudshim.so"
             test -f "$T/iap2/iap2_bridge.sh"
-            grep -q '^SSID=IONIQ6-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$T/iap2/iap2_bridge.sh"
+            grep -q '^SSID=Hyundai-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$T/iap2/iap2_bridge.sh"
             ( cd "$T" && sha256sum -c SHA256SUMS >/dev/null )
             rm -rf "$T"
           done

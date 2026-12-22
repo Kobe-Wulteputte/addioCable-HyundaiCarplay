@@ -12,7 +12,7 @@ flowchart LR
   subgraph HU ["Head unit (Linux)"]
     vbtd["vbtd (patched copy)<br/>SPP tap + open-kick"]
     iap2bt["iap2bt (LIVI)<br/>iAP2 accessory"]
-    ap["wlan0 AP<br/>IONIQ6-CarPlay · 5 GHz ch149"]
+    ap["wlan0 AP<br/>IONIQ5/6-CarPlay · 5 GHz ch149"]
     app["AppProjection<br/>(stock AirPlay receiver)"]
     alsa["DeviceALSA<br/>plug:main_mixer"]
   end

@@ -128,10 +128,10 @@ if [ "$MAKE_ZIPS" = 1 ]; then
 	P260820="$BD/vbtd_patch_260820.inc"; [ -s "$BD/out/vbtd_patch_260820.inc" ] && P260820="$BD/out/vbtd_patch_260820.inc"
 	PATCH_260820_INC="$P260820" python3 -I "$BD/gen_iap2_bridge.py" \
 		"$D/templates/iap2_bridge.sh.in" "$P260128" "$BD/out/cpaac.inc" \
-		"$PUBTMP/usb/iap2/iap2_bridge.sh" "IONIQ6-CarPlay" "__AUTO_PER_CAR_PSK__" "$BD/out/hudshim.inc" >/dev/null
+		"$PUBTMP/usb/iap2/iap2_bridge.sh" "Hyundai-CarPlay" "__AUTO_PER_CAR_PSK__" "$BD/out/hudshim.inc" >/dev/null
 	chmod 755 "$PUBTMP/usb/iap2/iap2_bridge.sh"
 	bash -n "$PUBTMP/usb/iap2/iap2_bridge.sh"
-	grep -q '^SSID=IONIQ6-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$PUBTMP/usb/iap2/iap2_bridge.sh" || {
+	grep -q '^SSID=Hyundai-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$PUBTMP/usb/iap2/iap2_bridge.sh" || {
 		echo "error: public zip iap2_bridge.sh missing __AUTO_PER_CAR_PSK__" >&2; exit 1
 	}
 	if [ -s "$BD/AP.txt" ]; then
