@@ -11,8 +11,8 @@
 //!                    7.5 degree steps), `<HUD code> 00 00 ff <metres LE> f0 00` up to 999 m,
 //!                    else `<HUD code> 00 00 ff <km LE> f1 <tenths<<4>`; 09/0A calculating,
 //!                    03 guidance ended
-//!   0x63E/0x641      TBT list distances (`<t1<<4|u1> <t3<<4|t2> <d1 LE> <d2 LE> <d3 LE>`,
-//!                    0x641 `ff ff ff <u2<<4|u1> <u3> ff ff ff`; u=0 m, 1 km, F none)
+//!   0x63E distances  `<t1<<4|u1> <u2<<4|t2> <d1 LE> <d2 LE> <d3 LE>` (this turn, next turn;
+//!                    u=0 m, 1 km, 2 mi, 4 yd, F none; t = tenths). 0x641 only on guidance end.
 //!   0x640 approach   `<metres to the turn LE> 00 00 ff ff ff <bar %>` (bar 90..10 over 400 m)
 //!   0x4E8 destination `<tenths<<4 | unit> <ETA h> <ETA m> <arrow> <distance LE> 60 00`
 //!   text, via the micom's own ISO-TP (`AA 04 03 <n> <id> <len> <msg> 00 <xor>`), on 0x6E7:
@@ -473,16 +473,14 @@ fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<u8>) -> Sub {
             }
         }
     } else {
-        match phone_unit {
-            Some(1) => Sub::Meters,
-            Some(2) | Some(3) => Sub::Km,
-            _ => {
-                if dist_m < 1000 {
-                    Sub::Meters
-                } else {
-                    Sub::Km
-                }
-            }
+        // Metric follows the magnitude, as the built-in nav does: metres below 1 km, km from 1 km.
+        // The phone's unit is not used here: Apple Maps keeps "km" on approach (585 m was shown
+        // as 0.5 km on the IONIQ 6 cluster, 2026-12-22).
+        let _ = phone_unit;
+        if dist_m < 1000 {
+            Sub::Meters
+        } else {
+            Sub::Km
         }
     }
 }
@@ -1121,11 +1119,15 @@ impl Hud {
                     }
                 };
                 let next = |k: u16| cur.and_then(|c| r.maneuvers.get(&(c + k)));
-                let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().map(|n| n.distance_between.unwrap_or(0));
+                // Google Maps leaves distance_between unset on most maneuvers: send "no distance"
+                // (unit F) rather than 0 m.
+                let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().and_then(|n| n.distance_between);
                 let (u1, t1, w1) = list_entry(Some(dist), r.dist_to_maneuver_units);
                 let (u2, t2, w2) = list_entry(next_gap(1), None);
-                let (u3, t3, w3) = list_entry(next_gap(2), None);
-                f.can.push((0x63E, [(t1 << 4) | u1, (t3 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
+                let (_, _, w3) = list_entry(next_gap(2), None);
+                // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
+                // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
+                f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
                 f.can.push((0x4E8, match r.dist_remaining {
                     Some(rem_m) => {
@@ -1135,7 +1137,6 @@ impl Hud {
                     }
                     None => [0xFF, 0xFF, 0xFF, arrow, 0xFF, 0xFF, 0xFF, 0x00],
                 }));
-                f.can.push((0x641, [0xFF, 0xFF, 0xFF, (u2 << 4) | u1, u3, 0xFF, 0xFF, 0xFF]));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination);
                 f.street = (!street.is_empty()).then(|| text_street(&street));
                 let mut codes = vec![lk.code];
@@ -1522,6 +1523,11 @@ mod tests {
         // metric
         assert_eq!(sub_for(500, false, None), Sub::Meters);
         assert_eq!(sub_for(1500, false, None), Sub::Km);
+        // metric with the phone's km unit on approach: metres below 1 km, as the built-in nav
+        assert_eq!(sub_for(585, false, Some(2)), Sub::Meters);
+        assert_eq!(sub_for(999, false, Some(3)), Sub::Meters);
+        assert_eq!(sub_for(1000, false, Some(2)), Sub::Km);
+        assert_eq!(sub_for(1500, false, Some(1)), Sub::Km);
         // iAP2/LIVI unit classification
         assert_eq!(unit_is_imperial(Some(7)), Some(true));
         assert_eq!(unit_is_imperial(Some(4)), Some(true));
@@ -2163,17 +2169,22 @@ mod tests {
         h.on_frame(&upd(0, 7755, 25200));
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x4CC, [0x42, 0x00, 0x00, 0xFF, 0x07, 0x00, 0xF1, 0x70]));
-        // 0x63E: entry 1 = 7.7 km (b0=0x71, b2..3=07 00), entry 2 = 14.2 km (t2=2), entry 3 = none (t3=0xF -> b1=0xF2, b6..7=FF FF)
-        assert_eq!(f.can[1], (0x63E, [0x71, 0xF2, 0x07, 0x00, 0x0E, 0x00, 0xFF, 0xFF]));
-        // 0x641: u1=1 (km), u2=1 (km) -> b3=0x11; u3=0xF (none) -> b4=0x0F
-        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0x11, 0x0F, 0xFF, 0xFF, 0xFF]));
+        // 0x63E: entry 1 = 7.7 km (b0=0x71, b2..3=07 00), entry 2 = 14.2 km (b1 = u2=1 km <<4 | t2=2),
+        // entry 3 = none (b6..7=FF FF); no 0x641 while guiding
+        assert_eq!(f.can[1], (0x63E, [0x71, 0x12, 0x07, 0x00, 0x0E, 0x00, 0xFF, 0xFF]));
+        assert!(f.can.iter().all(|(id, _)| *id != 0x641));
+
+        // Google Maps: next maneuver without distance_between -> "no distance", not 0 m
+        h.on_frame(&man(1, 29, Some(7), None, "D 559"));
+        h.on_frame(&upd(0, 7755, 25200));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[1], (0x63E, [0x71, 0xFF, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
 
         // 14,215 m on final maneuver #1 (no #2/#3): 14.2 km -> 60 00 00 FF 0E 00 F1 20
         h.on_frame(&upd(1, 14215, 18000));
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x0E, 0x00, 0xF1, 0x20]));
         assert_eq!(f.can[1], (0x63E, [0x21, 0xFF, 0x0E, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
-        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF1, 0x0F, 0xFF, 0xFF, 0xFF]));
 
         // 5,991 m -> 5.9 km: 60 00 00 FF 05 00 F1 90
         h.on_frame(&upd(1, 5991, 9500));
@@ -2185,7 +2196,6 @@ mod tests {
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x9B, 0x03, 0xF0, 0x00]));
         assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x9B, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
-        assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF0, 0x0F, 0xFF, 0xFF, 0xFF]));
     }
 
     #[test]
