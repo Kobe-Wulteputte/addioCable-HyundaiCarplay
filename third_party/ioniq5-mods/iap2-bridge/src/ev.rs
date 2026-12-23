@@ -561,14 +561,13 @@ pub fn encode_aa_energy_model_live(
         (30.0, 950),
         (40.0, 1_800),
     ];
-    let mut aux_map = Vec::with_capacity(84);
+    // Unlike fields 3, 5 and 8 there is no wrapper message: each point is its own field 7.
     for &(temp_c, aux_w) in &AUX_CURVE {
         let mut pt = Vec::with_capacity(12);
         pb_f32(&mut pt, 1, temp_c);
         pb_wrapped_u64(&mut pt, 4, aux_w);
-        pb_bytes(&mut aux_map, 7, &pt);
+        pb_bytes(&mut out, 7, &pt);
     }
-    pb_bytes(&mut out, 7, &aux_map);
 
     // Field 8: DC charge-time lookup tables integrated from field 4's charging curve
     // (headroom_wh = cap_wh - energy_wh -> seconds to full, per DC charger tier).
@@ -2524,6 +2523,21 @@ mod tests {
         }
     }
 
+    /// Field 7 as Google Maps reads it: (outside C, total W) per entry.
+    fn aux_by_temp(model: &[u8]) -> Vec<(f32, u64)> {
+        decode_pb_fields(model)
+            .into_iter()
+            .filter(|(f, _)| *f == 7)
+            .map(|(_, v)| {
+                let PbVal::Bytes(b) = v else { panic!("field 7 must be a submessage") };
+                match &decode_pb_fields(b)[..] {
+                    [(1, PbVal::Fixed32(t)), (4, PbVal::Bytes(w))] => (f32::from_le_bytes(*t), unwrap_u64(w)),
+                    _ => panic!("field 7 must hold a temperature (1) and a power (4)"),
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn aa_ev_connectors_and_energy_model_wire_schema() {
         assert_eq!(aa_ev_connectors(PLUGS), vec![5, 2]); // CCS2 + Type 2
@@ -2548,7 +2562,7 @@ mod tests {
         let model = encode_aa_energy_model(&eu, 55_728);
         let top = decode_pb_fields(&model);
         let top_ids: Vec<u32> = top.iter().map(|(f, _)| *f).collect();
-        assert_eq!(top_ids, vec![1, 2, 3, 4, 5, 7, 8]);
+        assert_eq!(top_ids, vec![1, 2, 3, 4, 5, 7, 7, 7, 7, 7, 7, 7, 8]);
 
         // Field 1: VehicleEnergyInfo
         let f1 = match top[0].1 {
@@ -2621,8 +2635,13 @@ mod tests {
         assert_eq!(f5.len(), 8);
         assert!(f5.iter().all(|(id, _)| *id == 4));
 
+        // Field 7: Auxiliary power vs outside temperature, one field per point
+        let f7 = aux_by_temp(&model);
+        assert_eq!(f7.len(), 7);
+        assert_eq!((f7[0], f7[4]), ((-20.0, 2_800), (20.0, 400)));
+
         // Field 8: Monotonic DC time-to-full tables across 3 charger tiers
-        let f8 = match top[6].1 {
+        let f8 = match top[12].1 {
             PbVal::Bytes(b) => decode_pb_fields(b),
             _ => panic!(),
         };
