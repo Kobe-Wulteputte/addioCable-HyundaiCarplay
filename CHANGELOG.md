@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.12`: Bundle `IONIQ Tools v2.7.3` in AIO installer with in-app `Classic` / `Ultra` CarPlay Climate Style toggle (`#40`))
+
+- **All-in-One (`IONIQ-AIO-USB-*.zip`) Updated to `IONIQ Tools v2.7.3` (`docs/VEHICLE-STATE.md`, requested by `@Th0masDB` in Issue #40):**
+  - Bundled [`IONIQ Tools v2.7.3`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.7.3), adding a dedicated **CarPlay Climate Style (`Classic` | `Ultra`)** row in **IONIQ Control -> CarPlay & SSH** directly beneath **CarPlay Climate & Car Page (`Off` | `View` | `Temp` | `Full`)** so users can switch between Classic bottom-dock climate and Full CarPlay Ultra (`Climate` & `Vehicle` apps + `Settings -> Themes`) right on the head unit screen without USB marker files (`vs-classic` / `vs-ultra`), while keeping climate permission levels (`Off` / `View` / `Temp` / `Full`) and UI style (`Classic` / `Ultra`) independently configurable.
+
 ## 2026-12-23 (`v1.2.11`: Broadcom `CYW88359` SoftAP A-MPDU / WMM U-APSD / P2P / CIM stability fixes, `no-vht` & `band-24` markers, and `flight-recorder` log bundling (`#34`))
 
 - **Broadcom `CYW88359` (`4359b1`) SoftAP Periodic A-MPDU Freeze & Disconnect Fixes (`templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `scripts/flight_watch.sh`, `scripts/collect_logs.sh`, reported by `@Fikatje` on 2021 Kia EV6 EU `260128` + iPhone 15 Pro iOS 27.3 in Issue #34):**

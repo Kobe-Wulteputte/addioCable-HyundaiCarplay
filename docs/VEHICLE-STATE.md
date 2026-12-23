@@ -1,6 +1,6 @@
 # Vehicle state (CarPlay Climate, Car Page, Car Volume & Notices)
 
-Status: **stable, opt-in (`vs-on` or 1-tap in IONIQ Control)**. Classic bottom-dock `vehicleStateProtocol` is the default (`vs-classic`), with Full CarPlay Ultra (`Climate` & `Vehicle` apps + `Settings -> Themes`) available via `vs-ultra`.
+Status: **stable, opt-in (`vs-on` or 1-tap in IONIQ Control)**. Classic bottom-dock `vehicleStateProtocol` is the default (`Classic` in **IONIQ Control v2.7.3+** or `vs-classic`), with Full CarPlay Ultra (`Climate` & `Vehicle` apps + `Settings -> Themes`) available via 1-tap **`Ultra`** in **IONIQ Control v2.7.3+** (or USB marker `vs-ultra`), independently of climate permissions (`Off` / `View` / `Temp` / `Full`).
 - Step 1, listening: car-tested 2026-12-22 (see "In-car result").
 - Step 2, answering with **fixed values** + bottom dock: car-tested 2026-12-22, works.
 - Step 3, the car's real climate, read only: **works in the car** (2026-12-22).
@@ -266,7 +266,7 @@ Step 1 works: iOS accepts the description and opens both lanes. CarPlay itself s
   driver -0.5 -> `520: 20.5`; seat heating 2 then 1 -> `1026: 2`, `1026: 1`; MAX A/C -> `516: true`.
   LIVI's rules then set both targets to 16 (shown as LO), fan 7, recirculation on, auto off.
 - The car's own climate display stayed at 22.5: nothing reached the car. No lane errors, no lost answers.
-- Known iOS 26/27 widescreen (`1920 × 720`, `8:3`) horizontal bottom-dock layout quirk: when `viewAreaStatusBarEdge = 1` forces a bottom dock on the full-width `8:3` panel, iOS draws the clock/battery behind centered dock icons regardless of DPI (`292 × 110 mm` vs `344 × 129 mm`) or `drawUIOutsideSafeArea`. Workarounds: switch CarPlay Dock Position to **`Side`** (`dock-default` or 1-tap in **IONIQ Control**), use Hyundai Split-Screen (`1280 × 720`, `16:9`), or opt into Full CarPlay Ultra (`vs-ultra`, side dock + dedicated `Climate` & `Vehicle` apps).
+- Known iOS 26/27 widescreen (`1920 × 720`, `8:3`) horizontal bottom-dock layout quirk: when `viewAreaStatusBarEdge = 1` forces a bottom dock on the full-width `8:3` panel, iOS draws the clock/battery behind centered dock icons regardless of DPI (`292 × 110 mm` vs `344 × 129 mm`) or `drawUIOutsideSafeArea`. Workarounds: switch CarPlay Dock Position to **`Side`** (`dock-default` or 1-tap in **IONIQ Control**), use Hyundai Split-Screen (`1280 × 720`, `16:9`), or opt into Full CarPlay Ultra (**`Ultra`** in **IONIQ Control v2.7.3+** or `vs-ultra`, side dock + dedicated `Climate` & `Vehicle` apps).
 
 ## In-car result, seat ventilation (2026-12-23)
 
