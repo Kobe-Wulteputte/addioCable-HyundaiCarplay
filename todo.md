@@ -43,26 +43,14 @@ Auto** (see status below).
 
 ## Remaining work (NDG path and general)
 
-- [ ] Check the two samples in `EV6-PROFILE.log` from the read-only stick.
-  Look for a stable daemon, a system-bus ProfileManager1, one powered
-  adapter and an unclaimed Android Auto UUID. Unknowns need investigation.
-  A missing idle receiver listener alone does not disprove support.
-- [ ] Verify the receiver independently with real Android Auto negotiation.
-  The bench wrapper expects an existing addioCable USB AP, DHCP worker,
-  receiver readiness file and listening socket. It does not create them.
-  Build a temporary integrated launcher only once this path is confirmed.
-  Ensure cleanup on timeout, unplug and cancellation restores stock behavior.
-- [ ] In one parked session, verify cold start, wireless Android Auto UI
-  with phone USB disconnected, audio, reconnect and clean teardown.
-  Record results without phone identifiers, credentials or firmware files.
-- [ ] The `vbtd-63` patch path is now reachable from the standard installer,
-  gated to the verified stock hash. Until the car test above passes, treat an
-  EV6 install as experimental. Recheck stock boots with no dongle, unsupported
+- [ ] The `vbtd-63` patch path is reachable from the standard installer, gated
+  to the verified stock hash, and car-verified for wireless Android Auto on one
+  PCB 12 EV6 (see above). Recheck stock boots with no dongle, unsupported
   and multiple dongles, native Wi-Fi and both supported `vbtd-51` profiles, and
   that teardown restores `/tmp/vbtd -> /app/bin/vbtd-63` on the EV6. Validate
-  CarPlay separately. The BlueZ experiment only covers Android Auto.
+  CarPlay separately.
 - [ ] Submit the USB Wi-Fi changes separately from experimental Bluetooth
   changes for upstream review. Include test results, driver source and
   license information. No upstream PR has been opened.
 
-See [USB Wi-Fi testing and bench prerequisites](docs/USB-WIFI.md).
+See [USB Wi-Fi testing](docs/USB-WIFI.md).

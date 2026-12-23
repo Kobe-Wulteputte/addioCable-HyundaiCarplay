@@ -37,7 +37,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Run Rust unit tests
-        run: cargo test --locked --all-targets --features bluez-aa --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
+        run: cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
 
       - name: Verify USB Wi-Fi selection and prepare corresponding source
         run: |
