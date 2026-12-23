@@ -360,6 +360,33 @@ pub fn is_stray_connect_status(data: &[u8]) -> bool {
     data.len() >= 4 && data[2] == 0x00 && data[3] == 6
 }
 
+/// The `status` (protobuf field 1, int32) of a WifiConnectStatus frame: 0 means the phone joined the
+/// Wi-Fi, anything else is its reason for giving up. None if the frame carries no readable status.
+pub fn connect_status_code(data: &[u8]) -> Option<i32> {
+    let mut b = data.get(4..)?.iter();
+    if *b.next()? != 0x08 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.next()?;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v as i64 as i32);
+        }
+    }
+    None
+}
+
+/// "status=N" for the log, or "status unreadable".
+pub fn connect_status_text(data: &[u8]) -> String {
+    match connect_status_code(data) {
+        Some(0) => "status=0 (joined)".to_string(),
+        Some(n) => format!("status={n} (phone did not join)"),
+        None => "status unreadable".to_string(),
+    }
+}
+
 pub fn aa_ready(ready_file: &str, sock_path: &str) -> bool {
     Path::new(ready_file).exists() && Path::new(sock_path).exists()
 }
@@ -646,7 +673,7 @@ async fn run_session(
                     break;
                 }
                 if is_connect_status {
-                    crate::log!("AA session #{aid}: WifiConnectStatus received - closing WPP RFCOMM session");
+                    crate::log!("AA session #{aid}: WifiConnectStatus received ({}) - closing WPP RFCOMM session", connect_status_text(&data));
                     handover_sent = true;
                     break;
                 }
@@ -684,6 +711,17 @@ mod tests {
         // A tcp6 line for the same connection.
         let est6 = "   0: 0000000000000000FFFF000001002A0A:14A8 0000000000000000FFFF000064002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4104 1\n";
         assert!(tcp_table_has_established(&format!("{hdr}{est6}"), 5288));
+    }
+
+    #[test]
+    fn connect_status_code_is_read() {
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x00]), Some(0));
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]), Some(5));
+        let minus_one = [0x00, 0x0d, 0x00, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(connect_status_code(&minus_one), Some(-1));
+        assert_eq!(connect_status_code(&[0x00, 0x02, 0x00, 0x06]), None);
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x10, 0x00]), None);
+        assert!(connect_status_text(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]).contains("did not join"));
     }
 
     #[test]

@@ -1886,7 +1886,7 @@ async fn run(mut c: conf::Conf) {
                             }
                             match proto {
                                 aa::SppProto::AndroidAuto if aa::is_stray_connect_status(&rec.data) => {
-                                    log!("late WifiConnectStatus on ch={pch} after the WPP session ended - ignored (a new session would reset the live Android Auto session)");
+                                    log!("late WifiConnectStatus on ch={pch} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", aa::connect_status_text(&rec.data), hex(&rec.data, 32));
                                     continue;
                                 }
                                 aa::SppProto::AndroidAuto => {
@@ -1918,7 +1918,7 @@ async fn run(mut c: conf::Conf) {
                 if !c.mode.has_carplay() {
                     if aa_sess.is_none() && !aa_was_active {
                         if aa::is_stray_connect_status(&rec.data) {
-                            log!("late WifiConnectStatus on ch={} after the WPP session ended - ignored (a new session would reset the live Android Auto session)", rec.layer_specific);
+                            log!("late WifiConnectStatus on ch={} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", rec.layer_specific, aa::connect_status_text(&rec.data), hex(&rec.data, 32));
                             continue;
                         }
                         aid += 1;

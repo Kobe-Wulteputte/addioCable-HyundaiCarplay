@@ -350,11 +350,11 @@ ap_pids(){
 }
 sta_pids(){ for p in $(pidof wpa_supplicant 2>/dev/null); do case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"-u"*|*"-e /rw_data/wifi"*) echo "$p";; esac; done; }
 
-# Keep the OEM station stack off wlan0 for this boot (runtime masks vanish on reboot). A USB adapter
-# needs this too: connman hands the new wlan0 to the OEM D-Bus supplicant (wpa_supplicant -u), which
-# then drives the same radio as our AP supplicant (EV6, 2026-12-23: AP "on air" but no phone ever saw
-# it; the keeper reported the station supplicant every 5 s while this returned without evicting it).
+# Keep the OEM station stack off wlan0 for this boot (runtime masks vanish on reboot). Built-in radio
+# only: with a USB adapter the OEM D-Bus supplicant (wpa_supplicant -u) is what the car's own Wi-Fi
+# network scan uses, and evicting it did not make the AP any more visible (EV6, 2026-12-23).
 evict_oem_wifi(){
+  [ ! -d "$USB_WIFI" ] || return 0
   systemctl mask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   systemctl stop supplicantmanager.path supplicantmanager.service >/dev/null 2>&1
   pkill -f /app/bin/supplicantmanager 2>/dev/null
@@ -557,7 +557,7 @@ ap_keeper(){
       L "USB radio lost; stopping AP keeper"
       return 1
     fi
-    [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }
+    [ -d "$USB_WIFI" ] || { [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }; }
     # Devices associated with the AP, logged when the count changes: shows whether a phone ever joined.
     st_now=$(iw dev wlan0 station dump 2>/dev/null | grep -c '^Station')
     [ "$st_now" = "$st_seen" ] || { L "stations on the AP: $st_now"; st_seen=$st_now; }
@@ -687,8 +687,10 @@ ap_creds(){
 ap_up(){
   capture_ap_recipe
   L "Wi-Fi before: $(ap_brief); AP supplicant pids '$(ap_pids | tr '\n' ' ')' station pids '$(sta_pids | tr '\n' ' ')' supplicantmanager '$(pidof supplicantmanager)'"
-  evict_oem_wifi
-  L "evicted the OEM station stack (supplicantmanager runtime-masked)"
+  if [ ! -d "$USB_WIFI" ]; then
+    evict_oem_wifi
+    L "evicted the OEM station stack (supplicantmanager runtime-masked)"
+  fi
   # band: 5 GHz by default in this build; band=2.4 in iap2_ap.txt on the stick keeps 2.4 GHz
   BAND=5
   for m in $(usb_mounts); do b=$(sed -n 's/^band=//p' "$m/iap2_ap.txt" 2>/dev/null | tr -d '\r' | head -1); [ -n "$b" ] && BAND=$b; done

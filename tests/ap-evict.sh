@@ -1,6 +1,7 @@
 #!/bin/sh
-# evict_oem_wifi must stop the OEM station supplicant on a USB-adapter unit too, and never touch
-# our own AP supplicant. Runs the template's functions against stubbed process tools.
+# evict_oem_wifi stops the OEM station supplicant on a built-in radio and never touches our own AP
+# supplicant. With a USB adapter it leaves the OEM supplicant alone: the car's Wi-Fi scan needs it.
+# Runs the template's functions against stubbed process tools.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -12,7 +13,7 @@ awk '/^sta_pids\(\)/ {print} /^evict_oem_wifi\(\)\{/ {f=1} f {print} f && /^\}/ 
     templates/iap2_bridge.sh.in | sed "s|/proc/|$tmp/proc/|g" > "$tmp/fns.sh"
 grep -q '^evict_oem_wifi' "$tmp/fns.sh"
 cat > "$tmp/run.sh" <<EOF
-USB_WIFI=$tmp/usb-wifi
+USB_WIFI=\${USB_WIFI_DIR:-$tmp/none}
 pidof(){ echo 3997 5161; }
 systemctl(){ echo "systemctl \$*" >> $tmp/calls; }
 pkill(){ echo "pkill \$*" >> $tmp/calls; }
@@ -22,8 +23,13 @@ connmanctl(){ echo "connmanctl \$*" >> $tmp/calls; }
 [ "\$(sta_pids)" = 3997 ]
 evict_oem_wifi
 EOF
+# Built-in radio: evicted, our AP supplicant untouched.
 sh "$tmp/run.sh"
 grep -qx 'kill 3997' "$tmp/calls"
 ! grep -q 'kill 5161' "$tmp/calls"
 grep -q 'systemctl mask --runtime supplicantmanager.service' "$tmp/calls"
+# USB adapter: nothing stopped or masked.
+rm -f "$tmp/calls"
+USB_WIFI_DIR="$tmp/usb-wifi" sh "$tmp/run.sh"
+[ ! -e "$tmp/calls" ]
 echo "AP eviction checks passed"
