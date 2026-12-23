@@ -781,6 +781,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
  * vehicleStateProtocol to enabledFeatures then. Removing VS_INFO turns it off live. */
 #define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
 #define ULTRA_FLAG CPAAC_RUNDIR "/cpaac.ultra"
+#define RHD_FLAG CPAAC_RUNDIR "/cpaac.rhd"
 #define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
 #define VS_DUMP_MAX (1u << 20)
 #define VS_LOG_PKGS 80
@@ -792,6 +793,28 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define VS_INFO_MAX (512 * 1024)
 static int vs_on(void) { return access(VS_INFO, R_OK) == 0; }
 static int ultra_on(void) { return !disabled() && vs_on() && access(ULTRA_FLAG, R_OK) == 0; }
+
+/* Mirror AppProjection's rightHandDrive flag into /run/iap2bt/cpaac.rhd ("1\n" or "0\n") so iap2vs
+ * assigns driver* climate/seat zones to "seat_front_right" and passenger* to "seat_front_left" on
+ * UK/AU/JP right-hand-drive vehicles (matching /info["rightHandDrive"] = true). */
+static void sync_rhd_flag(int rhd)
+{
+	static int last = -1;
+	int v = rhd ? 1 : 0;
+	if (v == last && access(RHD_FLAG, R_OK) == 0) return;
+	int fd = open(RHD_FLAG ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		const char *s = v ? "1\n" : "0\n";
+		(void)!write(fd, s, 2);
+		(void)fchmod(fd, 0644);
+		(void)fsetxattr(fd, "security.SMACK64", "*", 1, 0);
+		close(fd);
+		if (rename(RHD_FLAG ".tmp", RHD_FLAG) == 0) {
+			if (v != last) L("rhd: rightHandDrive = %d -> %s", v, RHD_FLAG);
+			last = v;
+		}
+	}
+}
 
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one) */
 static void vs_info(void *info)
@@ -1130,6 +1153,13 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (!real) real = (CopyInfoFn)next("AirPlayCopyServerInfo");
 	if (!real) return NULL;
 	void *info = real(a, b, c, d, e, f);
+	if (info && !disabled()) {
+		struct cfl rc;
+		if (cfl_load(&rc)) {
+			const void *rv = cfl_get(&rc, info, "rightHandDrive");
+			if (rv && (rv == *rc.yes || rv == *rc.no)) sync_rhd_flag(rv == *rc.yes);
+		}
+	}
 	int vs = info && !disabled() && vs_on();
 	int ultra = vs && ultra_on();
 	if (info && !disabled()) fix_ids(info);
@@ -1599,6 +1629,36 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		}
 	}
 	return real(priv, in_url);
+}
+
+typedef int32_t (*CpSetConfigFn)(void *, const void *);
+typedef int32_t (*CpSetRhdFn)(void *, int32_t);
+
+EXPORT int32_t _Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25CarPlayAppFrameworkConfig(
+	void *priv, const void *cfg)
+{
+	static CpSetConfigFn real;
+	if (!real)
+		real = (CpSetConfigFn)next("_Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25CarPlayAppFrameworkConfig");
+	if (!real) return ERR_PARAM;
+	int32_t rc = real(priv, cfg);
+	if (rc >= 0 && !disabled() && cfg) {
+		/* CarPlayAppFrameworkConfig::inRightHandDrive sits at offset 0x3c (verified in 260128/260820 SetRightHandDrive) */
+		int32_t rhd = *(const int32_t *)((const unsigned char *)cfg + 0x3c);
+		if (rhd == 0 || rhd == 1) sync_rhd_flag(rhd);
+	}
+	return rc;
+}
+
+EXPORT int32_t _Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPrivatei(
+	void *priv, int32_t rhd)
+{
+	static CpSetRhdFn real;
+	if (!real)
+		real = (CpSetRhdFn)next("_Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPrivatei");
+	if (!real) return ERR_PARAM;
+	if (!disabled() && rhd >= 0) sync_rhd_flag(rhd != 0);
+	return real(priv, rhd);
 }
 
 /* the phone's SETUP requests (session, then streams) and the receiver's replies, for comparing

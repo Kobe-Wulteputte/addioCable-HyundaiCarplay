@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 const UNKNOWN: u8 = 7;
 static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
 static IS_2D: AtomicBool = AtomicBool::new(false);
+static IS_RHD: AtomicBool = AtomicBool::new(false);
 
 pub fn set_is_2d(on: bool) {
     IS_2D.store(on, Ordering::Relaxed);
@@ -37,6 +38,34 @@ pub fn set_is_2d(on: bool) {
 
 pub fn is_2d() -> bool {
     IS_2D.load(Ordering::Relaxed)
+}
+
+pub fn set_rhd(on: bool) {
+    IS_RHD.store(on, Ordering::Relaxed);
+}
+
+pub fn is_rhd() -> bool {
+    IS_RHD.load(Ordering::Relaxed)
+}
+
+/// On right-hand-drive vehicles (`AppProjection` sets `/info["rightHandDrive"] = true`),
+/// iOS renders `"seat_front_right"` on the driver (right) side and `"seat_front_left"` on the
+/// passenger (left) side, while Hyundai/Kia DATC (`0x380`/`0x4A0`) and USM (`0x496`/`0x475`/`0x4A2`)
+/// always address driver vs passenger logically.
+pub fn driver_layout_key() -> &'static str {
+    if is_rhd() {
+        "seat_front_right"
+    } else {
+        "seat_front_left"
+    }
+}
+
+pub fn passenger_layout_key() -> &'static str {
+    if is_rhd() {
+        "seat_front_left"
+    } else {
+        "seat_front_right"
+    }
 }
 
 /// (heating steps, ventilation steps)
