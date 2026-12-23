@@ -42,6 +42,9 @@ const CHARGING: &str = r#"{"model_id":12582922,"vehicle_parameters":{"vehicle_en
 const CONSUMPTION: &str = r#"{"model_id":12582921,"vehicle_parameters":{"vehicle_auxiliary_power_w":400.0,"vehicle_consumption_values_wh_per_m":[0.2254000186920166,0.18230000734329224,0.19320000410079957,0.21390001773834227,0.1721000075340271,0.1721000075340271,0.18310000896453857,0.2052000045776367,0.2266000032424927,0.25840001106262206],"vehicle_altitude_gain_consumption_wh_per_m":6.42,"vehicle_altitude_loss_consumption_wh_per_m":4.33}}"#;
 /// range from the charge when the config gives none: 77.4 kWh at the model's 0.18 Wh/m
 const WH_PER_KM: u32 = 180;
+/// Energy out of the 72.6 kWh pack of an IONIQ 5 per 100 % on the display: 66-70 kWh, from pack V * I
+/// and the energy counters over two drives (73 -> 39 %, 3-7 degC, SoH 94.5 %).
+const IONIQ5_72KWH_USABLE_WH: u32 = 68_000;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
@@ -74,6 +77,8 @@ pub struct EvProfile {
     pub is_2d: bool,
     /// Known to be an IONIQ 5 (`NE`), see `is_ioniq5`: gates the frames only checked on that model.
     pub is_ioniq5: bool,
+    /// IONIQ 5 with `ev_battery_kwh=72.6`, see `ioniq5`.
+    pub is_ioniq5_72kwh: bool,
     pub imperial_dte: bool,
     pub dc_connector: u8,
     pub ac_connector: u8,
@@ -215,10 +220,24 @@ fn is_ioniq5(vbt_name: Option<&str>, ssid: &str) -> bool {
 
 impl EvProfile {
     pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
-        Self {
-            is_ioniq5: !is_2d && is_ioniq5(crate::conf::vbt_device_name().as_deref(), &c.ssid),
-            ..Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d)
+        let p = Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d);
+        if !is_2d && is_ioniq5(crate::conf::vbt_device_name().as_deref(), &c.ssid) {
+            p.ioniq5()
+        } else {
+            p
         }
+    }
+
+    /// Values only checked on the IONIQ 5. The 72.6 kWh preset stands for the MY21/22 pack: it gets its
+    /// usable energy and its own road load (`road_load`). Both belong together: with the capacity learned
+    /// from 0x25C (57-60 kWh on that car) the higher road load would overshoot, so auto stays as it is.
+    fn ioniq5(mut self) -> Self {
+        self.is_ioniq5 = true;
+        if !self.auto_capacity && self.battery_wh == 72_600 {
+            self.is_ioniq5_72kwh = true;
+            self.battery_wh = IONIQ5_72KWH_USABLE_WH;
+        }
+        self
     }
 
     pub fn from_params(
@@ -284,6 +303,7 @@ impl EvProfile {
             wh_per_km,
             is_2d,
             is_ioniq5: false,
+            is_ioniq5_72kwh: false,
             imperial_dte,
             dc_connector: dc_connector.unwrap_or(1),
             ac_connector: ac_connector.unwrap_or(4),
@@ -328,6 +348,25 @@ pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
         fmt_arr(&charge_axis),
         fmt_arr(&w_per_h),
     )
+}
+
+/// Road load (A, B, C) in N, N*s/m, N*s^2/m^2.
+fn road_load(profile: &EvProfile, outside_c: Option<f32>) -> (f32, f32, f32) {
+    if profile.is_2d {
+        // Hyundai Inster (~1420 kg, C_rr ~0.0087, C_d*A ~0.69 m^2 -> ~150 Wh/km mixed)
+        return (121.5, 1.45, 0.423);
+    }
+    // E-GMP IONIQ 5/6 & EV6 (~2050 kg, C_rr ~0.0086, C_d*A ~0.57 m^2 -> ~180 Wh/km mixed)
+    let (a, b, c) = (173.0, 1.75, 0.349);
+    let Some(t) = outside_c.filter(|_| profile.is_ioniq5_72kwh) else {
+        return (a, b, c);
+    };
+    // Fitted to the pack energy of two IONIQ 5 drives at 3-7 degC (108 km), together with the losses of
+    // field 3: +24 % at 120 km/h. Not measured below 3 degC (held) and above 7 degC, where it goes back
+    // to the common values until 16 degC.
+    const COLD: (f32, f32) = (210.0, 0.452);
+    let cold = ((16.0 - t) / (16.0 - 7.0)).clamp(0.0, 1.0);
+    (a + (COLD.0 - a) * cold, b, c + (COLD.1 - c) * cold)
 }
 
 // --- Clean-room Android Auto SensorSource EV Energy Model (Sensor 23 / 25 / 6) ---
@@ -476,13 +515,7 @@ pub fn encode_aa_energy_model_live(
     pb_bytes(&mut out, 1, &info);
 
     // Field 2: Coastdown road-load polynomial F(v) = A + B*v + C*v^2 (N, N*s/m, N*s^2/m^2)
-    let (a_n, b_ns_m, c_ns2_m2): (f32, f32, f32) = if profile.is_2d {
-        // Hyundai Inster (~1420 kg, C_rr ~0.0087, C_d*A ~0.69 m^2 -> ~150 Wh/km mixed)
-        (121.5, 1.45, 0.423)
-    } else {
-        // E-GMP IONIQ 5/6 & EV6 (~2050 kg, C_rr ~0.0086, C_d*A ~0.57 m^2 -> ~180 Wh/km mixed)
-        (173.0, 1.75, 0.349)
-    };
+    let (a_n, b_ns_m, c_ns2_m2) = road_load(profile, outside_seen);
     let mut road = Vec::with_capacity(24);
     pb_wrapped_f32(&mut road, 1, a_n);
     pb_wrapped_f32(&mut road, 2, b_ns_m);
@@ -1931,6 +1964,7 @@ mod tests {
             wh_per_km: if is_2d { 150 } else { 180 },
             is_2d,
             is_ioniq5: false,
+            is_ioniq5_72kwh: false,
             imperial_dte,
             dc_connector,
             ac_connector,
@@ -2695,6 +2729,67 @@ mod tests {
         assert_eq!(u16::from_le_bytes(snap_live[12..14].try_into().unwrap()), 340);
         let mlen = u32::from_le_bytes(snap_live[24..28].try_into().unwrap()) as usize;
         assert_eq!(32 + mlen, snap_live.len());
+    }
+
+    #[test]
+    fn ioniq5_72kwh_preset_has_its_own_capacity_and_road_load() {
+        // (A, B, C) as Google Maps reads field 2
+        let road = |p: &EvProfile, outside_temp_c| {
+            let tel = EvTelemetry { outside_temp_c, ..Default::default() };
+            let model = encode_aa_energy_model_live(p, 30_000, 60_000, Some(&tel));
+            let top = decode_pb_fields(&model);
+            let Some((_, PbVal::Bytes(b))) = top.iter().find(|(f, _)| *f == 2) else { panic!("no field 2") };
+            let abc: Vec<f32> = decode_pb_fields(b)
+                .iter()
+                .map(|(_, v)| match v {
+                    PbVal::Bytes(b) => match &decode_pb_fields(b)[..] {
+                        [(1, PbVal::Fixed32(x))] => f32::from_le_bytes(*x),
+                        _ => panic!("road load must hold a float (1)"),
+                    },
+                    _ => panic!("road load must be a submessage"),
+                })
+                .collect();
+            [abc[0], abc[1], abc[2]]
+        };
+        let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.001 * w);
+        let from = |kwh, is_2d| EvProfile::from_params(kwh, None, "metric", is_2d);
+        let common = [173.0, 1.75, 0.349];
+        let cold = [210.0, 1.75, 0.452];
+
+        let ne = from(Some(72.6), false).ioniq5();
+        assert_eq!((ne.battery_wh, ne.peak_dc_w), (68_000, 235_000));
+        for (t, want) in [
+            (Some(-10.0), cold),
+            (Some(5.0), cold),
+            (Some(7.0), cold),
+            (Some(11.5), [191.5, 1.75, 0.4005]),
+            (Some(16.0), common),
+            (Some(30.0), common),
+            (None, common),
+        ] {
+            assert!(near(road(&ne, t), want), "{t:?}: {:?}", road(&ne, t));
+        }
+        // SoC on the display times the usable energy, not 0x25C
+        let mut tel = EvTelemetry { soc_pct: Some(50.0), ..Default::default() };
+        assert!(tel.apply_can_frame(false, false, 0x25C, &[0, 0, 0, 0, 0x4C, 0x39])); // 29.3 kWh
+        assert_eq!(tel.effective_capacity_wh(&ne), 68_000);
+        assert_eq!(tel.effective_energy_wh(&ne, 50_000, false), 34_000);
+        // Apple Maps gets the charging model for the same capacity, still with 235 kW
+        let models = EvModels::for_profile(&ne);
+        assert_eq!(models.charging_bytes_for_max_wh(Some(68_000)), models.charging.to_vec());
+        assert!(charging_model_json(68_000, 235_000).as_bytes() == &models.charging[..models.charging.len() - 1]);
+
+        // Everything else as before: auto and other packs on the IONIQ 5, 72.6 kWh on other cars, Inster
+        for (p, wh) in [
+            (from(None, false).ioniq5(), 77_400),
+            (from(Some(77.4), false).ioniq5(), 77_400),
+            (from(Some(58.0), false).ioniq5(), 58_000),
+            (from(Some(72.6), false), 72_600),
+        ] {
+            assert_eq!(p.battery_wh, wh);
+            assert!(near(road(&p, Some(5.0)), common), "{p:?}");
+        }
+        assert!(near(road(&from(None, true), Some(5.0)), [121.5, 1.45, 0.423]));
     }
 
     #[test]
