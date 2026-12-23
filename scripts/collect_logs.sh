@@ -438,6 +438,19 @@ redact_file "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
 redact_file "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
 redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
+# The last three boots (rotate_boot_history) - a collect stick on a single-port car replaces the
+# adapter, so the boot worth reading is usually an earlier one - and the saved AP and bridge
+# config those boots reuse, with the passphrase blanked.
+for _h in 1 2 3; do
+	for _hf in "$RW_OM/history/prev-$_h"/*; do
+		[ -f "$_hf" ] && redact_file "$_hf" "$STAGE/logs/prev-$_h-${_hf##*/}" 262144
+	done
+done
+for _cf in "$RW_OM/iap2/boot-ap.conf" "$RW_OM/iap2/boot.conf"; do
+	[ -f "$_cf" ] || continue
+	sed -e 's/^\([[:space:]]*psk=\).*/\1<redacted>/' -e 's/^\(passphrase=\).*/\1<redacted>/' "$_cf" |
+		redact_stream > "$STAGE/logs/saved-${_cf##*/}.txt"
+done
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
 redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
