@@ -73,9 +73,6 @@ sleep 1
 if [ -n "$USB_MNT" ]; then
 	umount -l "$USB_MNT" 2>/dev/null || "$BB_BIN" umount -l "$USB_MNT" 2>/dev/null || true
 fi
-/bin/systemctl --no-block reboot 2>/dev/null || systemctl --no-block reboot 2>/dev/null || true
-sleep 3
-"$BB_BIN" sync 2>/dev/null || sync 2>/dev/null || true
 # Request the native reset before trying the existing reboot fallbacks.
 if dbus-send --system --print-reply --reply-timeout=3000 \
 	--dest=com.lge.car.micom \
@@ -85,6 +82,9 @@ if dbus-send --system --print-reply --reply-timeout=3000 \
 	# A method reply confirms delivery; allow time for the actual reset.
 	sleep 3
 fi
+/bin/systemctl --no-block reboot 2>/dev/null || systemctl --no-block reboot 2>/dev/null || true
+sleep 3
+"$BB_BIN" sync 2>/dev/null || sync 2>/dev/null || true
 /bin/systemctl --force reboot 2>/dev/null || /sbin/reboot -f 2>/dev/null || "$BB_BIN" reboot -f 2>/dev/null || reboot -f 2>/dev/null
 EOF
 	chmod 755 /tmp/.hu-reboot.sh 2>/dev/null || true
