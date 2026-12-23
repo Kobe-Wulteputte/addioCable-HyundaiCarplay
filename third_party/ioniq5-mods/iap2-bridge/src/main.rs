@@ -490,6 +490,105 @@ async fn adapter_is_discoverable(conn: &Connection, adapters: &[vbtd::Obj]) -> b
     false
 }
 
+const VBTD_PROJ_TYPE_AA: u32 = 2;
+const VBTD_WIRE_TYPE_WIRED: u32 = 1;
+const VBTD_PROJ_STATUS_DISCONNECTED: u32 = 1;
+const VBTD_PROJ_STATUS_CONNECTED: u32 = 3;
+
+/// Notify `vbtd` (`org.bluez.Adapter.Adapter.v2_0::SetProjectionConnectionState`) when Wireless
+/// Android Auto projection starts or ends on a Bluetooth-connected phone.
+///
+/// During Android Auto, the phone keeps Bluetooth HFP (`service:1`) connected for calls while
+/// disconnecting Bluetooth A2DP (`service:2`). Without `SetProjectionConnectionState`, `vbtd`'s
+/// `ConnectionStateManager::HasMaxConnectionByProjection` returns `false`, causing `vbtd` to page
+/// any absent second paired phone for 5.12 s every 5.22 s (98% Bluetooth baseband duty cycle on
+/// the shared Broadcom `BCM4359` Wi-Fi/BT combo chip). Passing `(mac, projType=2 [AA], wireType=1,
+/// status=3 [CONNECTED])` immediately cancels `vbtd`'s auto-connect timer and counts the HFP-only
+/// AA phone as max-connected while keeping HFP calls active. Opt-out: `/run/iap2bt/aa.no_vbtd_proj`.
+async fn set_vbtd_aa_projection_state(
+    conn: &Connection,
+    adapters: &[vbtd::Obj],
+    tracked_mac: &mut Option<String>,
+    active_mac: Option<&str>,
+    connected: bool,
+) {
+    if std::path::Path::new("/run/iap2bt/aa.no_vbtd_proj").exists() {
+        return;
+    }
+    if connected {
+        let Some(raw_mac) = active_mac.and_then(aa::extract_mac) else {
+            return;
+        };
+        if tracked_mac.as_deref() == Some(raw_mac.as_str()) {
+            return;
+        }
+        if let Some(prev) = tracked_mac.take() {
+            for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+                let r = vbtd::call_i32(
+                    conn,
+                    a,
+                    "SetProjectionConnectionState",
+                    &(
+                        prev.as_str(),
+                        VBTD_PROJ_TYPE_AA,
+                        VBTD_WIRE_TYPE_WIRED,
+                        VBTD_PROJ_STATUS_DISCONNECTED,
+                    ),
+                )
+                .await;
+                log!(
+                    "vbtd: SetProjectionConnectionState({prev}, AA, disconnected) on {}: {r:?}",
+                    a.path
+                );
+            }
+        }
+        let mut ok = false;
+        for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+            let r = vbtd::call_i32(
+                conn,
+                a,
+                "SetProjectionConnectionState",
+                &(
+                    raw_mac.as_str(),
+                    VBTD_PROJ_TYPE_AA,
+                    VBTD_WIRE_TYPE_WIRED,
+                    VBTD_PROJ_STATUS_CONNECTED,
+                ),
+            )
+            .await;
+            log!(
+                "vbtd: SetProjectionConnectionState({raw_mac}, AA, connected) on {}: {r:?} (halts background BT paging)",
+                a.path
+            );
+            if r.is_ok() {
+                ok = true;
+            }
+        }
+        if ok {
+            *tracked_mac = Some(raw_mac);
+        }
+    } else if let Some(prev) = tracked_mac.take() {
+        for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+            let r = vbtd::call_i32(
+                conn,
+                a,
+                "SetProjectionConnectionState",
+                &(
+                    prev.as_str(),
+                    VBTD_PROJ_TYPE_AA,
+                    VBTD_WIRE_TYPE_WIRED,
+                    VBTD_PROJ_STATUS_DISCONNECTED,
+                ),
+            )
+            .await;
+            log!(
+                "vbtd: SetProjectionConnectionState({prev}, AA, disconnected) on {}: {r:?}",
+                a.path
+            );
+        }
+    }
+}
+
 /// Returns `Some(true)` only when a `Device` is BOTH bonded (`Paired != false`) and BT-connected,
 /// so `connect_after_bt=1` never fires `ConnectSPP` mid-PIN-exchange on a phone being paired.
 async fn device_ready_for_auto_spp(conn: &Connection, d: &vbtd::Obj) -> Option<bool> {
@@ -1294,6 +1393,7 @@ async fn run(mut c: conf::Conf) {
     let mut aa_poll_ticks = 0u8;
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
+    let mut vbtd_aa_proj_mac: Option<String> = None;
     let mut pending_uipc_ch: Option<(u16, Instant)> = None;
     let mut aa_same_peer_verify: Option<(u16, Instant, Vec<Vec<u8>>)> = None;
     let cleanup_uuids: Vec<&str> = match c.mode {
@@ -1835,6 +1935,7 @@ async fn run(mut c: conf::Conf) {
                     }
                     np.reset();
                     bt_watch.on_tunnel_start();
+                    set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
                     if active_bt_mac.is_none() {
                         active_bt_mac = infer_active_mac(&conn).await;
                     }
@@ -2159,6 +2260,7 @@ async fn run(mut c: conf::Conf) {
                         if c.mode.has_aa() {
                             let _ = aa::request_ctrl_disconnect(&c.aa_ctrl_sock, "Android Auto").await;
                             aa_was_active = false;
+                            set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
                         }
                         for other in &all_devs {
                             if other.path != d.path {
@@ -2263,10 +2365,26 @@ async fn run(mut c: conf::Conf) {
                                     phone_cache.record(m, aa::SppProto::AndroidAuto);
                                 }
                             }
+                            set_vbtd_aa_projection_state(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_aa_proj_mac,
+                                active_bt_mac.as_deref(),
+                                true,
+                            )
+                            .await;
                         } else if !active && aa_was_active {
                             log!("Android Auto wireless projection ended");
                             state("aa_projection_ended");
                             hud.end("Android Auto session ended");
+                            set_vbtd_aa_projection_state(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_aa_proj_mac,
+                                None,
+                                false,
+                            )
+                            .await;
                             bt_watch.on_tunnel_end(Instant::now());
                         }
                         aa_was_active = active;

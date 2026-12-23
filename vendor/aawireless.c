@@ -57,6 +57,13 @@
 #define AA_DEV_TYPE_WIFI  1
 #define AA_DEV_TYPE_NONE  2
 
+/* Stock GAL PeriodicPingChecker uses a 3000 ms wired-USB single-ping timeout with gettimeofday().
+ * Over 5 GHz Wi-Fi (Android background scans + BCM4359 BT/Wi-Fi coexistence), widen to 15000 ms
+ * on CLOCK_MONOTONIC unless /run/iap2bt/aa.stock_ping is present. */
+#define AAW_PING_WIRED_TIMEOUT_MS 3000L
+#define AAW_PING_WIFI_TIMEOUT_MS  15000L
+#define AAW_TCP_RCVTIMEO_SEC      300
+
 /* ---- Global state for QTimer / TCP / VideoSink / EV Sensor interposers ---- */
 static int g_aaw_want_capture = 0;
 static int g_aaw_hooks_active = 0;
@@ -682,6 +689,19 @@ static void apply_aa_tcp_tuning(SetsockoptFn fn, int fd, int family)
 #ifdef TCP_QUICKACK
 	(void)fn(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
+	(void)fn(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+	int keep_idle = 15;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+#endif
+#ifdef TCP_KEEPINTVL
+	int keep_intvl = 5;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+#endif
+#ifdef TCP_KEEPCNT
+	int keep_cnt = 4;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
+#endif
 	int prio = 5;
 	(void)fn(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
 	int tos = 0x88;
@@ -713,10 +733,10 @@ static void tune_accepted_aa_client(int cfd)
 				apply_aa_tcp_tuning(fn, cfd, local.ss_family);
 				/* TcpServer::setSocketOption sets SO_RCVTIMEO = 5 s on the listening
 				 * socket BEFORE bind(5288), and accept() inherits sk_rcvtimeo onto cfd.
-				 * Apply SO_RCVTIMEO = 120 s directly on the accepted :5288 client fd. */
+				 * Apply SO_RCVTIMEO = 300 s directly on the accepted :5288 client fd. */
 				if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
 					struct timeval wide_tv;
-					wide_tv.tv_sec = 120;
+					wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
 					wide_tv.tv_usec = 0;
 					if (fn(cfd, SOL_SOCKET, SO_RCVTIMEO, &wide_tv, sizeof(wide_tv)) == 0) {
 						widened_rcvtimeo = 1;
@@ -726,8 +746,8 @@ static void tune_accepted_aa_client(int cfd)
 			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_aa_tcp_accept_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
 			__atomic_add_fetch(&g_aa_tcp_accept_gen, 1, __ATOMIC_ACQ_REL);
-			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI%s)",
-				      cfd, widened_rcvtimeo ? " + SO_RCVTIMEO=120s" : "");
+			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + KEEPALIVE + WMM AC_VI%s)",
+				      cfd, widened_rcvtimeo ? " + SO_RCVTIMEO=300s" : "");
 		}
 	}
 	errno = saved_errno;
@@ -769,10 +789,10 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
 					if (lport == 5288 || lport == 0) {
 						struct timeval wide_tv;
-						wide_tv.tv_sec = 120;
+						wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
 						wide_tv.tv_usec = 0;
-						cpaac_log_ext("aaw: widened TCP SO_RCVTIMEO %lds -> 120s on fd=%d (lport=%u, prevents idle background disconnect)",
-							      (long)tv->tv_sec, fd, (unsigned)lport);
+						cpaac_log_ext("aaw: widened TCP SO_RCVTIMEO %lds -> %ds on fd=%d (lport=%u, prevents idle background disconnect)",
+							      (long)tv->tv_sec, AAW_TCP_RCVTIMEO_SEC, fd, (unsigned)lport);
 						return fn(fd, level, optname, &wide_tv, sizeof(wide_tv));
 					}
 				}
@@ -849,6 +869,161 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 	int cfd = fn(sockfd, addr, addrlen, flags);
 	if (cfd >= 0) tune_accepted_aa_client(cfd);
 	return cfd;
+}
+
+/* ---- PeriodicPingChecker monotonic clock + Wi-Fi ping timeout interposers ----
+ * Stock PeriodicPingChecker (liblinux-head-unit.so 0x725e0..0x73340) has two fatal bugs over Wi-Fi:
+ *   1. getTimestamp() (0x725e0) calls gettimeofday() (CLOCK_REALTIME). Whenever GPS/DAB/cellular
+ *      steps system wall-clock time forward > 3 s ("systemd[1]: Time has been changed"),
+ *      checkTimeout() (0x728a0) computes now - sent_ts > 3000 ms, logs "Response time is too long",
+ *      and SKIPS Timer::delete_timer(), so the monotonic 3.0 s timer fires handlePingNotResponse()
+ *      -> CAAPCtrl::onCBNoPingUSB() -> CAndroidAutoInterface::deinit(), killing a healthy session!
+ *   2. handlePingRequest() (0x73270) arms a 3000 ms wired-USB single-ping death timer, which trips
+ *      on transient 3-5 s Wi-Fi scans or BCM4359 BT/Wi-Fi coexistence pauses.
+ * Opt-out marker for A/B testing: /run/iap2bt/aa.stock_ping. */
+static int aaw_ping_fix_enabled(void)
+{
+	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	       access(AAW_OFF_FLAG, F_OK) != 0 &&
+	       access(CPAAC_RUNDIR "/aa.stock_ping", F_OK) != 0;
+}
+
+__attribute__((visibility("default")))
+long _ZN19PeriodicPingChecker12getTimestampEv(void *self)
+{
+	typedef long (*GetTsFn)(void *);
+	static GetTsFn real = NULL;
+	if (aaw_ping_fix_enabled()) {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+			/* +1e9 ms offset keeps timestamps strictly positive right after cold boot */
+			return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L) + 1000000000L;
+		}
+	}
+	GetTsFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GetTsFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12getTimestampEv");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn ? fn(self) : 0L;
+}
+
+__attribute__((visibility("default")))
+int _ZN5Timer9set_timerEPilPFviPvES1_(
+	void *self, int *key, long ms, void (*cb)(int, void *), void *arg)
+{
+	typedef int (*SetTimerFn)(void *, int *, long, void (*)(int, void *), void *);
+	static SetTimerFn real = NULL;
+	static void *ping_cb = NULL;
+	static int ping_cb_looked_up = 0;
+
+	SetTimerFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetTimerFn)dlsym(RTLD_NEXT, "_ZN5Timer9set_timerEPilPFviPvES1_");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+
+	if (ms == AAW_PING_WIRED_TIMEOUT_MS && cb != NULL && aaw_ping_fix_enabled()) {
+		void *target_cb = __atomic_load_n(&ping_cb, __ATOMIC_ACQUIRE);
+		if (!target_cb && !__atomic_load_n(&ping_cb_looked_up, __ATOMIC_ACQUIRE)) {
+			target_cb = dlsym(RTLD_DEFAULT, "_Z16pingTimerHandleriPv");
+			__atomic_store_n(&ping_cb, target_cb, __ATOMIC_RELEASE);
+			__atomic_store_n(&ping_cb_looked_up, 1, __ATOMIC_RELEASE);
+		}
+		if (target_cb != NULL && (void *)cb == target_cb) {
+			static int logged = 0;
+			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+				cpaac_log_ext("aaw: widened PeriodicPingChecker timeout %ld -> %ld ms on CLOCK_MONOTONIC",
+					      ms, AAW_PING_WIFI_TIMEOUT_MS);
+			}
+			ms = AAW_PING_WIFI_TIMEOUT_MS;
+		}
+	}
+	return fn(self, key, ms, cb, arg);
+}
+
+__attribute__((visibility("default")))
+long _ZN19PeriodicPingChecker12checkTimeoutEll(void *self, long rtt, long sent_ts)
+{
+	typedef long (*CheckTimeoutFn)(void *, long, long);
+	static CheckTimeoutFn real = NULL;
+	CheckTimeoutFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (CheckTimeoutFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12checkTimeoutEll");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0L;
+
+	if (aaw_ping_fix_enabled()) {
+		if (rtt < 0) {
+			rtt = 0;
+		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS && rtt <= AAW_PING_WIFI_TIMEOUT_MS) {
+			static unsigned int spike_logs = 0;
+			unsigned int n = __atomic_add_fetch(&spike_logs, 1, __ATOMIC_RELAXED);
+			if (n <= 30 || (n % 50) == 0) {
+				cpaac_log_ext("aaw: tolerated Wi-Fi ping spike RTT=%ld ms (> %ld ms wired threshold, #%u)",
+					      rtt, AAW_PING_WIRED_TIMEOUT_MS, n);
+			}
+			rtt = AAW_PING_WIRED_TIMEOUT_MS - 500L;
+		} else if (rtt > AAW_PING_WIFI_TIMEOUT_MS) {
+			cpaac_log_ext("aaw: Wi-Fi ping RTT=%ld ms exceeded %ld ms wireless limit",
+				      rtt, AAW_PING_WIFI_TIMEOUT_MS);
+		}
+	}
+	return fn(self, rtt, sent_ts);
+}
+
+/* ---- GAL disconnect-cause diagnostic passthrough interposers ---- */
+__attribute__((visibility("default")))
+long _ZN13DeviceManager15setByeByeReasonE12ByeByeReason(void *self, int reason)
+{
+	typedef long (*SetByeByeFn)(void *, int);
+	static SetByeByeFn real = NULL;
+	SetByeByeFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetByeByeFn)dlsym(RTLD_NEXT, "_ZN13DeviceManager15setByeByeReasonE12ByeByeReason");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: DeviceManager::setByeByeReason(%d)", reason);
+	}
+	return fn ? fn(self, reason) : 0L;
+}
+
+__attribute__((visibility("default")))
+long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
+{
+	typedef long (*SetIoErrFn)(void *, unsigned char);
+	static SetIoErrFn real = NULL;
+	int saved_errno = errno;
+	SetIoErrFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetIoErrFn)dlsym(RTLD_NEXT, "_ZN13TransportBase16setIOErrorStatusEb");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (status != 0 && __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: TransportBase::setIOErrorStatus(1) (self=%p errno=%d)",
+			      self, saved_errno);
+	}
+	errno = saved_errno;
+	return fn ? fn(self, status) : 0L;
+}
+
+__attribute__((visibility("default")))
+long _ZN16CAndroidAutoMain6deinitEv(void *self)
+{
+	typedef long (*DeinitFn)(void *);
+	static DeinitFn real = NULL;
+	DeinitFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (DeinitFn)dlsym(RTLD_NEXT, "_ZN16CAndroidAutoMain6deinitEv");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: CAndroidAutoMain::deinit() called");
+	}
+	return fn ? fn(self) : 0L;
 }
 
 /* ---- LinuxVideoSinkBase::addSupportedConfigurations PLT interposer ---- */

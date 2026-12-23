@@ -361,7 +361,7 @@ mod tests {
                 let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
                 let xml = match path {
                     "/" => "<node><node name=\"lge1\"/><node name=\"dev_58_0F_A5_3F_11_96\"/></node>",
-                    "/lge1" => "<node><interface name=\"org.bluez.Adapter.Adapter.v2_0\"><method name=\"ListenSPP\"/></interface></node>",
+                    "/lge1" => "<node><interface name=\"org.bluez.Adapter.Adapter.v2_0\"><method name=\"ListenSPP\"/><method name=\"SetProjectionConnectionState\"/></interface></node>",
                     "/dev_58_0F_A5_3F_11_96" => "<node>\
                         <interface name=\"org.bluez.Device.Device.v2_0\">\
                           <method name=\"ConnectSPP\"/><method name=\"DisconnectSPP\"/><method name=\"getConnectedAttribute\"/>\
@@ -391,7 +391,10 @@ mod tests {
         handle.abort();
 
         assert_eq!(noisy_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "noisy subnodes must never be introspected");
-        assert!(objs.iter().any(|o| o.path == "/lge1" && o.has("ListenSPP")), "missing /lge1: {objs:?}");
+        assert!(
+            objs.iter().any(|o| o.path == "/lge1" && o.has("ListenSPP") && o.has("SetProjectionConnectionState")),
+            "missing /lge1 methods: {objs:?}"
+        );
         assert!(objs.iter().any(|o| o.path == "/dev_58_0F_A5_3F_11_96" && o.has("ConnectSPP")), "missing device: {objs:?}");
         assert!(
             objs.iter().any(|o| o.path == "/dev_58_0F_A5_3F_11_96/serial_00000000_deca_fade_deca_deafdecacafe" && o.has("SendData")),
