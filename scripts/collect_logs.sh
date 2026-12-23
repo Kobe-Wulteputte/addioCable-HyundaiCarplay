@@ -384,13 +384,17 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/wme_apsd/scansuppress/chanim_stats/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
 		wl -i wlan0 chanim_mode 2>&1 || true
 		wl -i wlan0 bw_cap 5g 2>&1 || true
 		wl -i wlan0 vhtmode 2>&1 || true
+		wl -i wlan0 mpc 2>&1 || true
+		wl -i wlan0 wme_apsd 2>&1 || true
+		wl -i wlan0 scansuppress 2>&1 || true
+		wl -i wlan0 chanim_stats 2>&1 | head -n 6 || true
 		wl -i wlan0 assoclist 2>&1 || true
 	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
 		echo "-- iap2bt wlcmd --"
@@ -437,6 +441,8 @@ redact_file "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
 redact_file "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
 redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
+redact_file "/tmp/flight_watch/telemetry.tsv" "$STAGE/logs/flight-telemetry.tsv" 65536
+redact_file "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.log" 65536
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
 redact_file "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
@@ -540,6 +546,8 @@ EOF
 	for _af in iap2-ap.log iap2-wpa5.log iap2-dhcp.log; do
 		append_section "$_af" "$STAGE/logs/$_af" 24576
 	done
+	append_section "flight-recorder.log" "$STAGE/logs/flight-recorder.log" 32768
+	append_section "flight-telemetry.tsv (tail)" "$STAGE/logs/flight-telemetry.tsv" 16384
 	append_section "dlt-projection-bt-wifi.txt" "$STAGE/logs/dlt-projection-bt-wifi.txt" 49152
 	append_section "dlt-cluster-tbt-can.txt" "$STAGE/logs/dlt-cluster-tbt-can.txt" 32768
 	append_section "kernel-and-crashes.txt" "$STAGE/logs/kernel-and-crashes.txt" 40960

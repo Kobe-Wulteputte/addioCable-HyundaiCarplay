@@ -309,7 +309,8 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `sniff-on` / `sniff-off` | Yes | Toggle 15-minute UDP pcap capture on `wlan0` at boot (off by default) |
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline (default: on) |
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
-| `ht40-on` / `vht80-on` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on `.EUR.` units to avoid `5795–5815 MHz` DSRC toll interference) or 80 MHz `VHT80` |
+| `ht40-on` / `vht80-on` / `no-vht` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on EU units to avoid `5795–5815 MHz` DSRC toll interference), 80 MHz `VHT80`, or 20 MHz single-channel (`no-vht`, `vht-on` clears) |
+| `band-24` / `band-5` | Yes | Pin the Wi-Fi AP to 2.4 GHz (`ch 6`) or restore 5 GHz (`ch 36/149`, default) |
 | `corners-on` / `corners-off` | No | Edge-to-edge square CarPlay video without black rounded corner triangles (default: off; reconnect CarPlay; see [docs/CORNERS.md](docs/CORNERS.md)) |
 | `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | No | Sync CarPlay Light/Dark mode with the car's own Day/Night GUI theme (`theme-vehicle`, default), stock ambient sensor, or pinned Dark/Light |
 | `vs-on` / `vs-off` | No | Enable or disable CarPlay Climate Bar, live Car Page telemetry, Car Volume & Car Notices (read-only unless `cmd-temp` or `cmd-all` is set; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |

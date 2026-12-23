@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.11`: Broadcom `CYW88359` SoftAP A-MPDU / WMM U-APSD / P2P / CIM stability fixes, `no-vht` & `band-24` markers, and `flight-recorder` log bundling (`#34`))
+
+- **Broadcom `CYW88359` (`4359b1`) SoftAP Periodic A-MPDU Freeze & Disconnect Fixes (`templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `scripts/flight_watch.sh`, `scripts/collect_logs.sh`, reported by `@Fikatje` on 2021 Kia EV6 EU `260128` + iPhone 15 Pro iOS 27.3 in Issue #34):**
+  - **Root causes decoded from `@Fikatje`'s `v1.2.9` `EVENT_LOG_TAG_WL_ERROR` (`tag=56`) firmware traces:**
+    1. After `v1.2.6` halted `vbtd` background Bluetooth paging (`setAutoConnectableAttribute(false)`), a second periodic Wi-Fi MAC stall remained every ~60–75 s (`2.9–5.2 s` complete blackout: `MQ ERROR: suspend dma ... not done`, `wlc_ampdu_watchdog` tearing down stalled Block-Ack queues on `TID 6` `AC_VO`, `TID 4` `AC_VI`, and `TID 0` `AC_BE`, and `wlc_ampdu_dotxstatus: bail: bad ini (0) or ba_state (-1)`).
+    2. Without `p2p_disabled=1` in `5g-wpa_ap.conf` / `wpa_ap.conf`, `wpa_supplicant` initialized Wi-Fi Direct P2P, created a virtual `p2p-dev-wlan0` interface on 2.4 GHz listen channel `6` (`81:6`) sharing `phy0`, and injected P2P Group Owner IEs (`50:6F:9A:09`) into CarPlay SoftAP beacons/associations.
+    3. `apply_5g_bw_cap()` ran `wl -i wlan0 down` while `mpc=1` (Minimum Power Consumption) shut off the `CYW88359` core clock, causing `wl -i wlan0 bw_cap 5g 0x3` to fail (`Error: clock not active`) and leave `bw_cap=0x7`, while SoftAP WMM U-APSD (`wme_apsd=1`) and `scansuppress=0` remained active.
+    4. `chanim_apply()` called `iap2bt wlcmd wlan0 'chanim_mode 0'` (Android `SIOCDEVPRIVATE+1`), which `bcmdhd.ko` silently ignored (`Unknown PRIVATE command chanim_mode - ignored` in `dmesg`, returning `reply='OK'`) and left `CHANIM mode: detect only.` (`1`) active.
+  - **Fix:**
+    1. Added `p2p_disabled=1` to generated and cached `5g-wpa_ap.conf` / `wpa_ap.conf` configs (opt-out: `p2p-on`) so `p2p-dev-wlan0` and P2P GO IEs are never active on the CarPlay/AA SoftAP.
+    2. Replaced `apply_5g_bw_cap()` with `apply_wl_ap_pre()` across both 5 GHz and 2.4 GHz SoftAP startup: forces `wl -i wlan0 mpc 0` *before* `wl down` (keeping the radio clock active so `bw_cap 5g 0x3` / `0x1` / `0x7` applies reliably), disables SoftAP WMM U-APSD (`wl -i wlan0 wme_apsd 0`, opt-out `apsd-on`) to prevent `AC_VO`/`AC_VI` U-APSD trigger-frame A-MPDU queue hangs with iOS, and enables `wl -i wlan0 scansuppress 1`.
+    3. Updated `chanim_apply()`, `chan_mon()`, and `flight_watch.sh` to invoke `/usr/sbin/wl -i wlan0` directly (`WLC_GET_VAR`/`WLC_SET_VAR`) instead of `iap2bt wlcmd`, genuinely setting `CHANIM mode: disabled.` (`0`) and eliminating `dmesg` private-command warnings.
+    4. Added `no-vht` / `vht-on` (pin 5 GHz AP to 20 MHz single-channel `ch 149`) and `band-24` / `band-5` (switch AP between 2.4 GHz `ch 6` and 5 GHz) USB markers in `usb-control/payload.sh`, and bundled `flight-recorder.log`, `flight-telemetry.tsv`, and `wl chanim_stats` directly into `addioCable-bugreport.txt`.
+
 ## 2026-12-23 (`v1.2.10`: Multi-stage CarPlay rapid-teardown circuit breaker (`SETUP` + `startSession`), atomic `start_vs`/`stop_vs` FIFO & `/tmp/CANService` lifecycle, and `8:3` bottom-dock overlap documentation (`#40`))
 
 - **Multi-Stage Rapid-Teardown Circuit Breaker & Effective Feature Sync (`vendor/cpaac.c`, reported by `@Th0masDB` on EU 2023 IONIQ 5 `260128` in Issue #40):**

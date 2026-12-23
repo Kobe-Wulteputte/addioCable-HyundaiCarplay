@@ -305,10 +305,24 @@ evict_oem_wifi(){
 # The 2.4 GHz config wifi-up.sh uses (the proven one); ours with the same shape if it is missing.
 # Every config we run has a name ending in wpa_ap.conf: the owner watchdog only starts its own AP
 # when `pgrep -f 'wpa_supplicant.*wpa_ap.conf'` finds nothing, so it leaves ours alone.
+# Disable wpa_supplicant's Wi-Fi Direct P2P module by default (`p2p_disabled=1`) so it does not
+# spawn a virtual `p2p-dev-wlan0` interface on 2.4 GHz listen channel 6 (`81:6`) or inject P2P GO
+# IEs (`50:6F:9A:09`) into CarPlay SoftAP beacons/associations (opt-out: `p2p_on`).
+p2p_disabled_wanted(){ [ -f "$OM/iap2/p2p_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_p2p_on" ] && return 1; done; return 0; }
+apsd_off_wanted(){ [ -f "$OM/iap2/apsd_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_apsd_on" ] && return 1; done; return 0; }
+band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_band_24" ] && return 0; done; return 1; }
 conf_24(){
-  [ -f "$OWNER_AP_CONF" ] && { echo "$OWNER_AP_CONF"; return; }
+  if [ -f "$OWNER_AP_CONF" ]; then
+    { p2p_disabled_wanted && echo "p2p_disabled=1"
+      sed -e '/^p2p_disabled=/d' "$OWNER_AP_CONF"
+    } > "$R/wpa_ap.conf"
+    echo "$R/wpa_ap.conf"
+    return
+  fi
   refresh_vbt_name
-  printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK" > "$R/wpa_ap.conf"
+  { p2p_disabled_wanted && echo "p2p_disabled=1"
+    printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK"
+  } > "$R/wpa_ap.conf"
   echo "$R/wpa_ap.conf"
 }
 # The same network on 5 GHz frequency $1. Variant $2:
@@ -335,11 +349,12 @@ ht40_only_wanted(){
 }
 conf_5(){
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
+    p2p_disabled_wanted && echo "p2p_disabled=1"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
       ht40_only_wanted || echo "p2p_go_vht=1"
     fi
-    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
+    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
       AWK_F="$1" AWK_G="${2:-}" awk '1; /^[[:space:]]*mode=2/{print "    frequency=" ENVIRON["AWK_F"]}
                                     /^[[:space:]]*pairwise=/{ if (ENVIRON["AWK_G"] == "alt") print "    group=CCMP" }'
@@ -359,34 +374,59 @@ AP_COUNTRY=DK
 ap_freq(){ wpa_st | sed -n 's/^freq=//p' | head -1; }
 on_5g(){ f=$(ap_freq); [ -n "$f" ] && [ "$f" -ge 5000 ]; }
 
-# Apply 5 GHz bandwidth cap inside Broadcom bcmdhd firmware BEFORE wpa_supplicant starts the AP.
-# Note: wpa_supplicant v2.5 in mode=2 SoftAP sends `vht_enabled=0, bandwidth=20 MHz` to nl80211,
-# and bcmdhd firmware auto-promotes 5 GHz SoftAP to its internal `bw_cap 5g` / `vhtmode` ceiling
-# (default `0x7` = 80 MHz `149/80` = `0xe09b`, overlapping 5795-5815 MHz CEN DSRC toll beacons).
-# Using `/usr/sbin/wl` (present on Gen5W_L rootfs) + `wlcmd` fallback sets `bw_cap 5g 0x3` (20+40 MHz)
-# and `vhtmode 0` while the radio is down so SoftAP comes up cleanly on 40 MHz HT40 (`149l`, 5735-5775 MHz).
-apply_5g_bw_cap(){
-  _wlc=""; [ -x /usr/sbin/wl ] && _wlc=/usr/sbin/wl
-  [ -z "$_wlc" ] && command -v wl >/dev/null 2>&1 && _wlc=$(command -v wl)
-  if no_vht_wanted; then
-    _bw=0x1; _vm=0; _lbl="20 MHz (no_vht)"
-  elif ht40_only_wanted; then
-    _bw=0x3; _vm=0; _lbl="40 MHz HT40 (ch 149+153, DSRC-safe)"
-  else
-    _bw=0x7; _vm=1; _lbl="80 MHz VHT80"
+# Apply Broadcom bcmdhd (`CYW88359` / `4359b1`) SoftAP radio tuning BEFORE wpa_supplicant starts:
+#   1. Force `mpc 0` (Minimum Power Consumption off) BEFORE `wl down` so the chip core clock stays
+#      active while `wlan0` is down (without `mpc 0`, `wl bw_cap 5g 0x3` fails with "Error: clock
+#      not active" and leaves `bw_cap=0x7`).
+#   2. Set 5 GHz `bw_cap` (`0x3` HT40 on EU, `0x7` VHT80, or `0x1` 20 MHz `no_vht`) and `vhtmode`.
+#   3. Disable SoftAP WMM U-APSD (`wme_apsd 0`, opt-out `apsd_on`) to prevent Broadcom FullMAC + iOS
+#      `AC_VO`/`AC_VI` (`TID 6`/`TID 4`) U-APSD trigger-frame queue hangs (`wlc_ampdu_watchdog` /
+#      `wlc_ampdu_dotxstatus: bail: bad ini or ba_state (-1)`).
+#   4. Set `scansuppress 1` so `phy0` never makes off-channel scan excursions during SoftAP playout.
+wl_native_bin(){
+  [ -x /usr/sbin/wl ] && { echo /usr/sbin/wl; return 0; }
+  command -v wl >/dev/null 2>&1 && { command -v wl; return 0; }
+  return 1
+}
+apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
+  _is5=${1:-0}
+  _wlc=$(wl_native_bin || true)
+  _apsd=0; apsd_off_wanted || _apsd=1
+  if [ "$_is5" = "1" ]; then
+    if no_vht_wanted; then
+      _bw=0x1; _vm=0; _lbl="20 MHz (no_vht)"
+    elif ht40_only_wanted; then
+      _bw=0x3; _vm=0; _lbl="40 MHz HT40 (ch 149+153, DSRC-safe)"
+    else
+      _bw=0x7; _vm=1; _lbl="80 MHz VHT80"
+    fi
   fi
   if [ -n "$_wlc" ]; then
+    "$_wlc" -i wlan0 mpc 0 >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 down >/dev/null 2>&1 || true
-    _r1=$("$_wlc" -i wlan0 bw_cap 5g "$_bw" 2>&1 || true)
-    _r2=$("$_wlc" -i wlan0 vhtmode "$_vm" 2>&1 || true)
-    if [ "$_bw" = "0x3" ]; then
-      "$_wlc" -i wlan0 mimo_bw_cap 1 >/dev/null 2>&1 || true
+    "$_wlc" -i wlan0 mpc 0 >/dev/null 2>&1 || true
+    if [ "$_is5" = "1" ]; then
+      _r1=$("$_wlc" -i wlan0 bw_cap 5g "$_bw" 2>&1 || true)
+      _r2=$("$_wlc" -i wlan0 vhtmode "$_vm" 2>&1 || true)
+      if [ "$_bw" = "0x3" ]; then
+        "$_wlc" -i wlan0 mimo_bw_cap 1 >/dev/null 2>&1 || true
+      fi
     fi
+    "$_wlc" -i wlan0 wme_apsd "$_apsd" >/dev/null 2>&1 || true
+    "$_wlc" -i wlan0 scansuppress 1 >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 up >/dev/null 2>&1 || true
-    _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
-    _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
-    L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1} vhtmode=${_cur_vm:-$_r2})"
-  else
+    "$_wlc" -i wlan0 mpc 0 >/dev/null 2>&1 || true
+    _cur_mpc=$("$_wlc" -i wlan0 mpc 2>&1 | tr '\n' ' ')
+    _cur_apsd=$("$_wlc" -i wlan0 wme_apsd 2>&1 | tr '\n' ' ')
+    _cur_ss=$("$_wlc" -i wlan0 scansuppress 2>&1 | tr '\n' ' ')
+    if [ "$_is5" = "1" ]; then
+      _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
+      _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
+      L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1}vhtmode=${_cur_vm:-$_r2}mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss})"
+    else
+      L "2.4 GHz firmware AP tuning -> (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss})"
+    fi
+  elif [ "$_is5" = "1" ]; then
     wl "bw_cap 5g $_bw" >/dev/null 2>&1 || true
     wl "vhtmode $_vm" >/dev/null 2>&1 || true
     L "5 GHz firmware bw_cap -> $_lbl (via wlcmd)"
@@ -399,7 +439,7 @@ WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
   ip link set wlan0 up 2>/dev/null
-  grep -q '^[[:space:]]*frequency=5' "$1" 2>/dev/null && apply_5g_bw_cap
+  if grep -q '^[[:space:]]*frequency=5' "$1" 2>/dev/null; then apply_wl_ap_pre 1; else apply_wl_ap_pre 0; fi
   ip link set wlan0 up 2>/dev/null
   echo "===== probe $2: $1 ($(date '+%H:%M:%S' 2>/dev/null)) =====" >> "$WPA5"
   sed 's/psk=.*/psk=<hidden>/' "$1" >> "$WPA5"
@@ -420,7 +460,7 @@ ap_start(){
     sleep 0.5
   fi
   ip link set wlan0 up 2>/dev/null
-  grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null && apply_5g_bw_cap
+  if grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null; then apply_wl_ap_pre 1; else apply_wl_ap_pre 0; fi
   ip link set wlan0 up 2>/dev/null
   /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -2
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
@@ -461,20 +501,38 @@ power_save_off(){
 diag_wanted(){ [ -f "$OM/iap2/diag" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_diag" ] && return 0; done; return 1; }
 CHANMON=$R/iap2-chanmon.log
 chanim_wanted(){ [ -f "$OM/iap2/chanim_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_chanim_on" ] && return 1; done; return 0; }
-wl_(){ "$B/iap2bt" wlcmd wlan0 "$@" 2>&1; }
-wlrep(){ sed -n "s/.*reply='\([^']*\)'.*/\1/p"; }
+# Prefer `/usr/sbin/wl -i wlan0` (true WLC_GET_VAR/WLC_SET_VAR ioctl) over `iap2bt wlcmd`
+# (Android SIOCDEVPRIVATE+1, where `bcmdhd.ko` ignores `chanim_mode`/`interference` with `reply='OK'`).
+wl_(){
+  _wln=$(wl_native_bin || true)
+  if [ -n "$_wln" ]; then
+    "$_wln" -i wlan0 "$@" 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+  else
+    "$B/iap2bt" wlcmd wlan0 "$@" 2>&1 | sed -n "s/.*reply='\([^']*\)'.*/\1/p"
+  fi
+}
 chanim_apply(){
-  L "channel: chanspec $(wl_ chanspec | wlrep) / chanim_mode $(wl_ chanim_mode | wlrep) / interference $(wl_ interference | wlrep)"
+  _wln=$(wl_native_bin || true)
+  if [ -n "$_wln" ]; then
+    "$_wln" -i wlan0 mpc 0 >/dev/null 2>&1 || true
+    "$_wln" -i wlan0 scansuppress 1 >/dev/null 2>&1 || true
+  fi
+  L "channel: chanspec $(wl_ chanspec) / chanim_mode $(wl_ chanim_mode) / scansuppress $(wl_ scansuppress)"
   if chanim_wanted; then
-    L "CIM off: $(wl_ chanim_mode 0)"   # raw: an unsupported name shows rc/FAILED here
-    L "CIM after: chanim_mode $(wl_ chanim_mode | wlrep) chanspec $(wl_ chanspec | wlrep)"
+    if [ -n "$_wln" ]; then
+      _cim_rc=$("$_wln" -i wlan0 chanim_mode 0 2>&1 | tr '\n' ' ')
+      L "CIM off: wl chanim_mode 0 -> ${_cim_rc:-ok}"
+    else
+      L "CIM off: $("$B/iap2bt" wlcmd wlan0 chanim_mode 0 2>&1)"
+    fi
+    L "CIM after: chanim_mode $(wl_ chanim_mode) / chanspec $(wl_ chanspec)"
   fi
 }
 # One line every 5 s in tmpfs ($R/iap2-chanmon.log) when diagnostics are active.
 chan_mon(){
   : > "$CHANMON"
   while :; do
-    a=$(wl_ chanspec | wlrep); c=$(wl_ chanim_mode | wlrep)
+    a=$(wl_ chanspec); c=$(wl_ chanim_mode)
     dump=$(iw dev wlan0 station dump 2>/dev/null)
     s=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*signal:[[:space:]]*\(.*\)/\1/p' | head -1)
     r=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*tx bitrate:[[:space:]]*\(.*\)/\1/p' | head -1)
@@ -612,8 +670,9 @@ ap_up(){
   L "Wi-Fi before: $(ap_brief); AP supplicant pids '$(ap_pids | tr '\n' ' ')' station pids '$(sta_pids | tr '\n' ' ')' supplicantmanager '$(pidof supplicantmanager)'"
   evict_oem_wifi
   L "evicted the OEM station stack (supplicantmanager runtime-masked)"
-  # band: 5 GHz by default in this build; band=2.4 in iap2_ap.txt on the stick keeps 2.4 GHz
+  # band: 5 GHz by default in this build; band_24 marker or band=2.4 in iap2_ap.txt keeps 2.4 GHz
   BAND=5
+  band_24_wanted && BAND=2.4
   for m in $(usb_mounts); do b=$(sed -n 's/^band=//p' "$m/iap2_ap.txt" 2>/dev/null | tr -d '\r' | head -1); [ -n "$b" ] && BAND=$b; done
   F5=""
   if [ "$BAND" = 5 ]; then
@@ -1387,8 +1446,18 @@ load_wifi(){
 # The AP from the config that last went on air (boot-ap.conf), without the 5 GHz probing.
 ap_up_saved(){
   [ -s "$BOOTAP" ] || return 1
-  if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then c=$R/5g-wpa_ap.conf; else c=$R/wpa_ap.conf; fi
+  if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then
+    band_24_wanted && { L "band_24 requested - skipping cached 5 GHz boot-ap.conf"; return 1; }
+    c=$R/5g-wpa_ap.conf
+  else
+    c=$R/wpa_ap.conf
+  fi
   cp "$BOOTAP" "$c"
+  if p2p_disabled_wanted; then
+    { echo "p2p_disabled=1"; sed -e '/^p2p_disabled=/d' "$c"; } > "$c.p2p" && mv -f "$c.p2p" "$c"
+  else
+    sed -e '/^p2p_disabled=/d' "$c" > "$c.p2p" && mv -f "$c.p2p" "$c"
+  fi
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
     if no_vht_wanted; then
       sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"
@@ -1814,8 +1883,8 @@ connect_early=20"
     write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot
     dhcp_up
     start_iap2bt
-  elif [ "$AP_SSID" != "$(sed -n 's/^ssid=//p' "$CONF")" ] || [ "$AP_PSK" != "$(sed -n 's/^passphrase=//p' "$CONF")" ]; then
-    L "the AP that came up differs from the saved config - restarting iap2bt with it"
+  elif [ "$AP_SSID" != "$(sed -n 's/^ssid=//p' "$CONF")" ] || [ "$AP_PSK" != "$(sed -n 's/^passphrase=//p' "$CONF")" ] || [ "$CH" != "$(sed -n 's/^channel=//p' "$CONF")" ]; then
+    L "the AP that came up differs from the saved config (ch=$CH) - restarting iap2bt with it"
     stop_bridge; sleep 1; write_conf; sed -i '/^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null; printf '%s\n' "$BOOT_CONNECT" >> "$CONF"; append_extra_boot
     dhcp_up
     start_iap2bt

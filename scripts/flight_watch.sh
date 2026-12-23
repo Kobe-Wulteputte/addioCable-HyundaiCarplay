@@ -69,6 +69,10 @@ wl_bin() {
 }
 
 wl_q() {
+	if [ -x /usr/sbin/wl ]; then
+		/usr/sbin/wl -i wlan0 "$@" 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+		return 0
+	fi
 	wb=$(wl_bin) || return 0
 	"$wb" wlcmd wlan0 "$@" 2>&1 | sed -n "s/.*reply='\([^']*\)'.*/\1/p" | tr '\n' ' '
 }
@@ -248,7 +252,7 @@ record_event() {
 		free 2>/dev/null | sed 's/^/  /'
 		echo "-- Wi-Fi (wlan0) & RF --"
 		wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid|bssid|ip_address)=' | tr '\n' ' '; echo ""
-		echo "  chanspec=$(wl_q chanspec) chanim_mode=$(wl_q chanim_mode) interference=$(wl_q interference)"
+		echo "  chanspec=$(wl_q chanspec) chanim_mode=$(wl_q chanim_mode) mpc=$(wl_q mpc) wme_apsd=$(wl_q wme_apsd) scansuppress=$(wl_q scansuppress)"
 		command -v wl >/dev/null 2>&1 && wl -i wlan0 chanim_stats 2>/dev/null | head -n 5 | sed 's/^/  /'
 		ip addr show dev wlan0 2>/dev/null | sed 's/^/  /'
 		iw dev wlan0 station dump 2>/dev/null | grep -E 'Station|signal:|signal avg:|tx bitrate:|rx bitrate:|tx retries:|tx failed:|rx drop|connected time:|inactive time:' | sed 's/^/  /'
