@@ -4,7 +4,8 @@ The stock 260128 EV6 runs `vbtd-63` as its active Bluetooth daemon. The USB
 driver binds `wlan0` on the car. As of 2026-12-22 the tested `vbtd-51`
 receive-tap patch has been **ported to `vbtd-63`** so the EV6 no longer needs
 an external NDG provider for a Bluetooth data path. The port is build- and
-emulation-verified but **not yet car-verified** (see status below).
+emulation-verified and, as of 2026-12-23, **car-verified for wireless Android
+Auto** (see status below).
 
 ## vbtd-63 patch port (2026-12-22)
 
@@ -24,11 +25,17 @@ emulation-verified but **not yet car-verified** (see status below).
 - [x] Patched binary verified: control flow lands in the cave and returns to
   `BrcmSpp_uipc_cback+6`; `open_kick` calls the real `UIPC_Open_Client` and
   returns; stock vs patched start up identically under amd64 emulation.
-- [ ] **Car test still required.** The tapped code only runs during a live
-  phone SPP session, which emulation cannot drive. On the parked EV6 verify:
-  cold start, wireless Android Auto UI with phone USB disconnected, audio,
-  reconnect and clean teardown. Record results without phone identifiers,
-  credentials or firmware files.
+- [x] **Car test (2026-12-23, PCB 12 EV6, Archer T3U, IONIQ-AIO install):** cold
+  start through the fast boot path (iap2bt 15 s, AP 25 s), wireless Android Auto
+  with the phone's USB disconnected (session ~37 s after boot, the phone joined
+  the AP while iap2bt held WPP 8.7 s for it), and reconnect after a projection
+  restart in 1.5 s.
+- [ ] Audio on the EV6 (not checked in the 2026-12-23 logs).
+- [ ] Clean teardown: `off`/uninstall restores `/tmp/vbtd -> /app/bin/vbtd-63`.
+- [ ] WPP closes the RFCOMM channel 4 s after `WifiInfoResponse` if nothing more
+  arrives. On 2026-12-23 the phone took 8 s to join the AP, so its
+  `WifiConnectStatus` came after the close and it redid WPP (~4 s lost). Wait
+  for `WifiConnectStatus` longer before closing.
 
 ## Remaining work (NDG path and general)
 

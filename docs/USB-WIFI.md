@@ -2,7 +2,8 @@
 
 Use the probe first. The installer requires the [supported firmware pair](SUPPORTED.md) (no adapter needs to be connected during the install)
 and an active `vbtd-51` or the verified 260128 `vbtd-63` (see the receive-tap
-section below; the `vbtd-63` path is experimental until car-verified).
+section below; the `vbtd-63` path is car-verified for wireless Android Auto on a
+PCB 12 EV6, 2026-12-23).
 
 ## Read-only test
 
