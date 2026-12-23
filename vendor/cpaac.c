@@ -867,8 +867,14 @@ static void sync_rhd_flag(int rhd)
 
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one).
  * When !ultra (Classic vehicleStateProtocol or automatic fallback for non-uiSync pairings), strip
- * "themeInfo" so /info never references Cluster_Display on a single-display session. */
-static void vs_info(void *info, int ultra)
+ * "themeInfo" so /info never references Cluster_Display on a single-display session.
+ * When rhd >= 0 (from /info["rightHandDrive"]), rewrite the 4 driver/passenger vehicleLayoutKey
+ * characteristics in-memory (IIDs 522/1028 = driver, 536/1032 = passenger) so even the very first
+ * /info reply on a fresh RHD boot matches configResponse before cpaac.rhd reaches iap2vs (#26). */
+struct cfl;
+static void vs_patch_rhd_plist(void *plist, int rhd);
+
+static void vs_info(void *info, int ultra, int rhd)
 {
 	typedef void *(*PlistParseFn)(void *alloc, const void *data, unsigned long opts, long *format, void **err);
 	PlistParseFn parse = (PlistParseFn)dlsym(RTLD_DEFAULT, "CFPropertyListCreateWithData");
@@ -891,16 +897,20 @@ static void vs_info(void *info, int ultra)
 	close(fd);
 	void *data = (got == n && memcmp(buf, "bplist00", 8) == 0) ? mkdata(NULL, buf, (long)n) : NULL;
 	free(buf);
-	/* opts=1 (kCFPropertyListMutableContainers) so we can drop themeInfo cleanly in Classic mode */
+	/* opts=1 (kCFPropertyListMutableContainers) so we can drop themeInfo and patch RHD layout keys */
 	void *plist = data ? parse(NULL, data, 1, NULL, NULL) : NULL;
+	int mutable_ok = (plist != NULL);
 	if (!plist && data) plist = parse(NULL, data, 0, NULL, NULL);
 	if (data) rel(data);
-	if (plist && !ultra && rem) {
-		void *kt = str(NULL, "themeInfo", 0x08000100);
-		if (kt) {
-			if (get(plist, kt)) rem(plist, kt);
-			rel(kt);
+	if (plist && mutable_ok) {
+		if (!ultra && rem) {
+			void *kt = str(NULL, "themeInfo", 0x08000100);
+			if (kt) {
+				if (get(plist, kt)) rem(plist, kt);
+				rel(kt);
+			}
 		}
+		if (rhd >= 0) vs_patch_rhd_plist(plist, rhd);
 	}
 	void *k = str(NULL, "vehicleStateProtocolInfo", 0x08000100);
 	if (!plist || !k) {
@@ -910,7 +920,7 @@ static void vs_info(void *info, int ultra)
 	} else {
 		set(info, k, plist);
 		static int added;
-		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes, ultra=%d) added to /info", (long)n, ultra);
+		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes, ultra=%d, rhd=%d) added to /info", (long)n, ultra, rhd);
 	}
 	if (plist) rel(plist);
 	if (k) rel(k);
@@ -983,6 +993,39 @@ static const void *cfl_displays(const struct cfl *c, const void *info)
 {
 	const void *a = cfl_get(c, info, "displays");
 	return a && c->tid(a) == c->atid() && c->count(a) > 0 && c->tid(c->at(a, 0)) == c->dtid() ? a : NULL;
+}
+
+static void vs_patch_rhd_plist(void *plist, int rhd)
+{
+	struct cfl c;
+	if (!plist || rhd < 0 || !cfl_load(&c)) return;
+	const void *accs = cfl_get(&c, plist, "accessories");
+	if (!accs || c.tid(accs) != c.atid()) return;
+	const char *drv = rhd ? "seat_front_right" : "seat_front_left";
+	const char *pas = rhd ? "seat_front_left" : "seat_front_right";
+	long na = c.count(accs);
+	for (long i = 0; i < na; i++) {
+		const void *acc = c.at(accs, i);
+		if (!acc || c.tid(acc) != c.dtid()) continue;
+		const void *svcs = cfl_get(&c, acc, "services");
+		if (!svcs || c.tid(svcs) != c.atid()) continue;
+		long ns = c.count(svcs);
+		for (long j = 0; j < ns; j++) {
+			const void *svc = c.at(svcs, j);
+			if (!svc || c.tid(svc) != c.dtid()) continue;
+			const void *chs = cfl_get(&c, svc, "characteristics");
+			if (!chs || c.tid(chs) != c.atid()) continue;
+			long nc = c.count(chs);
+			for (long m = 0; m < nc; m++) {
+				const void *ch = c.at(chs, m);
+				if (!ch || c.tid(ch) != c.dtid()) continue;
+				int64_t iid = cfl_num(&c, ch, "iid");
+				const char *want = (iid == 522 || iid == 1028) ? drv :
+				                   (iid == 536 || iid == 1032) ? pas : NULL;
+				if (want) cfl_put(&c, (void *)ch, "initialValue", c.str(NULL, want, 0x08000100));
+			}
+		}
+	}
 }
 
 /* ---- the CarPlay dock's edge ----
@@ -1220,11 +1263,15 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (!real) real = (CopyInfoFn)next("AirPlayCopyServerInfo");
 	if (!real) return NULL;
 	void *info = real(a, b, c, d, e, f);
+	int info_rhd = -1;
 	if (info && !disabled()) {
 		struct cfl rc;
 		if (cfl_load(&rc)) {
 			const void *rv = cfl_get(&rc, info, "rightHandDrive");
-			if (rv && (rv == *rc.yes || rv == *rc.no)) sync_rhd_flag(rv == *rc.yes);
+			if (rv && (rv == *rc.yes || rv == *rc.no)) {
+				info_rhd = (rv == *rc.yes) ? 1 : 0;
+				sync_rhd_flag(info_rhd);
+			}
 			int nm = resolve_night_mode(-1);
 			if (nm >= 0) cfl_set(&rc, info, "nightMode", nm ? *rc.yes : *rc.no);
 		}
@@ -1235,7 +1282,7 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge >= 0) dock_info(info, edge);
 	if (ultra) ultra_info(info);
-	if (vs) vs_info(info, ultra), vs_panels(info, ultra);
+	if (vs) vs_info(info, ultra, info_rhd), vs_panels(info, ultra);
 	/* with the ~50 kB description in it, one dump is enough */
 	if (!info || dumps >= (vs ? 1 : INFO_DUMPS)) return info;
 	dumps++;

@@ -53,6 +53,7 @@ enum Lang {
     De,
     Fr,
     It,
+    Sv,
 }
 
 impl Lang {
@@ -63,6 +64,7 @@ impl Lang {
             "de" | "de_de" | "de-de" | "deutsch" | "german" => Some(Self::De),
             "fr" | "fr_fr" | "fr-fr" | "francais" | "français" | "french" => Some(Self::Fr),
             "it" | "it_it" | "it-it" | "italiano" | "italian" => Some(Self::It),
+            "sv" | "sv_se" | "sv-se" | "svenska" | "swedish" => Some(Self::Sv),
             "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "english" => Some(Self::En),
             _ => None,
         }
@@ -74,6 +76,7 @@ impl Lang {
             Self::De => "de",
             Self::Fr => "fr",
             Self::It => "it",
+            Self::Sv => "sv",
         }
     }
 }
@@ -409,6 +412,21 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Volante riscaldato",
             "Precondizionamento batteria",
             "Silenzia avviso limite velocità",
+        ),
+        Lang::Sv => (
+            "Bilens startskärm",
+            "Öppna IONIQ Tools",
+            "Batteri",
+            "Räckvidd",
+            "Batteritemperatur",
+            "Utomhus",
+            "12 V-batteri",
+            "Mätarställning",
+            "Säten (förare · passagerare)",
+            "Kontroller",
+            "Rattvärme",
+            "Batteriförkonditionering",
+            "Tysta hastighetsvarning",
         ),
         Lang::En => (
             "Car home screen",
@@ -907,23 +925,6 @@ fn run(
     {
         climate_can::set_seats(options);
     }
-    let mut advertised_profile = Profile::detect(allow_path);
-    climate_can::set_is_2d(advertised_profile.is_2d);
-    if let Some((info_path, saved_path)) = info {
-        save_seats_and_info(info_path, saved_path, &advertised_profile);
-    }
-
-    // read + write: the FIFOs never report an end while the shim is not there
-    let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
-    let (mut up, mut down) = (open(up)?, open(down)?);
-    println!(
-        "[iap2vs] {} ready (profile: {}, ev: {}, rhd: {}, commands: {:?})",
-        uptime(),
-        advertised_profile.vehicle_name,
-        advertised_profile.is_ev,
-        advertised_profile.rhd,
-        allowed()
-    );
 
     let mut frames = climate_can::Frames::default();
     let mut last_kept_written = String::new();
@@ -937,6 +938,39 @@ fn run(
         frames.load(&text);
         println!("[iap2vs] {} from before the restart: {}", uptime(), frames.dump());
     }
+    match frames.seat_options() {
+        [Some(d), Some(p)] => {
+            climate_can::set_seats([d, p]);
+        }
+        [Some(d), None] => {
+            let cur = climate_can::seats();
+            climate_can::set_seats([d, if cur[1] != 7 { cur[1] } else { d }]);
+        }
+        [None, Some(p)] => {
+            let cur = climate_can::seats();
+            climate_can::set_seats([if cur[0] != 7 { cur[0] } else { p }, p]);
+        }
+        [None, None] => {}
+    }
+
+    let mut advertised_profile = Profile::detect(allow_path);
+    climate_can::set_is_2d(advertised_profile.is_2d);
+    if let Some((info_path, saved_path)) = info {
+        save_seats_and_info(info_path, saved_path, &advertised_profile);
+    }
+
+    // read + write: the FIFOs never report an end while the shim is not there
+    let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
+    let (mut up, mut down) = (open(up)?, open(down)?);
+    println!(
+        "[iap2vs] {} ready (profile: {}, ev: {}, rhd: {}, seats: {:?}, commands: {:?})",
+        uptime(),
+        advertised_profile.vehicle_name,
+        advertised_profile.is_ev,
+        advertised_profile.rhd,
+        advertised_profile.seats,
+        allowed()
+    );
 
     let (to, events) = channel();
     let car_events = to.clone();
@@ -1048,9 +1082,20 @@ fn run(
                                 last_kept_at = Some(Instant::now());
                             }
                         }
-                        if let ([Some(d), Some(p)], Some((info_path, saved_path))) =
-                            (frames.seat_options(), info)
-                            && climate_can::set_seats([d, p])
+                        let resolved_seats = match frames.seat_options() {
+                            [Some(d), Some(p)] => Some([d, p]),
+                            [Some(d), None] => {
+                                let cur = climate_can::seats();
+                                Some([d, if cur[1] != 7 { cur[1] } else { d }])
+                            }
+                            [None, Some(p)] => {
+                                let cur = climate_can::seats();
+                                Some([if cur[0] != 7 { cur[0] } else { p }, p])
+                            }
+                            [None, None] => None,
+                        };
+                        if let (Some(pair), Some((info_path, saved_path))) = (resolved_seats, info)
+                            && climate_can::set_seats(pair)
                         {
                             advertised_profile = Profile::detect(allow_path);
                             save_seats_and_info(info_path, saved_path, &advertised_profile);
@@ -1234,6 +1279,10 @@ fn run(
                                                 "Avviso limite velocità",
                                                 "Comando inviato alle impostazioni veicolo.",
                                             ),
+                                            Lang::Sv => (
+                                                "Hastighetsvarning",
+                                                "Ljud av skickat till fordonsinställningarna.",
+                                            ),
                                             Lang::En => (
                                                 "Speed-limit warning",
                                                 "Mute sent to vehicle settings.",
@@ -1278,6 +1327,11 @@ fn run(
                                                     "Richiesto — avvio entro ~1 min se la batteria è fredda.",
                                                 ),
                                                 (Lang::It, false) => ("Precondizionamento batteria", "Interrotto."),
+                                                (Lang::Sv, true) => (
+                                                    "Batteriförkonditionering",
+                                                    "Begärd — värmning startar inom ~1 min om batteriet är kallt.",
+                                                ),
+                                                (Lang::Sv, false) => ("Batteriförkonditionering", "Stoppad."),
                                                 (Lang::En, true) => (
                                                     "Battery pre-conditioning",
                                                     "Requested — heating starts within ~1 min if pack is cold.",

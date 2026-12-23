@@ -629,6 +629,10 @@ show_popup() {
 				_T="addioCable + IONIQ Tools - Log pronti"
 				_B="Entrambi i report diagnostici salvati su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
 				;;
+			sv*)
+				_T="addioCable + IONIQ Tools - Loggar klara"
+				_B="Båda diagnosrapporterna sparade på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet."
+				;;
 			*)
 				_T="addioCable + IONIQ Tools - Logs Ready"
 				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
@@ -647,6 +651,10 @@ show_popup() {
 			it*)
 				_T="addioCable - Log pronti"
 				_B="Report diagnostico salvato su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			sv*)
+				_T="addioCable - Loggar klara"
+				_B="Diagnosrapport sparad på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet nu."
 				;;
 			*)
 				_T="addioCable - Logs Ready"
