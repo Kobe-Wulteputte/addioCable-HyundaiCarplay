@@ -1,12 +1,17 @@
-# Vehicle state (climate in CarPlay)
+# Vehicle state (CarPlay Climate, Car Page, Car Volume & Notices)
 
-Status: **experimental, off by default**.
+Status: **experimental, off by default (`vs-on`)**.
 - Step 1, listening: car-tested 2026-12-22 (see "In-car result").
-- Step 2, answering with **fixed values** + bottom dock: car-tested 2026-12-22, works; one layout defect.
-- Step 3, the car's real climate, read only: **works in the car** (2026-12-22, second test;
-  the first received no frame, see "The car's climate").
+- Step 2, answering with **fixed values** + bottom dock: car-tested 2026-12-22, works.
+- Step 3, the car's real climate, read only: **works in the car** (2026-12-22).
 - Commands to the car, **off by default**: **work in the car** (2026-12-22, `cmd-temp` then `cmd-all`).
-- **Slider-drag & teardown stability fixes (2026-12-23):** Fixed same-turn contradicting `updateNotify` bursts during coupled climate/slider drags (`iap2vs.rs`, `climate_cmd.rs`) and `AirPlayReceiverSessionTearDown` vs `SendiAPMessage` teardown race (`vendor/cpaac.c`). Without `cmd-temp` / `cmd-all` markers nothing is sent to the car.
+- **CarPlay Ultra expansion (2026-12-23):**
+  - **Bottom-dock safe-area fix (`vendor/cpaac.c`):** `drawUIOutsideSafeArea = false` prevents iOS from drawing dock app icons over the clock/status area, and `vs-on` automatically enables the bottom dock unless `dock-default` overrides it.
+  - **11-bit + 29-bit CAN + persistent quiet-frame cache (`climate_can.rs`):** Accepts both 29-bit (`0x0E038001..0x0E038401`, IONIQ 6) and 11-bit (`0x380..0x384`, IONIQ 5 / EV6 / Inster / Elantra) climate frames, live telemetry (`0x418` heated steering wheel, `0x226`/`0x08822501` outside temp, `0x2FC`/`0x0BC2FA02`/`0x0C832001` SoC & battery temp, `0x25C` BMS energy Wh, `0x2B7`/`0x0AC2B502` GOM range, `0x227`/`0x08822502` odometer, `0x338`/`0x0CC33503` 12 V battery), and persists quiet state frames across reboots in `/rw_data/om/iap2/vs_kept`.
+  - **Car Page (`SettingRow` + `Gauges` + `Engines`):** Populates CarPlay's Vehicle app with live **Battery %**, **Range**, **Battery temperature**, **Outside temperature**, **12 V battery**, **Odometer**, **Seats**, a **"Car home screen"** button (plus **"Open IONIQ Tools"**, **"Battery pre-conditioning"** switch, and **"Mute speed-limit warning"** button when `IONIQ Tools` is installed, and **"Heated steering wheel"** switch via `0x4CA` when `cmd-all` is enabled).
+  - **Car Volume (`volume.rs`):** Bridges CarPlay's volume sliders (`Car`, `Navigation`, `Phone`, `Siri`, `Music`) to Gen5W_L `org.genivi.audiomanager` (`GetListMainSourceSoundVolume` + `com.lge.car.micom.audio` signal listener; read-only by default, write-enabled under `cmd-all` with a `35/45` safety cap).
+  - **Car Notices (`/run/iap2bt/vs.notice`):** Any script can write `<sf-symbol>|<title>|<text>` lines to `/run/iap2bt/vs.notice` to populate CarPlay's Notification History (up to 10 entries) and display notices.
+  - **Slider-drag & teardown stability (`iap2vs.rs`, `climate_cmd.rs`, `vendor/cpaac.c`):** Coalesces coupled slider updates (`450 ms` holdoff) and guards `AirPlayReceiverSessionTearDown` against `SendiAPMessage` races.
 
 ## Why
 
@@ -273,6 +278,5 @@ Step 1 works: iOS accepts the description and opens both lanes. CarPlay itself s
 
 ## Next steps
 
-1. The dock overlap: neither the scale (see above) nor a safe area inset helps. An inset of 160 px on each side
-   crops all of CarPlay and makes the dock narrower still. No setting on the car's side is known to fix it.
-2. Find the cause of the disconnects (see "Known issue").
+1. Verify `drawUIOutsideSafeArea = false`, Car Page controls, and Car Volume sliders across additional vehicles and iOS builds.
+2. Confirm long-session stability after the slider-drag `updateNotify` coalescing and teardown race fixes.

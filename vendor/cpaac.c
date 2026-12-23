@@ -787,7 +787,7 @@ static void dock_info(void *info, int edge)
 			cfl_int(&c, boxes[i], "widthPixels", w), cfl_int(&c, boxes[i], "heightPixels", h);
 			cfl_int(&c, boxes[i], "originXPixels", 0), cfl_int(&c, boxes[i], "originYPixels", 0);
 		}
-		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.yes);
+		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.no);
 		cfl_set(&c, area, "safeArea", safe);
 		cfl_int(&c, area, "viewAreaStatusBarEdge", edge);
 		cfl_set(&c, area, "viewAreaTransitionControl", *c.no);

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# gen_vspi.sh — the vehicle-state (CarPlay climate) parts that come from LIVI:
+# gen_vspi.sh — the vehicle-state (CarPlay climate, Car Page, Car Volume & Notices) parts from LIVI:
 #   vspi.bplist  LIVI's vehicleStateProtocolInfo, the /info entry that describes the car to iOS
-#   iap2vs       the program that answers the phone's requests with the car's climate settings
-#                (iap2vs.rs; climate_can.rs listens to CAN; climate_cmd.rs: CarPlay's taps as the
-#                stock screen's commands, off unless the owner turns it on)
+#   iap2vs       the program that answers the phone's requests with the car's climate, telemetry,
+#                volumes, notices, and interactive controls (iap2vs.rs, climate_can.rs,
+#                climate_cmd.rs, volume.rs)
 # Built on the host from LIVI's own source at the revision iap2bt already pins
 # (livi-cp/src/{vehicle_state*,bplist,opack,image_archive}.rs from the cargo git checkout), so nothing
 # is copied into this repository. Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI),
@@ -17,13 +17,15 @@ ROOT=$(cd "$D/../.." && pwd)
 REV=$(sed -n 's/^livi-helper-stack = .*rev = "\([0-9a-f]*\)".*/\1/p' "$ROOT/third_party/ioniq5-mods/iap2-bridge/Cargo.toml")
 [ -n "$REV" ] || { echo "gen_vspi: LIVI rev not found in iap2-bridge/Cargo.toml" >&2; exit 1; }
 CH=${CARGO_HOME:-$HOME/.cargo}
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$CH/bin:$PATH"
+CARGO=(rustup run "${TOOLCHAIN:-stable}" cargo)
 SRC=""
 for c in "$CH"/git/checkouts/livi-*/"${REV:0:7}"/native/crates/livi-cp/src; do
   [ -f "$c/vehicle_state.rs" ] && SRC=$c && break
 done
 if [ -z "$SRC" ]; then
   echo "gen_vspi: LIVI $REV not checked out yet - fetching via iap2-bridge" >&2
-  ( cd "$ROOT/third_party/ioniq5-mods/iap2-bridge" && cargo fetch -q )
+  ( cd "$ROOT/third_party/ioniq5-mods/iap2-bridge" && "${CARGO[@]}" fetch -q )
   for c in "$CH"/git/checkouts/livi-*/"${REV:0:7}"/native/crates/livi-cp/src; do
     [ -f "$c/vehicle_state.rs" ] && SRC=$c && break
   done
@@ -36,28 +38,13 @@ rm -rf "$W/src"; mkdir -p "$W/src"
 cp "$SRC/vehicle_state.rs" "$SRC/bplist.rs" "$SRC/opack.rs" "$SRC/image_archive.rs" "$W/src/"
 cp -R "$SRC/vehicle_state" "$W/src/vehicle_state"
 : > "$W/src/vehicle_state/tests.rs"
-# the key <-> characteristic table is private in LIVI; iap2vs looks up what the phone wrote in it
-sed -i.bak 's/^const CLIMATE_KEYS: /pub const CLIMATE_KEYS: /' "$W/src/vehicle_state.rs" && rm -f "$W/src/vehicle_state.rs.bak"
-grep -q '^pub const CLIMATE_KEYS: ' "$W/src/vehicle_state.rs" || { echo "gen_vspi: CLIMATE_KEYS not found" >&2; exit 1; }
-# the seat service is iOS's CAFSeatHeatingCooling, one signed level: below 0 is ventilation. LIVI only declares
-# heating 0..2; here each seat gets the steps the car says it has (climate_can.rs), and no service if it has none
-sed -i.bak '/0x3100_0021/s/\.up_to(2)/.between(crate::climate_can::seat_lowest(iid), crate::climate_can::seat_highest(iid), 1.0)/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
-grep -q '0x3100_0021.*between(crate::climate_can::seat_lowest(iid)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat level not found" >&2; exit 1; }
-sed -i.bak 's/^    services\.extend(BELTS/    services.retain(|s| crate::climate_can::has_seat(s.iid));\n&/' "$W/src/vehicle_state/body.rs" && rm -f "$W/src/vehicle_state/body.rs.bak"
-grep -q 'has_seat(s.iid)' "$W/src/vehicle_state/body.rs" || { echo "gen_vspi: seat services not found" >&2; exit 1; }
-sed -i.bak 's/Value::Bool(\*level > 0)/Value::Bool(*level != 0)/' "$W/src/vehicle_state/rules.rs" && rm -f "$W/src/vehicle_state/rules.rs.bak"
-grep -q 'Value::Bool(\*level != 0)' "$W/src/vehicle_state/rules.rs" || { echo "gen_vspi: seat on/off rule not found" >&2; exit 1; }
-# LIVI's plist writer is unsigned and turns -3 into 0; as a wrapped u64 it writes the 8-byte two's complement plists use
-sed -i.bak 's/bplist::Value::Int(u64::try_from(\*n).unwrap_or(0))/bplist::Value::Int(*n as u64)/' "$W/src/vehicle_state/wire.rs" && rm -f "$W/src/vehicle_state/wire.rs.bak"
-grep -q 'bplist::Value::Int(\*n as u64)' "$W/src/vehicle_state/wire.rs" || { echo "gen_vspi: plist integers not found" >&2; exit 1; }
-# iOS writes -1 (ventilation 1) as the one byte 0x07; LIVI's reader does not know it and drops the whole message
-sed -i.bak 's/^\( *\)0x30\.\.=0x33 => {/\10x07 => Value::Int(-1),\n&/' "$W/src/opack.rs"
-rm -f "$W/src/opack.rs.bak"
-grep -q '0x07 => ' "$W/src/opack.rs" || { echo "gen_vspi: opack integers not found" >&2; exit 1; }
+
+python3 "$D/patch_livi_vs.py" "$W/src"
+
 cat > "$W/Cargo.toml" <<'EOF'
 [package]
 name = "iap2vs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 [dependencies]
@@ -75,8 +62,8 @@ panic = "abort"
 EOF
 sed -i.bak "s|@LIVI_BASE@|$SRC/../../livi-base|" "$W/Cargo.toml" && rm -f "$W/Cargo.toml.bak"
 cp "$D/iap2vs.rs" "$W/src/main.rs"
-cp "$D/climate_can.rs" "$D/climate_cmd.rs" "$W/src/"
-( cd "$W" && cargo run -q --release -- describe 2>"$W/stderr.txt" ) > "$OUT.tmp" || { cat "$W/stderr.txt" >&2; rm -f "$OUT.tmp"; exit 1; }
+cp "$D/climate_can.rs" "$D/climate_cmd.rs" "$D/volume.rs" "$W/src/"
+( cd "$W" && "${CARGO[@]}" run -q --release -- describe 2>"$W/stderr.txt" ) > "$OUT.tmp" || { cat "$W/stderr.txt" >&2; rm -f "$OUT.tmp"; exit 1; }
 grep -q '^key vehicleStateProtocolInfo$' "$W/stderr.txt" || { echo "gen_vspi: unexpected key" >&2; cat "$W/stderr.txt" >&2; exit 1; }
 head -c 8 "$OUT.tmp" | grep -q '^bplist00' || { echo "gen_vspi: output is not a binary plist" >&2; exit 1; }
 mv -f "$OUT.tmp" "$OUT"
@@ -86,7 +73,7 @@ echo "vspi.bplist: $(wc -c < "$OUT" | tr -d ' ') bytes (LIVI $REV)"
 # static, non-PIE, like build_iap2bt.sh
 T=x86_64-unknown-linux-musl
 CARGO_ENCODED_RUSTFLAGS="-Clinker=$D/zig-ld.sh"$'\x1f'-Clink-self-contained=yes$'\x1f'-Crelocation-model=static$'\x1f'-Ctarget-feature=+crt-static$'\x1f'-Clink-arg=-static \
-  rustup run "${TOOLCHAIN:-stable}" cargo build -q --release --manifest-path "$W/Cargo.toml" --target $T
+  "${CARGO[@]}" build -q --release --manifest-path "$W/Cargo.toml" --target $T
 file "$W/target/$T/release/iap2vs" | grep -q "ELF 64-bit LSB executable" || { echo "gen_vspi: iap2vs is not a static ET_EXEC" >&2; exit 1; }
 cp "$W/target/$T/release/iap2vs" "$BIN" && chmod 755 "$BIN"
 echo "iap2vs: $(wc -c < "$BIN" | tr -d ' ') bytes"

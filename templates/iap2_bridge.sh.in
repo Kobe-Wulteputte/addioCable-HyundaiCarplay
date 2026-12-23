@@ -760,10 +760,11 @@ port_owner(){
 # AppProjection runs, so they are made once and never replaced.
 # What the front seats have (heating, ventilation, steps) comes from the car: iap2vs keeps it in $OM/iap2/vs_seats
 # and rewrites cpaac.vspi; vs_info makes the same description at boot, before the car has said anything.
-vs_info(){   # <file>: vspi.bplist, for this car's seats once they are known
+vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, and command setting
   _vi=$(dirname "$0")/iap2vs; _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
-  if [ -n "$_st" ] && [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
-     { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } && "$B/vs-describe" describe $_st > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then
+  if [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
+     { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } &&
+     "$B/vs-describe" describe $_st "$OM/iap2/vs_cmd" > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then
     rm -f "$B/vs-describe"; return 0
   fi
   rm -f "$B/vs-describe"; cp "$OM/iap2/vspi.bplist" "$1" 2>/dev/null
@@ -773,8 +774,8 @@ start_vs(){
   _vs=$(dirname "$0")/iap2vs
   if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
   for p in $(cat "$R/vs.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
-  for f in cpvs.up cpvs.down; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
-  chmod 666 "$R/cpvs.up" "$R/cpvs.down"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" 2>/dev/null
+  for f in cpvs.up cpvs.down vs.notice; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
+  chmod 666 "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice" 2>/dev/null
   if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
   chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
   rm -f "$R/vs-cmd" /tmp/CANService
@@ -786,8 +787,8 @@ start_vs(){
       L "climate commands: cannot stage the sender - read only"; _cmd=
     fi
   fi
-  setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" >> "$R/iap2vs.log" 2>&1 < /dev/null &
-  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (the car's climate; commands from CarPlay: ${_cmd:-none})"
+  setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" "$OM/iap2/vs_kept" "$R/vs.notice" >> "$R/iap2vs.log" 2>&1 < /dev/null &
+  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (climate + car page + volume + notices; commands: ${_cmd:-none})"
 }
 stop_vs(){
   for p in $(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null); do kill "$p" 2>/dev/null; done
@@ -944,11 +945,23 @@ write_ids(){
   # SDK never does. Off with stick iap2_noenabled, or with iap2_notunnel (nothing would carry it).
   ENF=iAPChannel
   for m in $(usb_mounts); do [ -f "$m/iap2_noenabled" ] || [ -f "$m/iap2_notunnel" ] && { ENF=""; L "enabledFeatures: none ($m/iap2_noenabled or iap2_notunnel)"; }; done
-  # CarPlay dock edge (stick marker dock-bottom / dock-default), the shim's DOCK_CONF
+  # CarPlay dock edge (stick marker dock-bottom / dock-default), the shim's DOCK_CONF.
+  # When vehicle state (vs_listen) is enabled without an explicit dock.conf override, default to
+  # bottom dock (1) because iOS only displays dock climate controls when the dock sits at the bottom.
   rm -f "$R/cpaac.dock"
-  if [ -s "$OM/iap2/dock.conf" ] && cp "$OM/iap2/dock.conf" "$R/cpaac.dock" 2>/dev/null; then
+  if [ -s "$OM/iap2/dock.conf" ]; then
+    _dv=$(tr -d '\r\n ' < "$OM/iap2/dock.conf" 2>/dev/null)
+    if [ "$_dv" != "stock" ]; then
+      cp "$OM/iap2/dock.conf" "$R/cpaac.dock" 2>/dev/null
+      chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
+      L "CarPlay dock edge: $(head -n 1 "$R/cpaac.dock") (0 auto, 1 bottom, 2 side)"
+    else
+      L "CarPlay dock edge: stock (dock.conf=stock)"
+    fi
+  elif [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
+    echo 1 > "$R/cpaac.dock"
     chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
-    L "CarPlay dock edge: $(head -n 1 "$R/cpaac.dock") (0 auto, 1 bottom, 2 side)"
+    L "CarPlay dock edge: 1 (auto bottom dock for vehicle state)"
   fi
   # Vehicle state (stick marker vs-on / vs-off): /info describes the car (LIVI's
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim

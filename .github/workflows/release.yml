@@ -63,6 +63,8 @@ jobs:
             test -f "$T/iap2/iap2bt"
             test -f "$T/iap2/libcpaac.so"
             test -f "$T/iap2/libhudshim.so"
+            test -f "$T/iap2/iap2vs"
+            test -f "$T/iap2/vspi.bplist"
             test -f "$T/iap2/iap2_bridge.sh"
             test -f "$T/iap2/payload.sh"
             grep -q '^SSID=Hyundai-CarPlay; PSK=__AUTO_PER_CAR_PSK__$' "$T/iap2/iap2_bridge.sh"

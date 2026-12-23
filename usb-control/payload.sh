@@ -443,7 +443,12 @@ VSB=/rw_data/om/iap2/iap2_bridge.sh
 if { [ -f "$usb_root/dock-bottom" ] || [ -f "$usb_root/dock-default" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/dock-default" ]; then
-		rm -f /rw_data/om/iap2/dock.conf /run/iap2bt/cpaac.dock
+		if [ -f /rw_data/om/iap2/vs_listen ] || [ -f "$usb_root/vs-on" ]; then
+			echo stock > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
+		else
+			rm -f /rw_data/om/iap2/dock.conf
+		fi
+		rm -f /run/iap2bt/cpaac.dock
 		log "dock-default: stock CarPlay dock (from the next phone connection + next boots)"
 	else
 		echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
@@ -480,6 +485,7 @@ if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker de
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/vs-off" ]; then
 		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi
+		[ ! -f /rw_data/om/iap2/dock.conf ] && rm -f /run/iap2bt/cpaac.dock
 		[ -f /run/iap2bt/cpaac.ids ] && sed -i 's/,vehicleStateProtocol//' /run/iap2bt/cpaac.ids
 		[ -f "$VSB" ] && sh "$VSB" vs-stop
 		log "vs-off: vehicle state off (live + next boots)"
@@ -489,13 +495,16 @@ if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker de
 		: > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen
 		if [ -d /run/iap2bt ]; then
 			cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
+			if [ ! -s /rw_data/om/iap2/dock.conf ]; then
+				echo 1 > /run/iap2bt/cpaac.dock && open_smack /run/iap2bt/cpaac.dock
+			fi
 			if [ -f /run/iap2bt/cpaac.ids ] && grep -q '^enabledFeatures=..*' /run/iap2bt/cpaac.ids && \
 			   ! grep -q 'vehicleStateProtocol' /run/iap2bt/cpaac.ids; then
 				sed -i 's/^\(enabledFeatures=..*\)$/\1,vehicleStateProtocol/' /run/iap2bt/cpaac.ids
 			fi
 		fi
 		[ -f "$VSB" ] && sh "$VSB" vs-start
-		log "vs-on: vehicle state on, the car's climate read only (live from the next phone connection + next boots)"
+		log "vs-on: vehicle state on (climate + car page + volume + notices; bottom dock auto-enabled)"
 	fi
 	for m in vs-on vs-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
@@ -714,7 +723,10 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if [ -f "$usb_root/vs-off" ]; then rm -f /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-off" "$usb_root/vs-off.done"; log "vs-off with deploy"; fi
 	set_cmd
 	if [ -f "$usb_root/dock-bottom" ]; then echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-bottom" "$usb_root/dock-bottom.done"; log "dock-bottom with deploy"; fi
-	if [ -f "$usb_root/dock-default" ]; then rm -f /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-default" "$usb_root/dock-default.done"; log "dock-default with deploy"; fi
+	if [ -f "$usb_root/dock-default" ]; then
+		if [ -f /rw_data/om/iap2/vs_listen ]; then echo stock > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; else rm -f /rw_data/om/iap2/dock.conf; fi
+		mv "$usb_root/dock-default" "$usb_root/dock-default.done"; log "dock-default with deploy"
+	fi
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
 	if [ -f "$usb_root/wireless" ]; then rm -f /rw_data/om/iap2/wiredboot; mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null; log "wiredboot flag removed (deploy)"; fi
 	if [ -f "$usb_root/clear-display" ]; then rm -f /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock; mv "$usb_root/clear-display" "$usb_root/clear-display.done" 2>/dev/null; log "clear-display with deploy: default size again"; fi

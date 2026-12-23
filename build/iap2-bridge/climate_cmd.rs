@@ -51,6 +51,9 @@ impl Allowed {
             _ => Allowed::Nothing,
         }
     }
+    pub fn allows_all(self) -> bool {
+        self == Allowed::All
+    }
     fn takes(self, key: &str) -> bool {
         match self {
             Allowed::Nothing => false,
@@ -540,7 +543,13 @@ pub mod bus {
     }
 }
 
-/// `call` refuses anything that is not one of command()'s frames
+/// One press of the steering wheel heating key (0x4CA d6: 0x7F press, then 0x3F release 300 ms later),
+/// matching AppHomeScreen's climate panel.
+pub fn wheel_heat_press() -> Vec<Frame> {
+    vec![set(0x4CA, 6, 0x7F), set(0x4CA, 6, 0x3F)]
+}
+
+/// `call` refuses anything that is not one of command()'s frames (or wheel_heat_press())
 pub fn known(f: &Frame) -> bool {
     let id = u16::from_be_bytes([f[0], f[1]]);
     let set: Vec<(usize, u8)> = f[3..].iter().copied().enumerate().filter(|(_, b)| *b != 0xFF).collect();
@@ -561,6 +570,7 @@ pub fn known(f: &Frame) -> bool {
                 let s = |n: u8| matches!(n, 2..=8);
                 (v & 0x0F == 0x0F && s(v >> 4)) || (v >> 4 == 0x0F && s(v & 0x0F))
             }
+            (0x4CA, [(6, 0x3F | 0x7F)]) => true,
             _ => false,
         }
 }
@@ -618,9 +628,12 @@ mod tests {
 
     #[test]
     fn nothing_else_can_be_called() {
-        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x1F), (0x4A2, 4, 0x9F), (0x4A2, 3, 0x3F), (0x4A2, 5, 0x2F)] {
+        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x1F), (0x4A2, 4, 0x9F), (0x4A2, 3, 0x3F), (0x4A2, 5, 0x2F), (0x4CA, 5, 0x7F), (0x4CA, 6, 0xFF), (0x4CA, 6, 0xBF)] {
             assert!(!known(&set(id, byte, v)), "{id:X} {byte} {v:X}");
         }
+        let press = wheel_heat_press();
+        assert_eq!(h(&press), vec!["04 CA 08 FF FF FF FF FF FF 7F FF", "04 CA 08 FF FF FF FF FF FF 3F FF"]);
+        assert!(press.iter().all(known));
         let mut two = set(0x4A0, 0, 18);
         two[9] = 18;
         assert!(!known(&two));
