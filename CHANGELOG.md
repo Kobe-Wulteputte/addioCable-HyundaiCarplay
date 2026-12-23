@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.8`: Fix CarPlay TBT imperial `yd/mi` unit detection & near-turn `0x4CC` yards encoding, add OEM `AppNavi` 10-step distance rounding (`#39`), and bundle `IONIQ Tools v2.7.2` with 3-option & 4-option ISLA support)
+
+- **CarPlay TBT Imperial (`yd` / `mi`) Unit Detection, Near-Turn `0x4CC` Yards Encoding & OEM `AppNavi` Distance Rounding (`third_party/ioniq5-mods/iap2-bridge/src/{hud.rs,ev.rs}`, reported by `@SydProom` on UK 2023 IONIQ 5 EU `260128` in Issue #39):**
+  - **Root causes:**
+    1. `hud.rs` previously shared one 1-based Android Auto `NavigationDistanceUnit` classifier (`1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards`) with CarPlay's 0-based Apple iAP2 `RouteGuidanceDisplayUnits` (`0x5201` params `9` & `12`: `0=km, 1=miles, 2=m, 3=yards, 4=feet`). On UK iPhones (`en_GB`), iOS sends `1` (**Miles**) and `3` (**Yards**), which matched `Some(1..=3) => Metric` and forced CarPlay HUD/cluster TBT into `km / m`.
+    2. Within `<= 400 m` (`near` turn-arrow mode), `0x4CC` hardcoded raw metres with unit byte `d6 = 0x00` (`metres`) instead of encoding `[mode, 0, 0, arrow, dist_le, unit, tenths<<4]` (`unit = 0x04` for yards).
+    3. Unlike Hyundai's built-in `AppNavi` (which quantizes `< 1 km` / `< 1000 yd` distances to `10`-unit steps down to `10 -> 5 -> 0`), `hud.rs` passed unrounded 1 m ticks straight to `0x4CC` / `0x63E` / `0x640` / `0x115`.
+  - **Fix:**
+    1. Separated Apple iAP2 `RouteGuidanceDisplayUnits` (`0=km, 1=mi, 2=m, 3=yd, 4=ft`, plus `*_display` string suffix/ratio cross-checking for third-party navigation apps) from Android Auto's `NavigationDistanceUnit` (`1..=7`), and added a live CAN `0x226` / `0x0882_2501` (`d5.4`) cluster distance-unit fallback in `hud_units=auto` when a phone app omits unit TLVs.
+    2. Updated Gen3 `0x4CC` near-turn frames (`<= 400 m`) to encode the resolved sub-unit (`0x04` yards / `0x02` miles in imperial, `0x00` metres in metric).
+    3. Quantized small-unit (`Meters` and `Yards`) countdowns to match OEM `AppNavi` (`10`-unit steps down to `10`, then `5`, then `0`, capped at `990` so `995..999` never blanks the 3-digit HUD).
+- **Bundled `IONIQ Tools v2.7.2` in `IONIQ-AIO-USB-*.zip`:**
+  - Adds automatic **3-option & 4-option ISLA / Speed Limit** handling via a native `AppSetup` `tmpfs` QML USM bridge (`Q_Appsetting_TopBar_New.qml`, zero `/` writes, zero Smack denials): selects *Speed limit information* (`2`) on 4-option EU ISA vehicles (`ISLA_OptUsm2Sta`) and automatically falls back to *Off* (`3`) on 3-option ISLA vehicles (`ISLA_OptUsmSta`), stopping immediately on cluster CAN confirmation.
+
 ## 2026-12-23 (`v1.2.7`: Live measured auxiliary & battery-heater power forecast for Google Maps on IONIQ 5 (`PR #37`), `72.6 kWh` IONIQ 5 usable-capacity & winter road-load calibration (`PR #38`), and bundle `IONIQ Tools v2.7.1`)
 
 - **Live Measured Auxiliary + Battery-Heater Power Forecast (`field 6` `auxiliary_drain_at_time`) on IONIQ 5 (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #37 by `@Mightyjust`):**

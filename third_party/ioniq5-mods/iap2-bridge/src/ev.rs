@@ -16,7 +16,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use iap2_csm::messages::identification::ChargingConnectorType;
@@ -55,6 +55,24 @@ pub const AA_EV_FLAG_LOW_BATTERY: u8 = 0x02;
 pub const AA_EV_FLAG_CHARGING: u8 = 0x04;
 
 static AA_EV_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Live cluster distance-unit setting from CAN `0x226` / `0x0882_2501` (`d5.4`):
+/// `0` = not seen yet, `1` = metric (km), `2` = imperial (miles).
+static CLUSTER_UNIT: AtomicU8 = AtomicU8::new(0);
+
+pub fn cluster_imperial() -> Option<bool> {
+    match CLUSTER_UNIT.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_cluster_imperial(imp: Option<bool>) {
+    if let Some(v) = imp {
+        CLUSTER_UNIT.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+    }
+}
 
 const BASE_ENERGY_AXIS_WH: [u64; 11] = [
     0, 20_000, 38_700, 41_022, 61_920, 62_694, 65_790, 69_660, 73_530, 75_852, 77_400,
@@ -1615,6 +1633,7 @@ pub async fn follow_live(
                                                         let prev_warn = tel.low_soc_warn;
                                                         let aux_changed = aux.apply_can_frame(&mut tel, can_id, data, std::time::Instant::now());
                                                         if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) || aux_changed {
+                                                            set_cluster_imperial(tel.clu_imperial);
                                                             dirty = true;
                                                             if !had_soc && tel.soc_pct.is_some() {
                                                                 if tel.range_km.is_some() {
