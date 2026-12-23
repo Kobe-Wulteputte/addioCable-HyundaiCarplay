@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.10`: Multi-stage CarPlay rapid-teardown circuit breaker (`SETUP` + `startSession`), atomic `start_vs`/`stop_vs` FIFO & `/tmp/CANService` lifecycle, and `8:3` bottom-dock overlap documentation (`#40`))
+
+- **Multi-Stage Rapid-Teardown Circuit Breaker & Effective Feature Sync (`vendor/cpaac.c`, reported by `@Th0masDB` on EU 2023 IONIQ 5 `260128` in Issue #40):**
+  - Extended rapid-teardown detection to measure session duration from **session-level `SETUP`** as well as `startSession` (catching sessions that tear down before `startSession`) and added a 3-stage automatic fallback so no iPhone can ever get trapped in a `Phone Projection <-> Apple CarPlay` reconnect loop:
+    1. **Stage 1 (Ultra -> Classic `vehicleStateProtocol`):** After 2 rapid (`< 8 s`) teardowns while `cpaac.ultra` is active, falls back automatically to Classic `vehicleStateProtocol`.
+    2. **Stage 2 (`cornerMasks` + `dock`/`viewAreas` -> Rounded Corners):** After 2 rapid (`< 8 s`) teardowns with both `cornerMasks` (`masks=1`) and `dock`/`viewAreas` active (e.g. legacy `IONIQ Tools v2.6.3` `masks=1` + `viewarea=1` + `cmd-all`), disables `cornerMasks` while keeping Classic CarPlay Climate & Dock active.
+    3. **Stage 3 (`vehicleStateProtocol` / `viewAreas` -> Standard CarPlay):** After 2 further rapid (`< 8 s`) teardowns, falls back cleanly to standard Wireless CarPlay (`enabledFeatures: [iAPChannel]`) for the session, resetting automatically whenever the feature is toggled off and back on.
+  - Synchronized `ds_wanted()` with `vs_effective()` and `ultra_effective()`, and raised `/info` (`10`) and `SETUP` (`16`) binary-plist diagnostic dump limits in `cpaac.log` so mid-drive feature re-toggles are always captured.
+- **Race-Free `start_vs` / `stop_vs` Lifecycle (`templates/iap2_bridge.sh.in`, Issue #40):**
+  - `start_vs` now invokes `stop_vs` (terminating both `$R/vs.pid` and any stray `pidof iap2vs` instances and waiting for exit before launching the new daemon) and stages `/tmp/CANService` atomically via `/tmp/CANService.new -> mv -f`, preventing dual-reader races on `/run/iap2bt/cpvs.up` and `ETXTBSY` during live `View` / `Temp` / `Full` toggles in **IONIQ Control**.
+- **Documented iOS 26/27 `8:3` Widescreen Horizontal Bottom-Dock Overlap (`docs/VEHICLE-STATE.md`, Issue #40):**
+  - Documented iOS 26/27's `1920 × 720` (`8:3`) horizontal bottom-dock (`viewAreaStatusBarEdge = 1`) clock/icon overlap behavior and available workarounds (`Side` dock, `1280 × 720` Split-Screen, or `vs-ultra`).
+
 ## 2026-12-23 (`v1.2.9`: Fix `AudioStreamContext` `outputAlsa` (`+0x80`) mono->stereo upmix & heap OOB `SIGSEGV`, add stateful ALSA sample-rate resampler (`24/16 kHz -> 48 kHz`), and capture `aprojection_backtrace.txt` + `cpaac-prev.log` (`#2`))
 
 - **Fix CarPlay Alert/AltAudio 2× "Chipmunk" Prompts & Mid-Session `AppProjection` `SIGSEGV` + Add Stateful ALSA Resampler (`vendor/cpaac.c`, reported by `@Adrixop95` on EU 2024 Hyundai Elantra `CN7_PE` `260820` in Issue #2):**

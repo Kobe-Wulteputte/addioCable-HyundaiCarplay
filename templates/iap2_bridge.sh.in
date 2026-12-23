@@ -783,19 +783,22 @@ start_vs(){
       mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
     fi
   fi
-  [ -f "$R/cpaac.vspi" ] || { rm -f "$R/cpaac.ultra"; return 0; }
+  [ -f "$R/cpaac.vspi" ] || { stop_vs; rm -f "$R/cpaac.ultra"; return 0; }
   if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
-  for p in $(cat "$R/vs.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  stop_vs
   for f in cpvs.up cpvs.down vs.notice; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
   chmod 666 "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice" 2>/dev/null
   if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
   chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
-  rm -f "$R/vs-cmd" /tmp/CANService
-  # Always stage /tmp/CANService so iap2vs can issue read-only SetDATCInitialRequest / SetUSMInitialRequest
-  # even in View-only mode; climate/volume writes stay strictly gated on $R/vs-cmd.
-  if cp "$_vs" /tmp/CANService && chmod 755 /tmp/CANService; then
-    chsmack -a '_' /tmp/CANService 2>/dev/null
+  rm -f "$R/vs-cmd" /tmp/CANService.new
+  # Always stage /tmp/CANService atomically so iap2vs can issue read-only SetDATCInitialRequest /
+  # SetUSMInitialRequest even in View-only mode without hitting ETXTBSY on an in-flight call;
+  # climate/volume writes stay strictly gated on $R/vs-cmd.
+  if cp "$_vs" /tmp/CANService.new && chmod 755 /tmp/CANService.new; then
+    chsmack -a '_' /tmp/CANService.new 2>/dev/null
+    mv -f /tmp/CANService.new /tmp/CANService
   else
+    rm -f /tmp/CANService.new /tmp/CANService
     L "vehicle state: cannot stage /tmp/CANService - initial CAN query & commands unavailable"
   fi
   _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
@@ -808,8 +811,15 @@ start_vs(){
   echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (ultra=$([ -f "$R/cpaac.ultra" ] && echo yes || echo classic); commands: ${_cmd:-none})"
 }
 stop_vs(){
-  for p in $(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null); do kill "$p" 2>/dev/null; done
-  rm -f "$R/vs.pid" "$R/vs-cmd" /tmp/CANService
+  _vpids="$(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null)"
+  for p in $_vpids; do kill "$p" 2>/dev/null; done
+  _vi=0
+  while [ "$_vi" -lt 20 ] && [ -n "$(pidof iap2vs 2>/dev/null)" ]; do
+    sleep 0.05 2>/dev/null || sleep 1
+    _vi=$((_vi+1))
+  done
+  for p in $(pidof iap2vs 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+  rm -f "$R/vs.pid" "$R/vs-cmd" /tmp/CANService /tmp/CANService.new
 }
 
 stop_bridge(){

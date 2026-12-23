@@ -342,8 +342,14 @@ EXPORT int32_t AirPlayInfoArrayAddAudioLatency(void **arr, uint32_t type, const 
 	return st;
 }
 
+static int g_corners_backoff;
+static int g_corners_rapid_fails;
+static int g_vs_backoff;
+static int g_vs_rapid_fails;
+
 static int dock_edge(void)
 {
+	if (__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) return -1;
 	char b[8] = {0};
 	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return -1;
@@ -377,10 +383,18 @@ static void corners_cfg(long *masks, long *viewarea, long *feature)
 {
 	long m = 0, v = 0, f = 0;
 	if (!disabled() && conf_get(CORNERS_CONF, "masks", &m) && m == 1) {
-		if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
-		if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+		if (__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+			m = 0;
+		} else {
+			if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
+			if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+		}
 	} else {
 		m = 0;
+		if (__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_corners_backoff, 0, __ATOMIC_RELEASE);
+			g_corners_rapid_fails = 0;
+		}
 	}
 	if (masks) *masks = m;
 	if (viewarea) *viewarea = v;
@@ -537,7 +551,7 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 typedef void *(*CopyInfoFn)(void *, void *, void *, void *, void *, void *);
 typedef uint64_t (*GetFeaturesFn)(void *, void *, void *, void *, void *, void *);
 typedef void *(*PlistDataFn)(void *alloc, const void *plist, long format, unsigned long opts, void **err);
-#define INFO_DUMPS 6
+#define INFO_DUMPS 10
 /* AirPlay feature bits this libAirPlay (built without AAC) leaves out but LIVI's working wireless
  * receiver sets: 8 = screen rotate, 20 = audio format 3 (AAC-LC), 22 = unencrypted audio, 30 = RAOP.
  * Without bit 20 the phone may well ignore our 102/AAC-LC audioFormats entry. */
@@ -798,12 +812,34 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define LIVI_ALL_FEATURES 0x2052510e22ULL
 #define STREAM_TYPE_ALT_SCREEN 111
 #define VS_INFO_MAX (512 * 1024)
-static int vs_on(void) { return access(VS_INFO, R_OK) == 0; }
-static int ultra_on(void) { return !disabled() && vs_on() && access(ULTRA_FLAG, R_OK) == 0; }
 static int g_phone_uisync = -1; /* -1 unknown, 0 phone SETUP lacked uiSync, 1 phone SETUP offered uiSync */
-static int g_ultra_backoff;     /* 1 after >=2 rapid (<5 s) Ultra teardowns -> auto-fallback to Classic */
-static double g_ultra_sess_start_ms;
+static int g_ultra_backoff;     /* 1 after >=2 rapid (<8 s) Ultra teardowns -> auto-fallback to Classic */
 static int g_ultra_rapid_fails;
+static void *g_setup_session;
+static double g_setup_start_ms;
+static int g_setup_was_ultra;
+static int g_setup_was_corners;
+static int g_setup_was_vs_dock;
+
+static int vs_on(void)
+{
+	if (access(VS_INFO, R_OK) != 0) {
+		if (__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_vs_backoff, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			g_vs_rapid_fails = 0;
+			g_ultra_rapid_fails = 0;
+		}
+		return 0;
+	}
+	return 1;
+}
+static int vs_effective(void)
+{
+	return !disabled() && vs_on() && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE);
+}
+static int ultra_on(void) { return vs_effective() && access(ULTRA_FLAG, R_OK) == 0; }
 static int ultra_effective(void)
 {
 	return ultra_on() &&
@@ -1277,7 +1313,7 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 			if (nm >= 0) cfl_set(&rc, info, "nightMode", nm ? *rc.yes : *rc.no);
 		}
 	}
-	int vs = info && !disabled() && vs_on();
+	int vs = info && vs_effective();
 	int ultra = vs && ultra_effective();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
@@ -1509,9 +1545,17 @@ static int session_command(void *session, const void *cmd, const void *params, c
 			return 0;
 		}
 		(void)aaw_force_disconnect();
+		long cm_now = 0;
+		corners_cfg(&cm_now, NULL, NULL);
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
-		g_ultra_sess_start_ms = ultra_effective() ? mono_ms() : 0.0;
+		if (g_setup_session != session || g_setup_start_ms <= 0.0) {
+			g_setup_session = session;
+			g_setup_start_ms = mono_ms();
+			g_setup_was_ultra = ultra_effective();
+			g_setup_was_corners = (cm_now != 0);
+			g_setup_was_vs_dock = (vs_effective() || dock_edge() >= 0);
+		}
 		pthread_mutex_unlock(&g_sess_mu);
 		cpaac_reset_screen_take_state();
 		tun_send(1, NULL, 0);
@@ -1563,30 +1607,55 @@ static int teardown_has_streams(const void *request)
 
 static void end_tracked_session(void *session, const char *why)
 {
-	int ended = 0;
-	double ustart = 0.0;
+	int ended = 0, had_setup = 0;
+	double sstart = 0.0;
+	int was_ultra = 0, was_corners = 0, was_vs_dock = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	if (session && session == g_session) {
 		g_session = NULL;
-		ustart = g_ultra_sess_start_ms;
-		g_ultra_sess_start_ms = 0.0;
 		ended = 1;
+	}
+	if (session && session == g_setup_session) {
+		g_setup_session = NULL;
+		sstart = g_setup_start_ms;
+		g_setup_start_ms = 0.0;
+		was_ultra = g_setup_was_ultra;
+		was_corners = g_setup_was_corners;
+		was_vs_dock = g_setup_was_vs_dock;
+		had_setup = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
 	(void)ds_shutdown_session(session);
-	if (ended) {
-		if (ustart > 0.0) {
-			double dur = mono_ms() - ustart;
-			if (dur < 5000.0) {
-				if (++g_ultra_rapid_fails >= 2 && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+	if (had_setup && sstart > 0.0) {
+		double dur = mono_ms() - sstart;
+		if (dur < 8000.0) {
+			if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_ultra_rapid_fails >= 2) {
 					__atomic_store_n(&g_ultra_backoff, 1, __ATOMIC_RELEASE);
-					L("ultra: %d rapid teardowns (<5 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
+					L("ultra: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
 					  g_ultra_rapid_fails, dur);
 				}
-			} else {
-				g_ultra_rapid_fails = 0;
+			} else if (was_corners && was_vs_dock && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_corners_rapid_fails >= 2) {
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("corners: %d rapid teardowns (<8 s, last %.0f ms) with dock/viewAreas - auto-falling back to rounded corners",
+					  g_corners_rapid_fails, dur);
+				}
+			} else if ((was_vs_dock || was_corners) && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_vs_rapid_fails >= 2) {
+					__atomic_store_n(&g_vs_backoff, 1, __ATOMIC_RELEASE);
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("session guard: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to standard CarPlay display/features",
+					  g_vs_rapid_fails, dur);
+				}
 			}
+		} else {
+			g_ultra_rapid_fails = 0;
+			g_corners_rapid_fails = 0;
+			g_vs_rapid_fails = 0;
 		}
+	}
+	if (ended) {
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
@@ -1796,14 +1865,14 @@ EXPORT int32_t _Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPri
 
 /* the phone's SETUP requests (session, then streams) and the receiver's replies, for comparing
  * with LIVI's receiver (which e.g. answers the phone's offered "features" with "enabledFeatures") */
-#define SETUP_DUMPS 8
+#define SETUP_DUMPS 16
 typedef int32_t (*SessSetupFn)(void *session, const void *request, void **response);
 
 /* The session SETUP reply of this SDK carries no "enabledFeatures": the phone offers iAPChannel
  * (iAP2 inside the session) and is never told it was accepted. LIVI echoes it (with viewAreas) and
  * gets audio over Wi-Fi; this car gets audio only over USB, where iAP2 has its own link. Echo the
  * features named by "enabledFeatures=a,b" in IDS_FILE that the phone offered (session SETUP only). */
-static void enable_features(const void *request, void **response)
+static void enable_features(void *session, const void *request, void **response)
 {
 	char buf[256] = {0}, want[192];
 	int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
@@ -1847,11 +1916,12 @@ static void enable_features(const void *request, void **response)
 		if (is_type(at(offered, j), "uiSync")) { phone_has_uisync = 1; break; }
 	}
 	__atomic_store_n(&g_phone_uisync, phone_has_uisync, __ATOMIC_RELEASE);
+	int vs = vs_effective();
 	int ultra = ultra_cfg && phone_has_uisync;
 	if (ultra_cfg && !phone_has_uisync) {
 		L("ultra: phone SETUP did not offer uiSync (existing Classic pairing) - using Classic vehicleStateProtocol");
 	}
-	if (vs_on() && !strstr(want, "vehicleStateProtocol"))
+	if (vs && !strstr(want, "vehicleStateProtocol"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",vehicleStateProtocol");
 	if (ultra && !strstr(want, "altScreen"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",altScreen");
@@ -1860,13 +1930,23 @@ static void enable_features(const void *request, void **response)
 	/* the corner fix's optional features (cpaac.corners) + dock/ultra viewAreas */
 	long cm, cva, cfeat;
 	corners_cfg(&cm, &cva, &cfeat);
-	if ((cva || dock_edge() >= 0 || ultra) && !strstr(want, "viewAreas"))
+	int has_dock = dock_edge() >= 0;
+	if (session) {
+		pthread_mutex_lock(&g_sess_mu);
+		g_setup_session = session;
+		g_setup_start_ms = mono_ms();
+		g_setup_was_ultra = ultra;
+		g_setup_was_corners = (cm != 0);
+		g_setup_was_vs_dock = (vs || has_dock);
+		pthread_mutex_unlock(&g_sess_mu);
+	}
+	if ((cva || has_dock || ultra) && !strstr(want, "viewAreas"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
 	if (cfeat && !strstr(want, "cornerMasks"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");
 	char *saveptr = NULL;
 	for (char *tok = strtok_r(want, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
-		if (!vs_on() && strcmp(tok, "vehicleStateProtocol") == 0) continue;
+		if (!vs && strcmp(tok, "vehicleStateProtocol") == 0) continue;
 		if (!ultra && (strcmp(tok, "altScreen") == 0 || strcmp(tok, "uiSync") == 0)) continue;
 		long i;
 		for (i = 0; i < off_n && !is_type(at(offered, i), tok); i++) ;
@@ -2311,7 +2391,7 @@ static int ds_wanted(const void *request, struct ds_want *out, int max)
 	if (!str || !get || !count || !at || !num || !rel) return 0;
 	void *ks = str(NULL, "streams", 0x08000100), *kt = str(NULL, "type", 0x08000100),
 	     *ku = str(NULL, "clientTypeUUID", 0x08000100), *kd = str(NULL, "seed", 0x08000100);
-	int found = 0, vs = vs_on(), ultra = ultra_on();
+	int found = 0, vs = vs_effective(), ultra = ultra_effective();
 	const void *streams = ks ? get(request, ks) : NULL;
 	for (long i = 0; streams && kt && ku && kd && i < count(streams) && found < max; i++) {
 		const void *e = at(streams, i), *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
@@ -2664,7 +2744,7 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 				g_session = NULL;
 			}
 			pthread_mutex_unlock(&g_sess_mu);
-			if (*response) enable_features(request, response);
+			if (*response) enable_features(session, request, response);
 			data_stream_setup(session, request, response);
 		} else {
 			static void *last_wired;
