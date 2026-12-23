@@ -4,7 +4,7 @@
 
 ### Wireless Apple CarPlay & Wireless Android Auto for Hyundai/Kia Gen5W_L — No Dongle Required
 
-[![Status](https://img.shields.io/badge/status-working-2ea44f?style=flat-square)](docs/SUPPORTED.md)
+[![Status](https://img.shields.io/badge/status-stable-2ea44f?style=flat-square)](docs/SUPPORTED.md)
 [![Firmware](https://img.shields.io/badge/software-260128%20%7C%20260820-0969da?style=flat-square)](docs/SUPPORTED.md)
 [![Audio](https://img.shields.io/badge/audio-glitch--free-2ea44f?style=flat-square)](docs/fixAudio.md)
 [![Uninstall](https://img.shields.io/badge/uninstall-100%25%20reversible-6f42c1?style=flat-square)](#how-to-uninstall-back-to-100-factory)
@@ -49,10 +49,11 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster, Kia EV6, EU Elantra `CN7_PE` & AU i30 Sedan N `CN7N_PE`) |
 | **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
-| **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
+| **Music & audio quality** | **Working** | Glitch-free AAC-LC 48 kHz media, 48 kHz stereo Siri / Nav TTS / AltAudio prompts, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
-| **Apple Maps & Google Maps EV Routing** | **Working (new)** | **CarPlay (Apple Maps)** & **Android Auto (Google Maps)**: automatic charging-stop planning, arrival battery %, live BMS `Wh` / SoC / outside & battery temp / HVAC load / charging state straight from SocketCAN (`can0`/`can1`; auto CCS2/CCS1 by region; custom `ev_battery_kwh` / `ev_plugs` supported) |
-| **CarPlay Climate Bar, Car Page & Volume ("Ultra-Lite")** | **Opt-in (new)** | Optional CarPlay bottom climate bar, **Car** app page (Battery/Range/Outside/12 V/Odometer, Heated Steering Wheel, Car Home, IONIQ Tools shortcuts), **Car Volume** sliders, and live Car Notices (`vs-on`, `cmd-temp`, `cmd-all`, or 1-tap in **IONIQ Control**; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
+| **Apple Maps & Google Maps EV Routing** | **Working** | **CarPlay (Apple Maps)** & **Android Auto (Google Maps)**: automatic charging-stop planning, arrival battery %, live BMS `Wh` / SoC / outside & battery temp / HVAC load / charging state straight from SocketCAN (`can0`/`can1`; auto CCS2/CCS1 by region; custom `ev_battery_kwh` / `ev_plugs` supported) |
+| **CarPlay Climate Bar, Car Page, Volume & Notices** | **Opt-in** | Bottom climate bar, live **Vehicle / Car Page** (`English`, `Deutsch`, `Français`, `Italiano` — Battery/Range/Temps/12 V/Odometer, Heated Steering Wheel, Pre-conditioning, SLI Mute, Car Home & IONIQ Tools shortcuts), **Car Volume** sliders, and live Car Notices (`vs-on`, `cmd-temp`, `cmd-all`, or 1-tap in **IONIQ Control**; optional Full CarPlay Ultra `Climate` & `Vehicle` apps via `vs-ultra`; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
+| **Vehicle Light / Dark Theme Sync & Square Corners** | **Working** | Live CarPlay Day/Night appearance synced with the car's own GUI theme (`theme-vehicle` default), plus optional edge-to-edge square display corners (`corners-on` or 1-tap in **IONIQ Control**) |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard across **CarPlay & Wireless Android Auto** |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
@@ -309,10 +310,13 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline (default: on) |
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
 | `ht40-on` / `vht80-on` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on `.EUR.` units to avoid `5795–5815 MHz` DSRC toll interference) or 80 MHz `VHT80` |
-| `corners-on` / `corners-off` | No | Experimental: ask the phone for a square CarPlay picture instead of black rounded corners (`corners-viewarea` / `corners-mask` follow-ups; default: off; reconnect CarPlay; see [docs/CORNERS.md](docs/CORNERS.md)) |
-| `vs-on` / `vs-off` | No | Experimental vehicle state (climate in CarPlay): describe the car to iOS, log what the phone sends and answer it with the **car's own climate settings**, heard on CAN (third-generation cars, IONIQ 6); nothing is sent to the car without `cmd-*` (off by default, see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
-| `cmd-temp` / `cmd-all` / `cmd-off` | No | Experimental, off by default, with `vs-on` (IONIQ 6): climate changes made in CarPlay go to the car as the stock screen's own commands. `cmd-temp`: the two set temperatures only; `cmd-all`: also blower, AUTO, A/C, SYNC, vents, seat heating and ventilation; `cmd-off`: nothing is sent any more. **Known issue: CarPlay may disconnect after 1-2 minutes; try it parked.** See `docs/VEHICLE-STATE.md` |
-| `dock-bottom` / `dock-default` | No | Experimental: CarPlay dock at the bottom of the screen, where iOS shows the climate / back to the stock dock |
+| `corners-on` / `corners-off` | No | Edge-to-edge square CarPlay video without black rounded corner triangles (default: off; reconnect CarPlay; see [docs/CORNERS.md](docs/CORNERS.md)) |
+| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | No | Sync CarPlay Light/Dark mode with the car's own Day/Night GUI theme (`theme-vehicle`, default), stock ambient sensor, or pinned Dark/Light |
+| `vs-on` / `vs-off` | No | Enable or disable CarPlay Climate Bar, live Car Page telemetry, Car Volume & Car Notices (read-only unless `cmd-temp` or `cmd-all` is set; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
+| `cmd-temp` / `cmd-all` / `cmd-off` | No | Controls permitted with `vs-on`: `cmd-temp` allows dual-zone set temperatures; `cmd-all` enables full HVAC, blower, AUTO, A/C, SYNC, defrost, vents, seat heating/ventilation, heated steering wheel & Car Volume sliders; `cmd-off` returns to read-only |
+| `vs-classic` / `vs-ultra` | No | `vs-classic` (default): rock-solid bottom-dock Climate & Car Page with zero re-pairing; `vs-ultra`: opt-in Full CarPlay Ultra theme (`Climate` & `Vehicle` apps; requires *Forget This Car* once on first activation) |
+| `dock-bottom` / `dock-default` | No | Pin the CarPlay dock along the bottom edge or restore the classic vertical side dock (reconnect CarPlay) |
+| `lang-en` / `lang-de` / `lang-fr` / `lang-it` | No | Set language (**English**, **Deutsch**, **Français**, **Italiano**) for CarPlay's Vehicle / Car Page, Car Notices, and on-screen diagnostic pop-ups (automatically synced with **IONIQ Control**) |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
 See [usb-control/README.md](usb-control/README.md) for details.
@@ -354,45 +358,31 @@ scripts/make-release.sh
 | **SoC / OS** | Intel Atom A3930 · Linux 4.1 · glibc 2.25 |
 | **Wi-Fi / BT** | Broadcom BCM4359 (`bcmdhd` PCIe/SDIO, 5 GHz VHT80) · `vbtd-51` |
 
-**Roadmap tracks:**
-- [Vehicle CAN / D-Bus Mapping Toolkit](docs/TODO-VEHICLE-MAPPING.md)
-- [EV Routing in Apple Maps](docs/TODO-EV-ROUTING.md)
-- [CarPlay Ultra via LIVI](docs/TODO-CARPLAY-ULTRA-LIVI.md)
+**Architecture & deep-dive docs:**
+- [CarPlay Climate, Car Page, Volume & Ultra (`iap2vs`)](docs/VEHICLE-STATE.md)
+- [Square Display Corners (`cornerMasks`)](docs/CORNERS.md)
+- [Exact-Frame Audio Playout & Delay Smoothing](docs/fixAudio.md)
+- [Vehicle CAN / D-Bus Mapping Reference](docs/TODO-VEHICLE-MAPPING.md)
 
 </details>
 
-### Try the climate in CarPlay (experimental)
+### CarPlay Climate, Car Page, Display Corners & Theme Sync
 
-Shows the car's climate settings in CarPlay's dock and climate panel, and can change them from there (contributed by `@kelyaenn`). **Off by default**,
-no build option: `vspi.bplist` and `iap2vs` are pre-bundled in `v1.1.17+` release zips and switched on only when you place empty marker files on the USB stick.
+With **`IONIQ-AIO-USB-Install.zip`** (bundling **addioCable** + **IONIQ Tools**), you can toggle **CarPlay Climate & Car Page** (`Off` | `View` | `Temp` | `Full`), **CarPlay Dock Position** (`Auto` | `Bottom` | `Side`), **CarPlay Display Corners** (`Rounded` | `Square`), **EV Routing Battery / Plugs**, and **Display Language** (`English` | `Deutsch` | `Français` | `Italiano`) directly on the car's touchscreen in **IONIQ Control → CarPlay & SSH** — no USB markers or terminal needed.
 
-> [!WARNING]
-> - **CarPlay may disconnect after 1-2 minutes** (cause not known yet). Try it **parked** only.
-> - Only tested on a **Hyundai IONIQ 6, firmware 260128**, already jailbroken.
-> - With the dock at the bottom, the clock and battery are drawn behind the app icons.
+If you use **addioCable standalone**, you can configure the same options offline by placing empty marker files on your USB stick and plugging it into the car for ~5 seconds (no reboot required — just reconnect CarPlay):
 
-```bash
-git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
-cd addioCable-HyundaiCarplay
-brew install zig llvm rustup python3 && rustup target add x86_64-unknown-linux-musl   # macOS, once
-./install.sh --carplay /Volumes/USB
-cd /Volumes/USB && touch vs-on dock-bottom cmd-all
-```
-
-Then insert the stick in the car, remove it while the screen reboots, turn the climate on and connect CarPlay.
-
-| File on the stick | What it does |
+| Empty file on USB stick | What it configures |
 |---|---|
-| `vs-on` | CarPlay shows the car's real climate settings |
-| `dock-bottom` | dock at the bottom, where iOS shows the climate |
-| `cmd-temp` | CarPlay can change the two temperatures |
-| `cmd-all` | also on/off, blower, A/C, AUTO, SYNC, recirculation, MAX A/C, defrost, air direction, seat heating and seat ventilation (CarPlay shows ventilation 1 and 2 one level too high) |
+| `vs-on` / `vs-off` | Enable or disable CarPlay bottom climate bar, live **Vehicle / Car Page** telemetry, **Car Volume** sliders, and **Car Notices** |
+| `cmd-temp` / `cmd-all` / `cmd-off` | `cmd-temp`: driver/passenger temperature control · `cmd-all`: full HVAC, blower, A/C, AUTO, SYNC, defrost, vents, heated/ventilated seats, heated steering wheel & Car Volume · `cmd-off`: read-only |
+| `vs-ultra` / `vs-classic` | `vs-classic` *(default)*: bottom-dock climate + Car Page with zero re-pairing · `vs-ultra`: opt-in Full CarPlay Ultra (`Climate` & `Vehicle` apps; requires *Forget This Car* once on iPhone with mobile data active) |
+| `corners-on` / `corners-off` | Edge-to-edge square CarPlay corners (removes the 4 black rounded corner triangles) or stock iOS rounded corners |
+| `dock-bottom` / `dock-default` | Pin horizontal bottom dock or classic vertical side dock |
+| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | Sync CarPlay Day/Night mode with the car's GUI theme *(default)*, stock ambient light sensor, or pinned Dark / Light |
+| `lang-de` / `lang-fr` / `lang-it` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, or **English** |
 
-Without `cmd-temp` or `cmd-all` nothing is sent to the car. `cmd-all` also has climate on/off, the front and rear window buttons and MAX A/C (17 °C,
-A/C and full blower, then back to your settings). Siri can set the temperature.
-
-**To switch it off:** put empty `vs-off`, `cmd-off` and `dock-default` files on the stick, insert it, then reconnect the phone.
-Details and logs: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
+Full protocol and CAN/D-Bus documentation: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
 
 ---
 

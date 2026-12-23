@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.5`: German (`Deutsch`) & multilingual CarPlay Car Page / Notices / pop-ups (`en`/`de`/`fr`/`it`), Apple Maps `0xA101` energy-axis scaling fix for short-trip SoC predictions (`#29`), hide unbridged `"Radio Disabled"` Ultra app (`#31`), refresh README/docs, and bundle `IONIQ Tools v2.6.5`)
+
+- **German (`Deutsch`) & Multilingual CarPlay Car Page, Notices, and Diagnostic Pop-ups (`build/iap2-bridge/{iap2vs.rs,climate_can.rs}`, `scripts/collect_logs.sh`, `usb-control/payload.sh`):**
+  - Added full **German (`Deutsch`, `de`)**, **French (`Français`, `fr`)**, **Italian (`Italiano`, `it`)**, and **English (`en`)** localization across CarPlay's **Vehicle / Car Page** rows & sections, live battery/seat status text (`lädt`, `Heizung`, `Belüftung`), **Car Notices** (battery pre-conditioning & speed-limit mute), and native head-unit diagnostic pop-ups.
+  - Automatically syncs with **IONIQ Control → Settings** (`/rw_data/ioniqapp/settings.conf` / `/rw_data/om/iap2/lang.conf`) or offline USB markers `lang-de`, `lang-fr`, `lang-it`, and `lang-en` (no reboot required).
+- **Apple Maps EV Routing Short-Trip Arrival SoC Accuracy Fix (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, reported by `@sjepper` on 2022 Kia EV6 77.4 kWh AWD in Issue #29):**
+  - **Root cause:** When `0x25C` learned the pack's true usable BMS capacity (`~70.4 kWh` on a `77.4 kWh` nominal E-GMP pack), outgoing `0xA101` sent `batteryWh` (`47,858 Wh`, param `22`) and `batteryMaxWh` (`70,379 Wh`, param `23`) on the `70.4 kWh` usable scale while `CHARGING_MODEL` (`vehicle_energy_axis_wh`, param `26`) stayed pinned to `77,400 Wh`. Because Apple Maps displays current SoC from `batteryPercentE3` (`68%`, param `24`) but converts predicted arrival `Wh` into arrival `%` against `vehicle_energy_axis_wh` (`47,858 / 77,400 = 61.8%`), every short route started with an artificial ~6 percentage-point drop (`68% -> 62%`) even when actual trip consumption was `1–2%`.
+  - **Fix:** `with_models_for` now scales `CHARGING_MODEL` (`vehicle_energy_axis_wh`) dynamically to match `0xA101` param `23` (`batteryMaxWh`), `effective_capacity_wh` quantizes learned usable capacity to `500 Wh` steps to eliminate `0.5%`-SoC capacity jitter, and `effective_energy_wh` aligns `batteryWh / batteryMaxWh` exactly with `batteryPercentE3 / 100_000`.
+- **Omit Unbridged `"Radio Disabled"` Media Accessory in CarPlay Ultra (`build/iap2-bridge/{patch_livi_vs.py,iap2vs.rs}`, reported by `@sjepper` in Issue #31):**
+  - Added `.without_radio()` to `VehicleState` (`iap2vs`) so CarPlay Ultra (`vs-ultra`) no longer advertises LIVI's unbridged DAB/FM `media` accessory (`mediaSourceDisabled = true`).
+- **Documentation Cleanup (`README.md`, `docs/VEHICLE-STATE.md`, `usb-control/README.md`):**
+  - Removed obsolete early-prototype warnings (`"CarPlay may disconnect after 1-2 minutes"`, bottom-dock clock overlap prior to `drawUIOutsideSafeArea = false`, and `"Experimental"` labels on car-verified features) and updated documentation for stable CarPlay Climate/Car Page, Display Corners, Vehicle GUI Theme Sync, and German (`Deutsch`) support.
+- **Bundled `IONIQ Tools v2.6.5` in `IONIQ-AIO-USB-*.zip`:**
+  - Adds complete German (`Deutsch`) UI, touch keyboard, backend, and native pop-up localization (`332` UI strings + `101` backend messages), a 4-row non-scrolling language selector in **Settings**, and automatic `/rw_data/om/iap2/lang.conf` synchronization.
+
 ## 2026-12-23 (`v1.2.4`: Fix `100/alert` & `101/default` AltAudio 48 kHz + mono->stereo ALSA upmix (`#2`), sync CarPlay light/dark theme to vehicle GUI (`#27`), safe Classic `vehicleStateProtocol` default + non-`uiSync` auto-fallback (`ioniqApp#10`), harden log redaction (`#2`), and bundle `IONIQ Tools v2.6.4` (`ioniqApp#9`, `#10`, `PR #11`))
 
 - **48 kHz Opus Default + Mono->Stereo ALSA Upmix for Alert & AltAudio (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, bracketed & reported by `@Adrixop95` on EU `CN7_PE` `260820` in Issue #2):**

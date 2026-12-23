@@ -542,11 +542,22 @@ impl Frames {
 
     /// Formatted text lines `(row_id, value)` for CarPlay's Car Page (`SettingRow` / `RowKind::Line`).
     pub fn car_lines(&self) -> Vec<(&'static str, String)> {
+        self.car_lines_lang("en")
+    }
+
+    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`).
+    pub fn car_lines_lang(&self, lang: &str) -> Vec<(&'static str, String)> {
+        let (chg_word, off_word, heat_word, vent_word) = match lang {
+            "de" => ("lädt", "Aus", "Heizung", "Belüftung"),
+            "fr" => ("en charge", "arrêt", "chauffage", "ventilation"),
+            "it" => ("in carica", "off", "riscald.", "ventilaz."),
+            _ => ("charging", "off", "heating", "ventilation"),
+        };
         let mut v = Vec::new();
         if let Some(soc) = self.soc_pct() {
             let pct = soc.floor() as u32;
             let text = if self.charging() == Some(true) {
-                format!("{pct} % · charging")
+                format!("{pct} % · {chg_word}")
             } else {
                 format!("{pct} %")
             };
@@ -572,11 +583,11 @@ impl Frames {
                 let state = self.field(n, 0, 3, 4)?;
                 let two = two_steps(self.field(n, 0, 0, 3));
                 match state {
-                    2 => Some("off".into()),
-                    s @ 6..=8 if two => Some(format!("heating {}", if s == 6 { 1 } else { 2 })),
-                    s @ 3..=5 if two => Some(format!("ventilation {}", if s == 3 { 1 } else { 2 })),
-                    s @ 6..=8 => Some(format!("heating {}", s - 5)),
-                    s @ 3..=5 => Some(format!("ventilation {}", s - 2)),
+                    2 => Some(off_word.into()),
+                    s @ 6..=8 if two => Some(format!("{heat_word} {}", if s == 6 { 1 } else { 2 })),
+                    s @ 3..=5 if two => Some(format!("{vent_word} {}", if s == 3 { 1 } else { 2 })),
+                    s @ 6..=8 => Some(format!("{heat_word} {}", s - 5)),
+                    s @ 3..=5 => Some(format!("{vent_word} {}", s - 2)),
                     _ => None,
                 }
             };
@@ -1007,5 +1018,10 @@ mod tests {
         assert_eq!(lines6["outside"], json!("7 °C"));
         assert_eq!(lines6["aux"], json!("85 %"));
         assert_eq!(lines6["odometer"], json!("56450 km"));
+
+        let lines5_de: Map<String, Value> = f5.car_lines_lang("de").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines5_de["seats"], json!("Heizung 2 · Belüftung 1"));
+        let lines6_de: Map<String, Value> = f6.car_lines_lang("de").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines6_de["battery"], json!("15 % · lädt"));
     }
 }

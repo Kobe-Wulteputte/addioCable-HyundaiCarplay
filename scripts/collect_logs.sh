@@ -606,12 +606,53 @@ show_popup() {
 	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
 	export DBUS_SESSION_BUS_ADDRESS
 
+	_lang="en"
+	if [ -f "$RW_OM/iap2/lang.conf" ]; then
+		_l=$(sed -n 's/^[[:space:]]*\(LANG=\)*\([a-zA-Z]*\).*/\2/p' "$RW_OM/iap2/lang.conf" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	elif [ -f /rw_data/ioniqapp/settings.conf ]; then
+		_l=$(sed -n 's/^LANG=\([a-zA-Z]*\).*/\1/p' /rw_data/ioniqapp/settings.conf 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	fi
+
 	if [ -s "$USB/ioniqApp-bugreport.txt" ]; then
-		_T="addioCable + IONIQ Tools - Logs Ready"
-		_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+		case "$_lang" in
+			de*)
+				_T="addioCable + IONIQ Tools - Logs bereit"
+				_B="Beide Diagnoseberichte auf USB gespeichert (Passwoerter & private Daten entfernt). USB-Stick kann abgezogen werden."
+				;;
+			fr*)
+				_T="addioCable + IONIQ Tools - Logs prêts"
+				_B="Les deux rapports ont été enregistrés sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable + IONIQ Tools - Log pronti"
+				_B="Entrambi i report diagnostici salvati su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			*)
+				_T="addioCable + IONIQ Tools - Logs Ready"
+				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+				;;
+		esac
 	else
-		_T="addioCable - Logs Ready"
-		_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+		case "$_lang" in
+			de*)
+				_T="addioCable - Logs bereit"
+				_B="Diagnosebericht auf USB gespeichert (Passwoerter & private Daten entfernt). Sie koennen den USB-Stick jetzt abziehen."
+				;;
+			fr*)
+				_T="addioCable - Logs prêts"
+				_B="Rapport de diagnostic enregistré sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable - Log pronti"
+				_B="Report diagnostico salvato su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			*)
+				_T="addioCable - Logs Ready"
+				_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+				;;
+		esac
 	fi
 	_MS=10000
 	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }

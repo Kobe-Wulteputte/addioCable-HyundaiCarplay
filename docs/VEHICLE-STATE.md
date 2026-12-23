@@ -1,6 +1,6 @@
 # Vehicle state (CarPlay Climate, Car Page, Car Volume & Notices)
 
-Status: **experimental, off by default (`vs-on`)**.
+Status: **stable, opt-in (`vs-on` or 1-tap in IONIQ Control)**. Classic bottom-dock `vehicleStateProtocol` is the default (`vs-classic`), with Full CarPlay Ultra (`Climate` & `Vehicle` apps + `Settings -> Themes`) available via `vs-ultra`.
 - Step 1, listening: car-tested 2026-12-22 (see "In-car result").
 - Step 2, answering with **fixed values** + bottom dock: car-tested 2026-12-22, works.
 - Step 3, the car's real climate, read only: **works in the car** (2026-12-22).
@@ -266,9 +266,7 @@ Step 1 works: iOS accepts the description and opens both lanes. CarPlay itself s
   driver -0.5 -> `520: 20.5`; seat heating 2 then 1 -> `1026: 2`, `1026: 1`; MAX A/C -> `516: true`.
   LIVI's rules then set both targets to 16 (shown as LO), fan 7, recirculation on, auto off.
 - The car's own climate display stayed at 22.5: nothing reached the car. No lane errors, no lost answers.
-- **Defect:** in the middle of the dock the clock and the battery are drawn behind the app icons. Cause not
-  known. A smaller scale (`display.conf` `n5=344 n6=129` instead of 292 x 110) shrank everything and the overlap
-  stayed, so it is not a lack of width.
+- Initial bottom-dock overlap with clock/battery was resolved in `v1.2.0` via `drawUIOutsideSafeArea = false` in `vendor/cpaac.c`.
 
 ## In-car result, seat ventilation (2026-12-23)
 

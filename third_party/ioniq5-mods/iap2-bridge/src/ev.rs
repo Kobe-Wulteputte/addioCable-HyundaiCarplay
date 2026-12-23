@@ -695,6 +695,11 @@ pub fn clear_aa_ev_snapshot(path: &str) {
 
 #[derive(Clone)]
 pub struct EvModels {
+    battery_wh: u32,
+    peak_dc_w: u32,
+    auto_capacity: bool,
+    explicit_peak_dc: bool,
+    is_2d: bool,
     charging: Arc<[u8]>,
     consumption: Arc<[u8]>,
 }
@@ -706,9 +711,28 @@ impl EvModels {
         let mut con = CONSUMPTION.as_bytes().to_vec();
         con.push(0);
         Self {
+            battery_wh: p.battery_wh,
+            peak_dc_w: p.peak_dc_w,
+            auto_capacity: p.auto_capacity,
+            explicit_peak_dc: p.explicit_peak_dc,
+            is_2d: p.is_2d,
             charging: Arc::from(chg),
             consumption: Arc::from(con),
         }
+    }
+
+    fn charging_bytes_for_max_wh(&self, max_wh: Option<u32>) -> Vec<u8> {
+        let Some(cap_wh) = max_wh.filter(|&w| w >= 20_000 && w != self.battery_wh) else {
+            return self.charging.to_vec();
+        };
+        let dc_w = if self.explicit_peak_dc || (self.auto_capacity && !self.is_2d) {
+            self.peak_dc_w
+        } else {
+            default_peak_dc_w(cap_wh, self.is_2d)
+        };
+        let mut chg = charging_model_json(cap_wh, dc_w).into_bytes();
+        chg.push(0);
+        chg
     }
 }
 
@@ -719,6 +743,11 @@ impl Default for EvModels {
         let mut con = CONSUMPTION.as_bytes().to_vec();
         con.push(0);
         Self {
+            battery_wh: BATTERY_WH,
+            peak_dc_w: 235_000,
+            auto_capacity: true,
+            explicit_peak_dc: false,
+            is_2d: false,
             charging: Arc::from(chg),
             consumption: Arc::from(con),
         }
@@ -755,20 +784,16 @@ impl EvTelemetry {
 
     pub fn effective_capacity_wh(&self, profile: &EvProfile) -> u32 {
         if profile.auto_capacity {
-            self.learned_capacity_wh.unwrap_or(profile.battery_wh)
+            self.learned_capacity_wh
+                .map(|w| ((w + 250) / 500) * 500)
+                .unwrap_or(profile.battery_wh)
         } else {
             profile.battery_wh
         }
     }
 
-    pub fn effective_energy_wh(&self, profile: &EvProfile, e3: u32, is_fixed_soc: bool) -> u32 {
+    pub fn effective_energy_wh(&self, profile: &EvProfile, e3: u32, _is_fixed_soc: bool) -> u32 {
         let cap_wh = self.effective_capacity_wh(profile);
-        if !is_fixed_soc
-            && let Some(bms_wh) = self.bms_energy_wh
-            && (profile.auto_capacity || bms_wh <= cap_wh)
-        {
-            return bms_wh.min(cap_wh);
-        }
         (cap_wh as u64 * e3 as u64 / 100_000) as u32
     }
 
@@ -1613,7 +1638,11 @@ pub fn with_models_for(models: &EvModels, frame: Vec<u8>) -> Vec<u8> {
             params.push((15, warn_bytes.clone()));
         }
     }
-    params.push((CHARGING_MODEL, models.charging.to_vec()));
+    let frame_max_wh = params.iter().find_map(|(id, v)| match (*id, v.as_slice()) {
+        (23, [a, b, c, d]) => Some(u32::from_be_bytes([*a, *b, *c, *d])),
+        _ => None,
+    });
+    params.push((CHARGING_MODEL, models.charging_bytes_for_max_wh(frame_max_wh)));
     params.push((CONSUMPTION_MODEL, models.consumption.to_vec()));
     params.sort_by_key(|(id, _)| *id);
 
@@ -2695,6 +2724,50 @@ mod tests {
         assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x04, 0, 0, 183]));
         assert!(tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
         assert!(tel.dc_charging && tel.is_charging());
+    }
+
+    #[test]
+    fn apple_maps_0xa101_scales_charging_axis_to_learned_max_wh_without_short_trip_offset() {
+        // Issue #29 (2022 Kia EV6 77.4 kWh AWD): 68.0% SoC, BMS remaining energy 47,858 Wh
+        // -> learned usable capacity ~70,379 Wh quantized to 70,500 Wh.
+        let p_auto = EvProfile::from_params(None, None, "metric", false);
+        let models = EvModels::for_profile(&p_auto);
+        let mut tel = EvTelemetry::default();
+        assert!(tel.apply_can_frame(false, false, 0x2FC, &[0, 0, 15, 0, 0, 0, 0, 136])); // 68.0%
+        let u_bytes = (23_929u16).to_le_bytes(); // * 2 = 47,858 Wh
+        assert!(tel.apply_can_frame(false, false, 0x25C, &[0, 0, 0, 0, u_bytes[0], u_bytes[1]]));
+
+        let st = status_value(&p_auto, &tel, None, Some(244));
+        let cap_wh = st["batteryMaxWh"].as_u64().unwrap() as u32;
+        let wh = st["batteryWh"].as_u64().unwrap() as u32;
+        let e3 = st["batteryPercentE3"].as_u64().unwrap() as u32;
+        assert_eq!(cap_wh, 70_500);
+        assert_eq!(e3, 68_000);
+        assert_eq!(wh, 47_940); // exact 68.000% of 70,500 Wh
+
+        // Build synthetic 0xA101 carrying param 22 (wh), 23 (cap_wh), 24 (e3)
+        let mut pkt = vec![0x40, 0x40, 0, 0, 0xA1, 0x01];
+        put_param(&mut pkt, 22, &wh.to_be_bytes());
+        put_param(&mut pkt, 23, &cap_wh.to_be_bytes());
+        put_param(&mut pkt, 24, &e3.to_be_bytes());
+        let len = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&len.to_be_bytes());
+
+        let out = with_models_for(&models, pkt);
+        let chg_bytes = split_params(&out[6..])
+            .into_iter()
+            .find_map(|(id, v)| (id == CHARGING_MODEL).then_some(v))
+            .expect("param 26 CHARGING_MODEL");
+        let chg_str = std::str::from_utf8(&chg_bytes[..chg_bytes.len() - 1]).unwrap();
+        let chg_json = serde_json_value(chg_str);
+        let axis = chg_json["vehicle_parameters"]["vehicle_energy_axis_wh"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            axis.last().unwrap().as_u64(),
+            Some(u64::from(cap_wh)),
+            "CHARGING_MODEL max Wh must match param 23 batteryMaxWh so Apple Maps does not start 6% low"
+        );
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {
