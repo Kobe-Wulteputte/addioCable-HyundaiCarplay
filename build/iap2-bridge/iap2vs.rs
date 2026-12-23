@@ -46,6 +46,67 @@ const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const HISTORY_MAX: usize = 10;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Lang {
+    #[default]
+    En,
+    De,
+    Fr,
+    It,
+    Sv,
+}
+
+impl Lang {
+    fn parse(raw: &str) -> Option<Self> {
+        let code = raw.trim().to_ascii_lowercase();
+        let code = code.strip_prefix("lang=").unwrap_or(&code).trim();
+        match code {
+            "de" | "de_de" | "de-de" | "deutsch" | "german" => Some(Self::De),
+            "fr" | "fr_fr" | "fr-fr" | "francais" | "français" | "french" => Some(Self::Fr),
+            "it" | "it_it" | "it-it" | "italiano" | "italian" => Some(Self::It),
+            "sv" | "sv_se" | "sv-se" | "svenska" | "swedish" => Some(Self::Sv),
+            "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "english" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::De => "de",
+            Self::Fr => "fr",
+            Self::It => "it",
+            Self::Sv => "sv",
+        }
+    }
+}
+
+fn detect_lang() -> Lang {
+    if let Ok(env_l) = std::env::var("IAP2VS_LANG")
+        && let Some(l) = Lang::parse(&env_l)
+    {
+        return l;
+    }
+    if let Ok(raw) = std::fs::read_to_string("/rw_data/om/iap2/lang.conf") {
+        for line in raw.lines() {
+            if let Some(l) = Lang::parse(line) {
+                return l;
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/rw_data/ioniqapp/settings.conf") {
+        for line in raw.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("LANG=")
+                && let Some(l) = Lang::parse(rest)
+            {
+                return l;
+            }
+        }
+    }
+    Lang::En
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Profile {
     vehicle_name: String,
@@ -53,6 +114,7 @@ struct Profile {
     is_2d: bool,
     rhd: bool,
     ultra: bool,
+    lang: Lang,
     seats: [u8; 2],
     cmd_all: bool,
     precond_script: Option<String>,
@@ -273,6 +335,7 @@ impl Profile {
             is_2d,
             rhd: detect_rhd(),
             ultra: detect_ultra(),
+            lang: detect_lang(),
             seats: climate_can::seats(),
             cmd_all: allowed.allows_all(),
             precond_script,
@@ -290,36 +353,127 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
         section: section.into(),
         kind,
     };
+    let (
+        l_home,
+        l_tools,
+        l_battery,
+        l_range,
+        l_bat_temp,
+        l_outside,
+        l_aux,
+        l_odo,
+        l_seats,
+        l_controls,
+        l_wheel,
+        l_precond,
+        l_sli,
+    ) = match p.lang {
+        Lang::De => (
+            "Startbildschirm Fahrzeug",
+            "IONIQ Tools öffnen",
+            "Batterie",
+            "Reichweite",
+            "Batterietemperatur",
+            "Außentemperatur",
+            "12-V-Batterie",
+            "Kilometerstand",
+            "Sitze (Fahrer · Beifahrer)",
+            "Steuerung",
+            "Lenkradheizung",
+            "Batterie-Vorkonditionierung",
+            "Tempolimit-Warnung stummschalten",
+        ),
+        Lang::Fr => (
+            "Accueil véhicule",
+            "Ouvrir IONIQ Tools",
+            "Batterie",
+            "Autonomie",
+            "Température batterie",
+            "Extérieur",
+            "Batterie 12 V",
+            "Kilométrage",
+            "Sièges (conducteur · passager)",
+            "Commandes",
+            "Volant chauffant",
+            "Préconditionnement batterie",
+            "Couper l'alerte de vitesse",
+        ),
+        Lang::It => (
+            "Schermata Home auto",
+            "Apri IONIQ Tools",
+            "Batteria",
+            "Autonomia",
+            "Temperatura batteria",
+            "Esterno",
+            "Batteria 12 V",
+            "Contachilometri",
+            "Sedili (guida · passeggero)",
+            "Comandi",
+            "Volante riscaldato",
+            "Precondizionamento batteria",
+            "Silenzia avviso limite velocità",
+        ),
+        Lang::Sv => (
+            "Bilens startskärm",
+            "Öppna IONIQ Tools",
+            "Batteri",
+            "Räckvidd",
+            "Batteritemperatur",
+            "Utomhus",
+            "12 V-batteri",
+            "Mätarställning",
+            "Säten (förare · passagerare)",
+            "Kontroller",
+            "Rattvärme",
+            "Batteriförkonditionering",
+            "Tysta hastighetsvarning",
+        ),
+        Lang::En => (
+            "Car home screen",
+            "Open IONIQ Tools",
+            "Battery",
+            "Range",
+            "Battery temperature",
+            "Outside",
+            "12 V battery",
+            "Odometer",
+            "Seats (driver · passenger)",
+            "Controls",
+            "Heated steering wheel",
+            "Battery pre-conditioning",
+            "Mute speed-limit warning",
+        ),
+    };
     let sec = p.vehicle_name.as_str();
-    let mut rows = vec![row("home", "Car home screen", "house", sec, RowKind::Button)];
+    let mut rows = vec![row("home", l_home, "house", sec, RowKind::Button)];
     if p.tools_script.is_some() {
         rows.push(row(
             "ioniq_tools",
-            "Open IONIQ Tools",
+            l_tools,
             "wrench.and.screwdriver",
             sec,
             RowKind::Button,
         ));
     }
     if p.is_ev {
-        rows.push(row("battery", "Battery", "battery.100", sec, RowKind::Line("-".into())));
+        rows.push(row("battery", l_battery, "battery.100", sec, RowKind::Line("-".into())));
     }
-    rows.push(row("range", "Range", "gauge", sec, RowKind::Line("-".into())));
+    rows.push(row("range", l_range, "gauge", sec, RowKind::Line("-".into())));
     if p.is_ev {
         rows.push(row(
             "battery_temp",
-            "Battery temperature",
+            l_bat_temp,
             "thermometer.medium",
             sec,
             RowKind::Line("-".into()),
         ));
     }
-    rows.push(row("outside", "Outside", "thermometer.medium", sec, RowKind::Line("-".into())));
-    rows.push(row("aux", "12 V battery", "bolt", sec, RowKind::Line("-".into())));
-    rows.push(row("odometer", "Odometer", "road.lanes", sec, RowKind::Line("-".into())));
+    rows.push(row("outside", l_outside, "thermometer.medium", sec, RowKind::Line("-".into())));
+    rows.push(row("aux", l_aux, "bolt", sec, RowKind::Line("-".into())));
+    rows.push(row("odometer", l_odo, "road.lanes", sec, RowKind::Line("-".into())));
     rows.push(row(
         "seats",
-        "Seats (driver · passenger)",
+        l_seats,
         if p.rhd { "carseat.right" } else { "carseat.left" },
         sec,
         RowKind::Line("-".into()),
@@ -328,27 +482,27 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
     if p.cmd_all {
         rows.push(row(
             "wheel",
-            "Heated steering wheel",
+            l_wheel,
             "steeringwheel",
-            "Controls",
+            l_controls,
             RowKind::Switch(false),
         ));
     }
     if p.precond_script.is_some() {
         rows.push(row(
             "precond",
-            "Battery pre-conditioning",
+            l_precond,
             "bolt.car",
-            "Controls",
+            l_controls,
             RowKind::Switch(false),
         ));
     }
     if p.sli_script.is_some() {
         rows.push(row(
             "sli",
-            "Mute speed-limit warning",
+            l_sli,
             "speedometer",
-            "Controls",
+            l_controls,
             RowKind::Button,
         ));
     }
@@ -376,7 +530,8 @@ fn build_car(p: &Profile) -> VehicleState {
         panel: "Cluster_Display".into(),
         zones: [String::new(), String::new()],
     });
-    VehicleState::new(false, "0.2.2", "2026-12-23 00:00")
+    VehicleState::new(false, "0.2.3", "2026-12-23 16:00")
+        .without_radio()
         .with_variant(if p.ultra { "DBX" } else { "" })
         .with_climate(true)
         .with_cluster_content(cluster.as_ref())
@@ -770,23 +925,6 @@ fn run(
     {
         climate_can::set_seats(options);
     }
-    let mut advertised_profile = Profile::detect(allow_path);
-    climate_can::set_is_2d(advertised_profile.is_2d);
-    if let Some((info_path, saved_path)) = info {
-        save_seats_and_info(info_path, saved_path, &advertised_profile);
-    }
-
-    // read + write: the FIFOs never report an end while the shim is not there
-    let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
-    let (mut up, mut down) = (open(up)?, open(down)?);
-    println!(
-        "[iap2vs] {} ready (profile: {}, ev: {}, rhd: {}, commands: {:?})",
-        uptime(),
-        advertised_profile.vehicle_name,
-        advertised_profile.is_ev,
-        advertised_profile.rhd,
-        allowed()
-    );
 
     let mut frames = climate_can::Frames::default();
     let mut last_kept_written = String::new();
@@ -800,6 +938,39 @@ fn run(
         frames.load(&text);
         println!("[iap2vs] {} from before the restart: {}", uptime(), frames.dump());
     }
+    match frames.seat_options() {
+        [Some(d), Some(p)] => {
+            climate_can::set_seats([d, p]);
+        }
+        [Some(d), None] => {
+            let cur = climate_can::seats();
+            climate_can::set_seats([d, if cur[1] != 7 { cur[1] } else { d }]);
+        }
+        [None, Some(p)] => {
+            let cur = climate_can::seats();
+            climate_can::set_seats([if cur[0] != 7 { cur[0] } else { p }, p]);
+        }
+        [None, None] => {}
+    }
+
+    let mut advertised_profile = Profile::detect(allow_path);
+    climate_can::set_is_2d(advertised_profile.is_2d);
+    if let Some((info_path, saved_path)) = info {
+        save_seats_and_info(info_path, saved_path, &advertised_profile);
+    }
+
+    // read + write: the FIFOs never report an end while the shim is not there
+    let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
+    let (mut up, mut down) = (open(up)?, open(down)?);
+    println!(
+        "[iap2vs] {} ready (profile: {}, ev: {}, rhd: {}, seats: {:?}, commands: {:?})",
+        uptime(),
+        advertised_profile.vehicle_name,
+        advertised_profile.is_ev,
+        advertised_profile.rhd,
+        advertised_profile.seats,
+        allowed()
+    );
 
     let (to, events) = channel();
     let car_events = to.clone();
@@ -911,9 +1082,20 @@ fn run(
                                 last_kept_at = Some(Instant::now());
                             }
                         }
-                        if let ([Some(d), Some(p)], Some((info_path, saved_path))) =
-                            (frames.seat_options(), info)
-                            && climate_can::set_seats([d, p])
+                        let resolved_seats = match frames.seat_options() {
+                            [Some(d), Some(p)] => Some([d, p]),
+                            [Some(d), None] => {
+                                let cur = climate_can::seats();
+                                Some([d, if cur[1] != 7 { cur[1] } else { d }])
+                            }
+                            [None, Some(p)] => {
+                                let cur = climate_can::seats();
+                                Some([if cur[0] != 7 { cur[0] } else { p }, p])
+                            }
+                            [None, None] => None,
+                        };
+                        if let (Some(pair), Some((info_path, saved_path))) = (resolved_seats, info)
+                            && climate_can::set_seats(pair)
                         {
                             advertised_profile = Profile::detect(allow_path);
                             save_seats_and_info(info_path, saved_path, &advertised_profile);
@@ -991,7 +1173,7 @@ fn run(
 
                         // Prime initial state before handling configRequest/registerRequest
                         let _ = state.set_climate(&frames.climate());
-                        for (row, text) in frames.car_lines() {
+                        for (row, text) in frames.car_lines_lang(active_profile.lang.code()) {
                             let _ = state.set_setting(row, &json!(text));
                             lines_told.push((row, text));
                         }
@@ -1084,10 +1266,32 @@ fn run(
                                 "sli" => {
                                     if let Some(script) = active_profile.sli_script.clone() {
                                         spawn_script(script, "trigger", "Mute speed-limit warning");
+                                        let (nt, nb) = match active_profile.lang {
+                                            Lang::De => (
+                                                "Tempolimit-Warnung",
+                                                "Stummschaltung an Fahrzeugeinstellungen gesendet.",
+                                            ),
+                                            Lang::Fr => (
+                                                "Alerte de survitesse",
+                                                "Commande envoyée aux réglages du véhicule.",
+                                            ),
+                                            Lang::It => (
+                                                "Avviso limite velocità",
+                                                "Comando inviato alle impostazioni veicolo.",
+                                            ),
+                                            Lang::Sv => (
+                                                "Hastighetsvarning",
+                                                "Ljud av skickat till fordonsinställningarna.",
+                                            ),
+                                            Lang::En => (
+                                                "Speed-limit warning",
+                                                "Mute sent to vehicle settings.",
+                                            ),
+                                        };
                                         let notice = Notice {
                                             symbol: "speedometer".into(),
-                                            title: "Speed-limit warning".into(),
-                                            text: "Mute sent to vehicle settings.".into(),
+                                            title: nt.into(),
+                                            text: nb.into(),
                                         };
                                         answers.extend(push_notice(
                                             &mut notice_history,
@@ -1107,15 +1311,37 @@ fn run(
                                             );
                                             precond_told = Some(on);
                                             precond_asked_at = Some(Instant::now());
+                                            let (nt, nb) = match (active_profile.lang, on) {
+                                                (Lang::De, true) => (
+                                                    "Batterie-Vorkonditionierung",
+                                                    "Angefordert — Heizung startet in ~1 Min., falls Akku kalt.",
+                                                ),
+                                                (Lang::De, false) => ("Batterie-Vorkonditionierung", "Gestoppt."),
+                                                (Lang::Fr, true) => (
+                                                    "Préconditionnement batterie",
+                                                    "Demandé — chauffage dans ~1 min si la batterie est froide.",
+                                                ),
+                                                (Lang::Fr, false) => ("Préconditionnement batterie", "Arrêté."),
+                                                (Lang::It, true) => (
+                                                    "Precondizionamento batteria",
+                                                    "Richiesto — avvio entro ~1 min se la batteria è fredda.",
+                                                ),
+                                                (Lang::It, false) => ("Precondizionamento batteria", "Interrotto."),
+                                                (Lang::Sv, true) => (
+                                                    "Batteriförkonditionering",
+                                                    "Begärd — värmning startar inom ~1 min om batteriet är kallt.",
+                                                ),
+                                                (Lang::Sv, false) => ("Batteriförkonditionering", "Stoppad."),
+                                                (Lang::En, true) => (
+                                                    "Battery pre-conditioning",
+                                                    "Requested — heating starts within ~1 min if pack is cold.",
+                                                ),
+                                                (Lang::En, false) => ("Battery pre-conditioning", "Stopped."),
+                                            };
                                             let notice = Notice {
                                                 symbol: "bolt.car".into(),
-                                                title: "Battery pre-conditioning".into(),
-                                                text: if on {
-                                                    "Requested — heating starts within ~1 min if pack is cold."
-                                                        .into()
-                                                } else {
-                                                    "Stopped.".into()
-                                                },
+                                                title: nt.into(),
+                                                text: nb.into(),
                                             };
                                             answers.extend(push_notice(
                                                 &mut notice_history,
@@ -1283,7 +1509,7 @@ fn run(
             }
 
             // Reconcile Car Page telemetry lines and gauges
-            for (row, text) in frames.car_lines() {
+            for (row, text) in frames.car_lines_lang(active_profile.lang.code()) {
                 if !lines_told.iter().any(|(r, t)| *r == row && *t == text) {
                     answers.extend(state.set_setting(row, &json!(text)));
                     lines_told.retain(|(r, _)| *r != row);
@@ -1449,6 +1675,7 @@ mod tests {
             is_2d: false,
             rhd: false,
             ultra: true,
+            lang: Lang::En,
             seats: [6, 6],
             cmd_all: true,
             precond_script: Some("/rw_data/ioniqapp/bin/ioniq-precond.sh".into()),
@@ -1477,6 +1704,19 @@ mod tests {
             encoded.windows(15).any(|w| w == b"Cluster_Display"),
             "Ultra description must carry Cluster_Display content accessory"
         );
+        assert!(
+            !encoded.windows(19).any(|w| w == b"mediaSourceDisabled"),
+            "Unbridged DAB/FM media accessory must not be advertised as Radio Disabled"
+        );
+
+        let mut p_de = p.clone();
+        p_de.lang = Lang::De;
+        let rows_de = car_rows(&p_de);
+        assert!(rows_de.iter().any(|r| r.id == "range" && r.label == "Reichweite"));
+        assert!(rows_de.iter().any(|r| r.id == "wheel" && r.label == "Lenkradheizung" && r.section == "Steuerung"));
+        assert_eq!(Lang::parse("de"), Some(Lang::De));
+        assert_eq!(Lang::parse("LANG=fr"), Some(Lang::Fr));
+        assert_eq!(Lang::parse("it"), Some(Lang::It));
 
         let mut p_classic = p.clone();
         p_classic.ultra = false;
@@ -1572,6 +1812,7 @@ mod tests {
             is_2d: false,
             rhd: false,
             ultra: true,
+            lang: Lang::En,
             seats: [6, 6],
             cmd_all: true,
             precond_script: None,

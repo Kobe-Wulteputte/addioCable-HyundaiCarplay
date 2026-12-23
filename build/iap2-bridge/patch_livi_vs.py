@@ -289,6 +289,17 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
 
     pub fn take_settings_written(&mut self) -> Vec<(String, bool)> {
         std::mem::take(&mut self.settings_written)
+    }
+
+    pub fn without_radio(mut self) -> Self {
+        for acc in self.accessories.iter().filter(|a| a.iid == 4096 || a.iid == 4352) {
+            for c in acc.services.iter().flat_map(|s| &s.characteristics) {
+                self.values.remove(&c.iid);
+            }
+        }
+        self.accessories.retain(|a| a.iid != 4096 && a.iid != 4352);
+        self.controls.retain(|(svc, _)| *svc != NOW_PLAYING_SERVICE);
+        self
     }"""
     orig_with_climate = """    pub fn with_climate(mut self, controls: bool) -> Self {
         if !controls {

@@ -606,6 +606,73 @@ async fn set_vbtd_aa_projection_state(
     }
 }
 
+const BT_AUTOPAUSE_MARKER: &str = "/run/iap2bt/bt_autoconnect_paused";
+
+fn bt_autopause_disabled() -> bool {
+    std::path::Path::new("/run/iap2bt/no_bt_autopause").exists()
+        || std::path::Path::new("/rw_data/om/iap2/no_bt_autopause").exists()
+}
+
+/// Pause `vbtd` and `BluetoothHMI` background Bluetooth auto-connect paging (`#34`) while
+/// Wireless CarPlay (`tun.is_some()`) or Wireless Android Auto (`aa_active`) is streaming over Wi-Fi.
+///
+/// Once Wireless CarPlay enters its Wi-Fi tunnel, iOS drops Bluetooth ACL (`disableBluetooth`), leaving
+/// `vbtd` with 0 connected Bluetooth devices. When a second absent phone is paired on the head unit,
+/// `BluetoothHMI` (`UiFlowGap.qml`) and `vbtd` repeatedly fire `StartAutoConnect(4)` every 1–3 minutes,
+/// paging the absent phone over the shared Broadcom `BCM4359` Wi-Fi/BT combo radio and freezing 5 GHz
+/// CarPlay video + audio for ~0.5–1 s (`margin 600 ms -> -637 ms`).
+///
+/// Calling `setAutoConnectableAttribute(false)` sets `ConnectionStateManager::SetAutoConnectable(false)`
+/// and broadcasts `onAutoConnectableAttributeChanged(false)` to `BluetoothHMI` (causing every QML
+/// `startAutoConnect` check to short-circuit), while `StartAutoConnect(0)` (`AUTO_CONNECT_SEQUENCE_NONE`)
+/// aborts any in-flight baseband page immediately. Inbound connections, HFP calls, and pairing remain
+/// unaffected, and `setAutoConnectableAttribute(true)` is restored as soon as wireless projection ends.
+async fn set_vbtd_autoconnect_paused(
+    conn: &Connection,
+    adapters: &[vbtd::Obj],
+    paused: &mut bool,
+    pause: bool,
+    reason: &str,
+) {
+    if bt_autopause_disabled() {
+        return;
+    }
+    if pause == *paused {
+        return;
+    }
+    if pause {
+        let mut applied = false;
+        for a in adapters.iter().filter(|o| o.has("setAutoConnectableAttribute")) {
+            let r = vbtd::call_bool(conn, a, "setAutoConnectableAttribute", &(false,)).await;
+            log!(
+                "vbtd: setAutoConnectableAttribute(false) on {} ({reason}): {r:?} (pauses background BT paging)",
+                a.path
+            );
+            if r.is_ok() {
+                applied = true;
+            }
+        }
+        for a in adapters.iter().filter(|o| o.has("StartAutoConnect")) {
+            let r = vbtd::call_i32(conn, a, "StartAutoConnect", &(0u32,)).await;
+            log!("vbtd: StartAutoConnect(0/stop) on {} ({reason}): {r:?}", a.path);
+        }
+        if applied {
+            *paused = true;
+            let _ = std::fs::write(BT_AUTOPAUSE_MARKER, b"1\n");
+        }
+    } else {
+        for a in adapters.iter().filter(|o| o.has("setAutoConnectableAttribute")) {
+            let r = vbtd::call_bool(conn, a, "setAutoConnectableAttribute", &(true,)).await;
+            log!(
+                "vbtd: setAutoConnectableAttribute(true) on {} ({reason}): {r:?}",
+                a.path
+            );
+        }
+        *paused = false;
+        let _ = std::fs::remove_file(BT_AUTOPAUSE_MARKER);
+    }
+}
+
 /// Returns `Some(true)` only when a `Device` is BOTH bonded (`Paired != false`) and BT-connected,
 /// so `connect_after_bt=1` never fires `ConnectSPP` mid-PIN-exchange on a phone being paired.
 async fn device_ready_for_auto_spp(conn: &Connection, d: &vbtd::Obj) -> Option<bool> {
@@ -1455,6 +1522,17 @@ async fn run(mut c: conf::Conf) {
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
     let mut vbtd_aa_proj_mac: Option<String> = None;
+    let mut vbtd_autoconnect_paused = std::path::Path::new(BT_AUTOPAUSE_MARKER).exists();
+    if vbtd_autoconnect_paused {
+        set_vbtd_autoconnect_paused(
+            &conn,
+            &adapters,
+            &mut vbtd_autoconnect_paused,
+            false,
+            "startup recovery after prior session",
+        )
+        .await;
+    }
     let mut pending_uipc_ch: Option<(u16, Instant)> = None;
     let mut aa_same_peer_verify: Option<(u16, Instant, Vec<Vec<u8>>)> = None;
     let cleanup_uuids: Vec<&str> = match c.mode {
@@ -2068,6 +2146,14 @@ async fn run(mut c: conf::Conf) {
                         log!("tunnel: iAP2 session T{tun_n} ended");
                     });
                     tun = Some(wr);
+                    set_vbtd_autoconnect_paused(
+                        &conn,
+                        &adapters,
+                        &mut vbtd_autoconnect_paused,
+                        true,
+                        "Wireless CarPlay tunnel active",
+                    )
+                    .await;
                 }
                 tunnel::Up::Data(d) => match tun.as_mut() {
                     Some(wr) => {
@@ -2076,6 +2162,16 @@ async fn run(mut c: conf::Conf) {
                             tun = None;
                             resyncs = 0;
                             dropped_idle = 0;
+                            if !aa_was_active {
+                                set_vbtd_autoconnect_paused(
+                                    &conn,
+                                    &adapters,
+                                    &mut vbtd_autoconnect_paused,
+                                    false,
+                                    "Wireless CarPlay tunnel link closed",
+                                )
+                                .await;
+                            }
                             bt_watch.on_tunnel_end(Instant::now());
                         }
                     }
@@ -2093,6 +2189,16 @@ async fn run(mut c: conf::Conf) {
                         }
                         resyncs = 0;
                         dropped_idle = 0;
+                        if !aa_was_active {
+                            set_vbtd_autoconnect_paused(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_autoconnect_paused,
+                                false,
+                                "Wireless CarPlay tunnel ended",
+                            )
+                            .await;
+                        }
                         bt_watch.on_tunnel_end(Instant::now());
                     }
                 }
@@ -2340,6 +2446,14 @@ async fn run(mut c: conf::Conf) {
                             aa_was_active = false;
                             set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
                         }
+                        set_vbtd_autoconnect_paused(
+                            &conn,
+                            &adapters,
+                            &mut vbtd_autoconnect_paused,
+                            false,
+                            "UI device switch",
+                        )
+                        .await;
                         for other in &all_devs {
                             if other.path != d.path {
                                 for cu in &cleanup_uuids {
@@ -2451,6 +2565,14 @@ async fn run(mut c: conf::Conf) {
                                 true,
                             )
                             .await;
+                            set_vbtd_autoconnect_paused(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_autoconnect_paused,
+                                true,
+                                "Wireless Android Auto active",
+                            )
+                            .await;
                         } else if !active && aa_was_active {
                             log!("Android Auto wireless projection ended");
                             state("aa_projection_ended");
@@ -2463,6 +2585,16 @@ async fn run(mut c: conf::Conf) {
                                 false,
                             )
                             .await;
+                            if tun.is_none() {
+                                set_vbtd_autoconnect_paused(
+                                    &conn,
+                                    &adapters,
+                                    &mut vbtd_autoconnect_paused,
+                                    false,
+                                    "Wireless Android Auto ended",
+                                )
+                                .await;
+                            }
                             bt_watch.on_tunnel_end(Instant::now());
                         }
                         aa_was_active = active;

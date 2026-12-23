@@ -54,8 +54,13 @@ After the car runs your action, it automatically renames the file to `<name>.don
 ├── delay-on / -off     live A/B toggle for snd_pcm_delay 500 ms EMA (default: on)
 ├── ht40-on / -off      pin 5 GHz AP to 40 MHz HT40 ch 149+153 (default on .EUR. units; avoids 5.8 GHz DSRC toll beacons)
 ├── vht80-on / -off     pin 5 GHz AP to 80 MHz VHT80 ch 149/80
-├── corners-on / -off   live: square CarPlay picture, no black rounded corners (experimental, default: off)
+├── corners-on / -off   live: square CarPlay picture, no black rounded corners (default: off)
 ├── corners-viewarea / corners-mask   follow-up steps of corners-on (docs/CORNERS.md)
+├── theme-vehicle / -sensor / -dark / -light   live: sync CarPlay theme with car GUI (default) or pin mode
+├── vs-on / vs-off      live: CarPlay Climate Bar, Vehicle/Car Page, Volume & Notices (default: off)
+├── cmd-temp / cmd-all / cmd-off   live: CarPlay climate/seat/wheel/volume write permission
+├── vs-classic / vs-ultra          live: Classic bottom-dock climate (default) vs Full CarPlay Ultra apps
+├── lang-en / lang-de / lang-fr / lang-it / lang-sv   live: localize CarPlay Car Page, Notices & diagnostic pop-ups
 ├── probe-wifi          read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
 └── iap2/               bundle files for deploy
 ```

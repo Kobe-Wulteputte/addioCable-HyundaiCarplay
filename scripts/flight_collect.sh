@@ -80,7 +80,7 @@ fi
 if [ -d "$OM/history" ]; then
 	cp -rf "$OM/history"/* "$OUT/history/" 2>/dev/null || true
 fi
-for f in cpaac.log state cpaac.ids cpaac.pk cpaac.display cpaac.smooth cpaac.delay cpaac.margin \
+for f in cpaac.log cpaac-prev.log state cpaac.ids cpaac.pk cpaac.display cpaac.smooth cpaac.delay cpaac.margin \
          iap2-chanmon.log hud-shim.log pid apkeeper.pid dhcpd.pid flightwatch.pid; do
 	[ -f "$R/$f" ] && cp -f "$R/$f" "$OUT/run/$f" 2>/dev/null
 done

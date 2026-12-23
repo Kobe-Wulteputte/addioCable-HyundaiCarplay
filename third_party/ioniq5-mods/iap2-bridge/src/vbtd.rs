@@ -209,6 +209,20 @@ where
     call_i32_timeout(conn, o, method, body, Duration::from_millis(1500)).await
 }
 
+pub async fn call_bool<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> Result<bool, String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let reply = tokio::time::timeout(
+        Duration::from_millis(1500),
+        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, body),
+    )
+    .await
+    .map_err(|_| format!("D-Bus {method} timed out"))?
+    .map_err(|e| e.to_string())?;
+    reply.body().deserialize::<bool>().map_err(|e| e.to_string())
+}
+
 pub async fn attr(conn: &Connection, o: &Obj, method: &str) -> Option<String> {
     let reply = tokio::time::timeout(
         DBUS_RPC_TIMEOUT,

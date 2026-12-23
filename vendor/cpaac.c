@@ -91,6 +91,7 @@
 #define OFF_FLAG CPAAC_RUNDIR "/cpaac.off"
 #define DIAG_FLAG CPAAC_RUNDIR "/cpaac.diag"
 #define LOG_FILE CPAAC_RUNDIR "/cpaac.log"
+#define PREV_LOG_FILE CPAAC_RUNDIR "/cpaac-prev.log"
 #define LOG_MAX_BYTES (4u * 1024u * 1024u)
 #define OPUS48_FLAG CPAAC_RUNDIR "/cpaac.opus48"
 #define ALERTPCM_FLAG CPAAC_RUNDIR "/cpaac.alertpcm"
@@ -341,8 +342,14 @@ EXPORT int32_t AirPlayInfoArrayAddAudioLatency(void **arr, uint32_t type, const 
 	return st;
 }
 
+static int g_corners_backoff;
+static int g_corners_rapid_fails;
+static int g_vs_backoff;
+static int g_vs_rapid_fails;
+
 static int dock_edge(void)
 {
+	if (__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) return -1;
 	char b[8] = {0};
 	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return -1;
@@ -376,10 +383,18 @@ static void corners_cfg(long *masks, long *viewarea, long *feature)
 {
 	long m = 0, v = 0, f = 0;
 	if (!disabled() && conf_get(CORNERS_CONF, "masks", &m) && m == 1) {
-		if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
-		if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+		if (__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+			m = 0;
+		} else {
+			if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
+			if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+		}
 	} else {
 		m = 0;
+		if (__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_corners_backoff, 0, __ATOMIC_RELEASE);
+			g_corners_rapid_fails = 0;
+		}
 	}
 	if (masks) *masks = m;
 	if (viewarea) *viewarea = v;
@@ -536,7 +551,7 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 typedef void *(*CopyInfoFn)(void *, void *, void *, void *, void *, void *);
 typedef uint64_t (*GetFeaturesFn)(void *, void *, void *, void *, void *, void *);
 typedef void *(*PlistDataFn)(void *alloc, const void *plist, long format, unsigned long opts, void **err);
-#define INFO_DUMPS 6
+#define INFO_DUMPS 10
 /* AirPlay feature bits this libAirPlay (built without AAC) leaves out but LIVI's working wireless
  * receiver sets: 8 = screen rotate, 20 = audio format 3 (AAC-LC), 22 = unencrypted audio, 30 = RAOP.
  * Without bit 20 the phone may well ignore our 102/AAC-LC audioFormats entry. */
@@ -797,12 +812,34 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define LIVI_ALL_FEATURES 0x2052510e22ULL
 #define STREAM_TYPE_ALT_SCREEN 111
 #define VS_INFO_MAX (512 * 1024)
-static int vs_on(void) { return access(VS_INFO, R_OK) == 0; }
-static int ultra_on(void) { return !disabled() && vs_on() && access(ULTRA_FLAG, R_OK) == 0; }
 static int g_phone_uisync = -1; /* -1 unknown, 0 phone SETUP lacked uiSync, 1 phone SETUP offered uiSync */
-static int g_ultra_backoff;     /* 1 after >=2 rapid (<5 s) Ultra teardowns -> auto-fallback to Classic */
-static double g_ultra_sess_start_ms;
+static int g_ultra_backoff;     /* 1 after >=2 rapid (<8 s) Ultra teardowns -> auto-fallback to Classic */
 static int g_ultra_rapid_fails;
+static void *g_setup_session;
+static double g_setup_start_ms;
+static int g_setup_was_ultra;
+static int g_setup_was_corners;
+static int g_setup_was_vs_dock;
+
+static int vs_on(void)
+{
+	if (access(VS_INFO, R_OK) != 0) {
+		if (__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_vs_backoff, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			g_vs_rapid_fails = 0;
+			g_ultra_rapid_fails = 0;
+		}
+		return 0;
+	}
+	return 1;
+}
+static int vs_effective(void)
+{
+	return !disabled() && vs_on() && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE);
+}
+static int ultra_on(void) { return vs_effective() && access(ULTRA_FLAG, R_OK) == 0; }
 static int ultra_effective(void)
 {
 	return ultra_on() &&
@@ -867,8 +904,14 @@ static void sync_rhd_flag(int rhd)
 
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one).
  * When !ultra (Classic vehicleStateProtocol or automatic fallback for non-uiSync pairings), strip
- * "themeInfo" so /info never references Cluster_Display on a single-display session. */
-static void vs_info(void *info, int ultra)
+ * "themeInfo" so /info never references Cluster_Display on a single-display session.
+ * When rhd >= 0 (from /info["rightHandDrive"]), rewrite the 4 driver/passenger vehicleLayoutKey
+ * characteristics in-memory (IIDs 522/1028 = driver, 536/1032 = passenger) so even the very first
+ * /info reply on a fresh RHD boot matches configResponse before cpaac.rhd reaches iap2vs (#26). */
+struct cfl;
+static void vs_patch_rhd_plist(void *plist, int rhd);
+
+static void vs_info(void *info, int ultra, int rhd)
 {
 	typedef void *(*PlistParseFn)(void *alloc, const void *data, unsigned long opts, long *format, void **err);
 	PlistParseFn parse = (PlistParseFn)dlsym(RTLD_DEFAULT, "CFPropertyListCreateWithData");
@@ -891,16 +934,20 @@ static void vs_info(void *info, int ultra)
 	close(fd);
 	void *data = (got == n && memcmp(buf, "bplist00", 8) == 0) ? mkdata(NULL, buf, (long)n) : NULL;
 	free(buf);
-	/* opts=1 (kCFPropertyListMutableContainers) so we can drop themeInfo cleanly in Classic mode */
+	/* opts=1 (kCFPropertyListMutableContainers) so we can drop themeInfo and patch RHD layout keys */
 	void *plist = data ? parse(NULL, data, 1, NULL, NULL) : NULL;
+	int mutable_ok = (plist != NULL);
 	if (!plist && data) plist = parse(NULL, data, 0, NULL, NULL);
 	if (data) rel(data);
-	if (plist && !ultra && rem) {
-		void *kt = str(NULL, "themeInfo", 0x08000100);
-		if (kt) {
-			if (get(plist, kt)) rem(plist, kt);
-			rel(kt);
+	if (plist && mutable_ok) {
+		if (!ultra && rem) {
+			void *kt = str(NULL, "themeInfo", 0x08000100);
+			if (kt) {
+				if (get(plist, kt)) rem(plist, kt);
+				rel(kt);
+			}
 		}
+		if (rhd >= 0) vs_patch_rhd_plist(plist, rhd);
 	}
 	void *k = str(NULL, "vehicleStateProtocolInfo", 0x08000100);
 	if (!plist || !k) {
@@ -910,7 +957,7 @@ static void vs_info(void *info, int ultra)
 	} else {
 		set(info, k, plist);
 		static int added;
-		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes, ultra=%d) added to /info", (long)n, ultra);
+		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes, ultra=%d, rhd=%d) added to /info", (long)n, ultra, rhd);
 	}
 	if (plist) rel(plist);
 	if (k) rel(k);
@@ -983,6 +1030,39 @@ static const void *cfl_displays(const struct cfl *c, const void *info)
 {
 	const void *a = cfl_get(c, info, "displays");
 	return a && c->tid(a) == c->atid() && c->count(a) > 0 && c->tid(c->at(a, 0)) == c->dtid() ? a : NULL;
+}
+
+static void vs_patch_rhd_plist(void *plist, int rhd)
+{
+	struct cfl c;
+	if (!plist || rhd < 0 || !cfl_load(&c)) return;
+	const void *accs = cfl_get(&c, plist, "accessories");
+	if (!accs || c.tid(accs) != c.atid()) return;
+	const char *drv = rhd ? "seat_front_right" : "seat_front_left";
+	const char *pas = rhd ? "seat_front_left" : "seat_front_right";
+	long na = c.count(accs);
+	for (long i = 0; i < na; i++) {
+		const void *acc = c.at(accs, i);
+		if (!acc || c.tid(acc) != c.dtid()) continue;
+		const void *svcs = cfl_get(&c, acc, "services");
+		if (!svcs || c.tid(svcs) != c.atid()) continue;
+		long ns = c.count(svcs);
+		for (long j = 0; j < ns; j++) {
+			const void *svc = c.at(svcs, j);
+			if (!svc || c.tid(svc) != c.dtid()) continue;
+			const void *chs = cfl_get(&c, svc, "characteristics");
+			if (!chs || c.tid(chs) != c.atid()) continue;
+			long nc = c.count(chs);
+			for (long m = 0; m < nc; m++) {
+				const void *ch = c.at(chs, m);
+				if (!ch || c.tid(ch) != c.dtid()) continue;
+				int64_t iid = cfl_num(&c, ch, "iid");
+				const char *want = (iid == 522 || iid == 1028) ? drv :
+				                   (iid == 536 || iid == 1032) ? pas : NULL;
+				if (want) cfl_put(&c, (void *)ch, "initialValue", c.str(NULL, want, 0x08000100));
+			}
+		}
+	}
 }
 
 /* ---- the CarPlay dock's edge ----
@@ -1220,22 +1300,26 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (!real) real = (CopyInfoFn)next("AirPlayCopyServerInfo");
 	if (!real) return NULL;
 	void *info = real(a, b, c, d, e, f);
+	int info_rhd = -1;
 	if (info && !disabled()) {
 		struct cfl rc;
 		if (cfl_load(&rc)) {
 			const void *rv = cfl_get(&rc, info, "rightHandDrive");
-			if (rv && (rv == *rc.yes || rv == *rc.no)) sync_rhd_flag(rv == *rc.yes);
+			if (rv && (rv == *rc.yes || rv == *rc.no)) {
+				info_rhd = (rv == *rc.yes) ? 1 : 0;
+				sync_rhd_flag(info_rhd);
+			}
 			int nm = resolve_night_mode(-1);
 			if (nm >= 0) cfl_set(&rc, info, "nightMode", nm ? *rc.yes : *rc.no);
 		}
 	}
-	int vs = info && !disabled() && vs_on();
+	int vs = info && vs_effective();
 	int ultra = vs && ultra_effective();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge >= 0) dock_info(info, edge);
 	if (ultra) ultra_info(info);
-	if (vs) vs_info(info, ultra), vs_panels(info, ultra);
+	if (vs) vs_info(info, ultra, info_rhd), vs_panels(info, ultra);
 	/* with the ~50 kB description in it, one dump is enough */
 	if (!info || dumps >= (vs ? 1 : INFO_DUMPS)) return info;
 	dumps++;
@@ -1461,9 +1545,17 @@ static int session_command(void *session, const void *cmd, const void *params, c
 			return 0;
 		}
 		(void)aaw_force_disconnect();
+		long cm_now = 0;
+		corners_cfg(&cm_now, NULL, NULL);
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
-		g_ultra_sess_start_ms = ultra_effective() ? mono_ms() : 0.0;
+		if (g_setup_session != session || g_setup_start_ms <= 0.0) {
+			g_setup_session = session;
+			g_setup_start_ms = mono_ms();
+			g_setup_was_ultra = ultra_effective();
+			g_setup_was_corners = (cm_now != 0);
+			g_setup_was_vs_dock = (vs_effective() || dock_edge() >= 0);
+		}
 		pthread_mutex_unlock(&g_sess_mu);
 		cpaac_reset_screen_take_state();
 		tun_send(1, NULL, 0);
@@ -1515,30 +1607,55 @@ static int teardown_has_streams(const void *request)
 
 static void end_tracked_session(void *session, const char *why)
 {
-	int ended = 0;
-	double ustart = 0.0;
+	int ended = 0, had_setup = 0;
+	double sstart = 0.0;
+	int was_ultra = 0, was_corners = 0, was_vs_dock = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	if (session && session == g_session) {
 		g_session = NULL;
-		ustart = g_ultra_sess_start_ms;
-		g_ultra_sess_start_ms = 0.0;
 		ended = 1;
+	}
+	if (session && session == g_setup_session) {
+		g_setup_session = NULL;
+		sstart = g_setup_start_ms;
+		g_setup_start_ms = 0.0;
+		was_ultra = g_setup_was_ultra;
+		was_corners = g_setup_was_corners;
+		was_vs_dock = g_setup_was_vs_dock;
+		had_setup = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
 	(void)ds_shutdown_session(session);
-	if (ended) {
-		if (ustart > 0.0) {
-			double dur = mono_ms() - ustart;
-			if (dur < 5000.0) {
-				if (++g_ultra_rapid_fails >= 2 && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+	if (had_setup && sstart > 0.0) {
+		double dur = mono_ms() - sstart;
+		if (dur < 8000.0) {
+			if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_ultra_rapid_fails >= 2) {
 					__atomic_store_n(&g_ultra_backoff, 1, __ATOMIC_RELEASE);
-					L("ultra: %d rapid teardowns (<5 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
+					L("ultra: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
 					  g_ultra_rapid_fails, dur);
 				}
-			} else {
-				g_ultra_rapid_fails = 0;
+			} else if (was_corners && was_vs_dock && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_corners_rapid_fails >= 2) {
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("corners: %d rapid teardowns (<8 s, last %.0f ms) with dock/viewAreas - auto-falling back to rounded corners",
+					  g_corners_rapid_fails, dur);
+				}
+			} else if ((was_vs_dock || was_corners) && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_vs_rapid_fails >= 2) {
+					__atomic_store_n(&g_vs_backoff, 1, __ATOMIC_RELEASE);
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("session guard: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to standard CarPlay display/features",
+					  g_vs_rapid_fails, dur);
+				}
 			}
+		} else {
+			g_ultra_rapid_fails = 0;
+			g_corners_rapid_fails = 0;
+			g_vs_rapid_fails = 0;
 		}
+	}
+	if (ended) {
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
@@ -1748,14 +1865,14 @@ EXPORT int32_t _Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPri
 
 /* the phone's SETUP requests (session, then streams) and the receiver's replies, for comparing
  * with LIVI's receiver (which e.g. answers the phone's offered "features" with "enabledFeatures") */
-#define SETUP_DUMPS 8
+#define SETUP_DUMPS 16
 typedef int32_t (*SessSetupFn)(void *session, const void *request, void **response);
 
 /* The session SETUP reply of this SDK carries no "enabledFeatures": the phone offers iAPChannel
  * (iAP2 inside the session) and is never told it was accepted. LIVI echoes it (with viewAreas) and
  * gets audio over Wi-Fi; this car gets audio only over USB, where iAP2 has its own link. Echo the
  * features named by "enabledFeatures=a,b" in IDS_FILE that the phone offered (session SETUP only). */
-static void enable_features(const void *request, void **response)
+static void enable_features(void *session, const void *request, void **response)
 {
 	char buf[256] = {0}, want[192];
 	int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
@@ -1799,11 +1916,12 @@ static void enable_features(const void *request, void **response)
 		if (is_type(at(offered, j), "uiSync")) { phone_has_uisync = 1; break; }
 	}
 	__atomic_store_n(&g_phone_uisync, phone_has_uisync, __ATOMIC_RELEASE);
+	int vs = vs_effective();
 	int ultra = ultra_cfg && phone_has_uisync;
 	if (ultra_cfg && !phone_has_uisync) {
 		L("ultra: phone SETUP did not offer uiSync (existing Classic pairing) - using Classic vehicleStateProtocol");
 	}
-	if (vs_on() && !strstr(want, "vehicleStateProtocol"))
+	if (vs && !strstr(want, "vehicleStateProtocol"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",vehicleStateProtocol");
 	if (ultra && !strstr(want, "altScreen"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",altScreen");
@@ -1812,13 +1930,23 @@ static void enable_features(const void *request, void **response)
 	/* the corner fix's optional features (cpaac.corners) + dock/ultra viewAreas */
 	long cm, cva, cfeat;
 	corners_cfg(&cm, &cva, &cfeat);
-	if ((cva || dock_edge() >= 0 || ultra) && !strstr(want, "viewAreas"))
+	int has_dock = dock_edge() >= 0;
+	if (session) {
+		pthread_mutex_lock(&g_sess_mu);
+		g_setup_session = session;
+		g_setup_start_ms = mono_ms();
+		g_setup_was_ultra = ultra;
+		g_setup_was_corners = (cm != 0);
+		g_setup_was_vs_dock = (vs || has_dock);
+		pthread_mutex_unlock(&g_sess_mu);
+	}
+	if ((cva || has_dock || ultra) && !strstr(want, "viewAreas"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
 	if (cfeat && !strstr(want, "cornerMasks"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");
 	char *saveptr = NULL;
 	for (char *tok = strtok_r(want, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
-		if (!vs_on() && strcmp(tok, "vehicleStateProtocol") == 0) continue;
+		if (!vs && strcmp(tok, "vehicleStateProtocol") == 0) continue;
 		if (!ultra && (strcmp(tok, "altScreen") == 0 || strcmp(tok, "uiSync") == 0)) continue;
 		long i;
 		for (i = 0; i < off_n && !is_type(at(offered, i), tok); i++) ;
@@ -2263,7 +2391,7 @@ static int ds_wanted(const void *request, struct ds_want *out, int max)
 	if (!str || !get || !count || !at || !num || !rel) return 0;
 	void *ks = str(NULL, "streams", 0x08000100), *kt = str(NULL, "type", 0x08000100),
 	     *ku = str(NULL, "clientTypeUUID", 0x08000100), *kd = str(NULL, "seed", 0x08000100);
-	int found = 0, vs = vs_on(), ultra = ultra_on();
+	int found = 0, vs = vs_effective(), ultra = ultra_effective();
 	const void *streams = ks ? get(request, ks) : NULL;
 	for (long i = 0; streams && kt && ku && kd && i < count(streams) && found < max; i++) {
 		const void *e = at(streams, i), *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
@@ -2616,7 +2744,7 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 				g_session = NULL;
 			}
 			pthread_mutex_unlock(&g_sess_mu);
-			if (*response) enable_features(request, response);
+			if (*response) enable_features(session, request, response);
 			data_stream_setup(session, request, response);
 		} else {
 			static void *last_wired;
@@ -3380,6 +3508,8 @@ static DlySlot *dly_slot_for(void *pcm, double now)
 	return &DLY.slots[idx];
 }
 
+static int pcm_rate_scale_for(void *pcm, unsigned int *s_rate_out, unsigned int *a_rate_out);
+
 EXPORT long snd_pcm_delay(void *pcm, long *delayp)
 {
 	static long (*real)(void *, long *);
@@ -3419,6 +3549,9 @@ EXPORT long snd_pcm_delay(void *pcm, long *delayp)
 		if (!AL.n || v > AL.max) AL.max = v;
 		AL.n++, AL.last = v, AL.mod48 += (v % 48 == 0);
 		pthread_mutex_unlock(&AL.mu);
+		unsigned int s_rate = 0, a_rate = 0;
+		if (!off && pcm_rate_scale_for(pcm, &s_rate, &a_rate))
+			*delayp = (long)(((int64_t)v * (int64_t)s_rate) / (int64_t)a_rate);
 	}
 	return rc;
 }
@@ -4095,12 +4228,16 @@ EXPORT ssize_t recv(int fd, void *buf, size_t n, int flags)
 	}
 	return r;
 }
-/* ---- Mono->Stereo ALSA Upmix for Alert & AltAudio (100/alert + 101/default) & Theme Sync ----
+/* ---- Mono->Stereo ALSA Upmix & Sample-Rate Conversion for Alert/AltAudio (100/alert + 101/default) ----
  * libCarPlayMediaFramework pre-opens mainAlert48k (100/alert -> plug:main_mixer) and alt48k
- * (101/default -> plug:noti_mixer_low) with channels=2 (stereo S16_LE, 4 bytes/frame), while
- * wireless iOS negotiates Opus 48 kHz mono (channels=1, 2 bytes/frame). Without upmixing,
- * DeviceALSA::write hands N mono samples (2*N bytes) to snd_pcm_writei(..., N), which ALSA
- * consumes as N stereo frames (4*N bytes) -> 2x speed "chipmunk" prompts (#2). */
+ * (101/default -> plug:noti_mixer_low) with channels=2, rate=48000 (stereo S16_LE, 4 bytes/frame),
+ * while wireless iOS negotiates Opus mono (channels=1, 2 bytes/frame, 48 kHz or 24/16 kHz).
+ * AudioStream's output thread (0xd356..0xd371) allocates calloc(1, periodFrames * mBytesPerFrame)
+ * (= 2*N bytes for 1ch S16_LE) and calls outputAlsa->write(buf, N). Note that AudioStreamContext
+ * stores inputAlsa at +0x78 (only non-NULL on duplex mic streams) and outputAlsa at +0x80!
+ * Without converting 1ch->2ch (and s_rate->alsa_rate when different) on outputAlsa (+0x80), ALSA
+ * reads 4*N bytes out of a 2*N-byte heap buffer -> 2x speed "chipmunk" prompts + heap OOB read
+ * SIGSEGV (#2). */
 typedef long alsa_sframes_t;
 typedef unsigned long alsa_uframes_t;
 typedef struct _snd_pcm snd_pcm_t;
@@ -4108,36 +4245,85 @@ typedef alsa_sframes_t (*WriteiFn)(snd_pcm_t *, const void *, alsa_uframes_t);
 
 #define MAX_PCM_CH_SLOTS 16
 static pthread_mutex_t g_pcm_ch_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct {
+typedef struct {
 	snd_pcm_t *pcm;
 	unsigned int alsa_ch;
-	int upmix_mono;
-} g_pcm_ch[MAX_PCM_CH_SLOTS];
+	unsigned int alsa_rate;
+	unsigned int stream_ch;
+	unsigned int stream_rate;
+	int active;
+	uint32_t phase_fp;
+	int16_t prev_l, prev_r;
+	int has_prev;
+} PcmConvSlot;
+static PcmConvSlot g_pcm_ch[MAX_PCM_CH_SLOTS];
 
 #define MAX_ASTREAM_SLOTS 12
+static unsigned int g_astream_rr;
 static struct {
 	void *stream;
 	uint32_t rate, channels, bits;
 } g_astream[MAX_ASTREAM_SLOTS];
 
+static int pcm_rate_scale_for(void *pcm, unsigned int *s_rate_out, unsigned int *a_rate_out)
+{
+	if (!pcm || access(NOUPMIX_FLAG, F_OK) == 0) return 0;
+	int ok = 0;
+	pthread_mutex_lock(&g_pcm_ch_mu);
+	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
+		if (g_pcm_ch[i].pcm == (snd_pcm_t *)pcm) {
+			if (g_pcm_ch[i].active && g_pcm_ch[i].stream_rate > 0 &&
+			    g_pcm_ch[i].alsa_rate > 0 && g_pcm_ch[i].stream_rate != g_pcm_ch[i].alsa_rate) {
+				*s_rate_out = g_pcm_ch[i].stream_rate;
+				*a_rate_out = g_pcm_ch[i].alsa_rate;
+				ok = 1;
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_pcm_ch_mu);
+	return ok;
+}
+
+static PcmConvSlot *pcm_slot_get_or_alloc_locked(snd_pcm_t *pcm)
+{
+	int free_i = -1;
+	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
+		if (g_pcm_ch[i].pcm == pcm) return &g_pcm_ch[i];
+		if (free_i < 0 && g_pcm_ch[i].pcm == NULL) free_i = i;
+	}
+	if (free_i >= 0) {
+		memset(&g_pcm_ch[free_i], 0, sizeof g_pcm_ch[free_i]);
+		g_pcm_ch[free_i].pcm = pcm;
+		return &g_pcm_ch[free_i];
+	}
+	return NULL;
+}
+
 static void pcm_ch_record(snd_pcm_t *pcm, unsigned int ch)
 {
 	if (!pcm) return;
 	pthread_mutex_lock(&g_pcm_ch_mu);
-	int free_i = -1;
-	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
-		if (g_pcm_ch[i].pcm == pcm) {
-			g_pcm_ch[i].alsa_ch = ch;
-			g_pcm_ch[i].upmix_mono = 0;
-			pthread_mutex_unlock(&g_pcm_ch_mu);
-			return;
-		}
-		if (free_i < 0 && g_pcm_ch[i].pcm == NULL) free_i = i;
+	PcmConvSlot *s = pcm_slot_get_or_alloc_locked(pcm);
+	if (s) {
+		s->alsa_ch = ch;
+		s->active = 0;
+		s->phase_fp = 0;
+		s->has_prev = 0;
 	}
-	if (free_i >= 0) {
-		g_pcm_ch[free_i].pcm = pcm;
-		g_pcm_ch[free_i].alsa_ch = ch;
-		g_pcm_ch[free_i].upmix_mono = 0;
+	pthread_mutex_unlock(&g_pcm_ch_mu);
+}
+
+static void pcm_rate_record(snd_pcm_t *pcm, unsigned int rate)
+{
+	if (!pcm || rate == 0) return;
+	pthread_mutex_lock(&g_pcm_ch_mu);
+	PcmConvSlot *s = pcm_slot_get_or_alloc_locked(pcm);
+	if (s) {
+		s->alsa_rate = rate;
+		s->active = 0;
+		s->phase_fp = 0;
+		s->has_prev = 0;
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
@@ -4147,28 +4333,44 @@ static void pcm_ch_forget(snd_pcm_t *pcm)
 	if (!pcm) return;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
-		if (g_pcm_ch[i].pcm == pcm) {
-			g_pcm_ch[i].pcm = NULL;
-			g_pcm_ch[i].alsa_ch = 0;
-			g_pcm_ch[i].upmix_mono = 0;
-		}
+		if (g_pcm_ch[i].pcm == pcm)
+			memset(&g_pcm_ch[i], 0, sizeof g_pcm_ch[i]);
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
-static int pcm_needs_upmix(snd_pcm_t *pcm)
+static int pcm_conv_begin(snd_pcm_t *pcm, PcmConvSlot *snap)
 {
-	if (!pcm || disabled()) return 0;
-	int up = 0;
+	if (!pcm || !snap || disabled() || access(NOUPMIX_FLAG, F_OK) == 0) return 0;
+	int active = 0;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
 		if (g_pcm_ch[i].pcm == pcm) {
-			up = g_pcm_ch[i].upmix_mono;
+			if (g_pcm_ch[i].active) {
+				*snap = g_pcm_ch[i];
+				active = 1;
+			}
 			break;
 		}
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
-	return up && access(NOUPMIX_FLAG, F_OK) != 0;
+	return active;
+}
+
+static void pcm_conv_commit(snd_pcm_t *pcm, uint32_t phase_fp, int16_t prev_l, int16_t prev_r, int has_prev)
+{
+	if (!pcm) return;
+	pthread_mutex_lock(&g_pcm_ch_mu);
+	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
+		if (g_pcm_ch[i].pcm == pcm && g_pcm_ch[i].active) {
+			g_pcm_ch[i].phase_fp = phase_fp;
+			g_pcm_ch[i].prev_l = prev_l;
+			g_pcm_ch[i].prev_r = prev_r;
+			g_pcm_ch[i].has_prev = has_prev;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
 EXPORT int snd_pcm_hw_params_set_channels(snd_pcm_t *pcm, void *params, unsigned int val)
@@ -4179,6 +4381,28 @@ EXPORT int snd_pcm_hw_params_set_channels(snd_pcm_t *pcm, void *params, unsigned
 	if (!real) return -38;
 	int r = real(pcm, params, val);
 	if (r == 0) pcm_ch_record(pcm, val);
+	return r;
+}
+
+EXPORT int snd_pcm_hw_params_set_rate(snd_pcm_t *pcm, void *params, unsigned int val, int dir)
+{
+	typedef int (*SetRateFn)(snd_pcm_t *, void *, unsigned int, int);
+	static SetRateFn real;
+	if (!real) real = (SetRateFn)next("snd_pcm_hw_params_set_rate");
+	if (!real) return -38;
+	int r = real(pcm, params, val, dir);
+	if (r == 0) pcm_rate_record(pcm, val);
+	return r;
+}
+
+EXPORT int snd_pcm_hw_params_set_rate_near(snd_pcm_t *pcm, void *params, unsigned int *val, int *dir)
+{
+	typedef int (*SetRateNearFn)(snd_pcm_t *, void *, unsigned int *, int *);
+	static SetRateNearFn real;
+	if (!real) real = (SetRateNearFn)next("snd_pcm_hw_params_set_rate_near");
+	if (!real) return -38;
+	int r = real(pcm, params, val, dir);
+	if (r == 0 && val) pcm_rate_record(pcm, *val);
 	return r;
 }
 
@@ -4199,12 +4423,12 @@ EXPORT void AudioStreamSetFormat(void *stream, const ASBD *fmt)
 	if (real) real(stream, fmt);
 	if (!stream || !fmt) return;
 	pthread_mutex_lock(&g_pcm_ch_mu);
-	int slot = 0, found = -1;
+	int free_i = -1, found = -1;
 	for (int i = 0; i < MAX_ASTREAM_SLOTS; i++) {
 		if (g_astream[i].stream == stream) { found = i; break; }
-		if (g_astream[i].stream == NULL) slot = i;
+		if (free_i < 0 && g_astream[i].stream == NULL) free_i = i;
 	}
-	int idx = found >= 0 ? found : slot;
+	int idx = found >= 0 ? found : (free_i >= 0 ? free_i : (int)((g_astream_rr++) % MAX_ASTREAM_SLOTS));
 	g_astream[idx].stream = stream;
 	g_astream[idx].rate = fmt->rate;
 	g_astream[idx].channels = fmt->channels;
@@ -4225,13 +4449,15 @@ EXPORT int32_t AudioStreamPrepare(void *stream)
 	if (!get_ctx) get_ctx = (GetCtxFn)dlsym(RTLD_DEFAULT, "AudioStreamGetContext");
 	void *ctx = get_ctx ? get_ctx(stream) : NULL;
 	if (!ctx) return st;
-	/* AudioStreamContext layout (verified in libCarPlayMediaFramework.so 260128/260820):
-	 * +0x78 = DeviceALSA *outputAlsa; DeviceALSA +0x08 = snd_pcm_t *pcm (validated in g_pcm_ch). */
-	void *out_alsa = *(void **)((char *)ctx + 0x78);
+	/* AudioStreamContext layout (verified in libCarPlayMediaFramework.so 260128/260820 @ 0xaeee..0xb1c4, 0xca9d):
+	 * +0x78 = DeviceALSA *inputAlsa (capture, only when +0x28 hasInput == 1)
+	 * +0x80 = DeviceALSA *outputAlsa (playback); DeviceALSA +0x08 = snd_pcm_t *mPcmHandle (validated in g_pcm_ch). */
+	void *out_alsa = *(void **)((char *)ctx + 0x80);
 	snd_pcm_t *pcm = out_alsa ? *(snd_pcm_t **)((char *)out_alsa + 0x08) : NULL;
 	if (!pcm) return st;
 	uint32_t s_rate = 0, s_ch = 0, s_bits = 0;
-	int matched_alsa = 0, upmix = 0;
+	unsigned int a_rate = 0, a_ch = 0;
+	int matched_alsa = 0, active = 0;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_ASTREAM_SLOTS; i++) {
 		if (g_astream[i].stream == stream) {
@@ -4244,37 +4470,129 @@ EXPORT int32_t AudioStreamPrepare(void *stream)
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
 		if (g_pcm_ch[i].pcm == pcm) {
 			matched_alsa = 1;
-			upmix = (s_ch == 1 && s_bits == 16 && g_pcm_ch[i].alsa_ch == 2) ? 1 : 0;
-			g_pcm_ch[i].upmix_mono = upmix;
+			a_ch = g_pcm_ch[i].alsa_ch;
+			a_rate = g_pcm_ch[i].alsa_rate;
+			int need_ch = (s_ch == 1 && a_ch == 2);
+			int need_rate = (s_rate > 0 && a_rate > 0 && s_rate != a_rate);
+			active = (s_bits == 16 && (s_ch == 1 || s_ch == 2) &&
+			          (a_ch == 1 || a_ch == 2) && (need_ch || need_rate)) ? 1 : 0;
+			g_pcm_ch[i].stream_ch = s_ch;
+			g_pcm_ch[i].stream_rate = s_rate;
+			g_pcm_ch[i].active = active;
+			g_pcm_ch[i].phase_fp = 0;
+			g_pcm_ch[i].prev_l = 0;
+			g_pcm_ch[i].prev_r = 0;
+			g_pcm_ch[i].has_prev = 0;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
-	if (matched_alsa && upmix) {
-		L("alsa upmix: stream %p (%u Hz 1ch/16-bit) -> 2ch ALSA %p (mono->stereo L+R)", stream, s_rate, pcm);
+	if (matched_alsa && active) {
+		L("alsa upmix/resample: stream %p (%u Hz %uch/16-bit) -> ALSA %p (%u Hz %uch)",
+		  stream, s_rate, s_ch, pcm, a_rate ? a_rate : s_rate, a_ch);
 	}
 	return st;
 }
 
-static alsa_sframes_t write_upmixed_mono_to_stereo(WriteiFn fn, snd_pcm_t *pcm, const void *buf, alsa_uframes_t size)
+static alsa_sframes_t write_all_alsa_frames(WriteiFn fn, snd_pcm_t *pcm, const int16_t *out_buf,
+                                            alsa_uframes_t out_frames, unsigned int alsa_ch)
+{
+	alsa_uframes_t wr = 0;
+	while (wr < out_frames) {
+		alsa_sframes_t r = fn(pcm, out_buf + wr * alsa_ch, out_frames - wr);
+		if (r < 0) return r;
+		if (r == 0) break;
+		wr += (alsa_uframes_t)r;
+	}
+	return (alsa_sframes_t)wr;
+}
+
+static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const void *buf,
+                                          alsa_uframes_t size, const PcmConvSlot *cfg)
 {
 	const int16_t *src = (const int16_t *)buf;
-	int16_t st_buf[1024 * 2];
-	alsa_uframes_t done = 0;
-	while (done < size) {
-		alsa_uframes_t chunk = size - done;
-		if (chunk > 1024) chunk = 1024;
-		for (alsa_uframes_t i = 0; i < chunk; i++) {
-			int16_t s = src[done + i];
-			st_buf[2 * i] = s;
-			st_buf[2 * i + 1] = s;
+	unsigned int s_ch = cfg->stream_ch ? cfg->stream_ch : 1;
+	unsigned int a_ch = cfg->alsa_ch ? cfg->alsa_ch : 2;
+	unsigned int s_rate = cfg->stream_rate;
+	unsigned int a_rate = cfg->alsa_rate;
+
+	/* Fast path: identical sample rate, 1ch -> 2ch mono-to-stereo L+R duplication */
+	if ((s_rate == 0 || a_rate == 0 || s_rate == a_rate) && s_ch == 1 && a_ch == 2) {
+		int16_t st_buf[1024 * 2];
+		alsa_uframes_t done = 0;
+		while (done < size) {
+			alsa_uframes_t chunk = size - done;
+			if (chunk > 1024) chunk = 1024;
+			for (alsa_uframes_t i = 0; i < chunk; i++) {
+				int16_t s = src[done + i];
+				st_buf[2 * i] = s;
+				st_buf[2 * i + 1] = s;
+			}
+			alsa_sframes_t r = fn(pcm, st_buf, chunk);
+			if (r < 0) return done > 0 ? (alsa_sframes_t)done : r;
+			done += (alsa_uframes_t)r;
+			if ((alsa_uframes_t)r < chunk) break;
 		}
-		alsa_sframes_t r = fn(pcm, st_buf, chunk);
-		if (r < 0) return done > 0 ? (alsa_sframes_t)done : r;
-		done += (alsa_uframes_t)r;
-		if ((alsa_uframes_t)r < chunk) break;
+		return (alsa_sframes_t)done;
 	}
-	return (alsa_sframes_t)done;
+
+	/* General path: stateful Q16.16 linear sample-rate conversion (e.g. 24/16 kHz -> 48 kHz) + channel map */
+	uint32_t step_fp = (s_rate > 0 && a_rate > 0)
+		? (uint32_t)(((uint64_t)s_rate << 16) / (uint64_t)a_rate)
+		: 0x10000u;
+	if (step_fp == 0) step_fp = 1;
+	uint32_t phase_fp = cfg->phase_fp;
+	int16_t prev_l = cfg->prev_l, prev_r = cfg->prev_r;
+	int has_prev = cfg->has_prev;
+
+	int16_t out_buf[1024 * 2];
+	alsa_uframes_t out_fill = 0;
+	alsa_uframes_t in_done = 0;
+
+	for (alsa_uframes_t i = 0; i < size; i++) {
+		int16_t cur_l = (s_ch == 2) ? src[2 * i] : src[i];
+		int16_t cur_r = (s_ch == 2) ? src[2 * i + 1] : cur_l;
+		if (!has_prev) {
+			prev_l = cur_l;
+			prev_r = cur_r;
+			has_prev = 1;
+			phase_fp = 0;
+		}
+		while (phase_fp < 0x10000u) {
+			int32_t frac = (int32_t)(phase_fp & 0xFFFFu);
+			int16_t ol = (int16_t)(prev_l + (((int32_t)cur_l - (int32_t)prev_l) * frac >> 16));
+			int16_t or_s = (int16_t)(prev_r + (((int32_t)cur_r - (int32_t)prev_r) * frac >> 16));
+			if (a_ch == 2) {
+				out_buf[2 * out_fill] = ol;
+				out_buf[2 * out_fill + 1] = or_s;
+			} else {
+				out_buf[out_fill] = (int16_t)(((int32_t)ol + (int32_t)or_s) >> 1);
+			}
+			out_fill++;
+			phase_fp += step_fp;
+			if (out_fill == 1024) {
+				alsa_sframes_t wr = write_all_alsa_frames(fn, pcm, out_buf, out_fill, a_ch);
+				out_fill = 0;
+				if (wr < 0) {
+					pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
+					return in_done > 0 ? (alsa_sframes_t)in_done : wr;
+				}
+			}
+		}
+		phase_fp -= 0x10000u;
+		prev_l = cur_l;
+		prev_r = cur_r;
+		in_done++;
+	}
+	if (out_fill > 0) {
+		alsa_sframes_t wr = write_all_alsa_frames(fn, pcm, out_buf, out_fill, a_ch);
+		if (wr < 0) {
+			pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
+			return in_done > 0 ? (alsa_sframes_t)in_done : wr;
+		}
+	}
+	pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
+	return (alsa_sframes_t)in_done;
 }
 
 #if CPAAC_ALSA_WRITE_HOOKS
@@ -4301,8 +4619,9 @@ EXPORT alsa_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buf, alsa_ufram
 	static WriteiFn real;
 	if (!real) real = (WriteiFn)next("snd_pcm_writei");
 	if (!real) return -38; /* -ENOSYS */
-	alsa_sframes_t r = (buf && size > 0 && pcm_needs_upmix(pcm))
-		? write_upmixed_mono_to_stereo(real, pcm, buf, size)
+	PcmConvSlot snap;
+	alsa_sframes_t r = (buf && size > 0 && pcm_conv_begin(pcm, &snap))
+		? write_converted_pcm(real, pcm, buf, size, &snap)
 		: real(pcm, buf, size);
 #if CPAAC_ALSA_WRITE_HOOKS
 	alsa_note(r, size, pcm);
@@ -4315,8 +4634,9 @@ EXPORT alsa_sframes_t snd_pcm_mmap_writei(snd_pcm_t *pcm, const void *buf, alsa_
 	static WriteiFn real;
 	if (!real) real = (WriteiFn)next("snd_pcm_mmap_writei");
 	if (!real) return snd_pcm_writei(pcm, buf, size);
-	alsa_sframes_t r = (buf && size > 0 && pcm_needs_upmix(pcm))
-		? write_upmixed_mono_to_stereo(real, pcm, buf, size)
+	PcmConvSlot snap;
+	alsa_sframes_t r = (buf && size > 0 && pcm_conv_begin(pcm, &snap))
+		? write_converted_pcm(real, pcm, buf, size, &snap)
 		: real(pcm, buf, size);
 #if CPAAC_ALSA_WRITE_HOOKS
 	alsa_note(r, size, pcm);
@@ -4469,11 +4789,48 @@ static void *cp_ctrl_thread(void *arg)
 	return NULL;
 }
 
+static void snapshot_prev_log_on_restart(void)
+{
+	/* Never call fstat() on Gen5W_L glibc 2.25; use lseek(fd, 0, SEEK_END). */
+	int sfd = open(LOG_FILE, O_RDONLY | O_CLOEXEC);
+	if (sfd < 0) return;
+	off_t sz = lseek(sfd, 0, SEEK_END);
+	if (sz <= 0) {
+		close(sfd);
+		return;
+	}
+	const off_t keep = 262144;
+	off_t start = sz > keep ? (sz - keep) : 0;
+	if (lseek(sfd, start, SEEK_SET) < 0) {
+		close(sfd);
+		return;
+	}
+	int dfd = open(PREV_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (dfd >= 0) {
+		char buf[4096];
+		for (;;) {
+			ssize_t r = read(sfd, buf, sizeof buf);
+			if (r > 0) {
+				(void)!write(dfd, buf, (size_t)r);
+				continue;
+			}
+			if (r < 0 && errno == EINTR) continue;
+			break;
+		}
+		close(dfd);
+	}
+	close(sfd);
+}
+
 __attribute__((constructor)) static void hello(void)
 {
 	char exe[256] = "";
 	ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
 	if (n > 0) exe[n] = 0;
+	static const char app_suffix[] = "/AppProjection";
+	size_t elen = strlen(exe), slen = sizeof app_suffix - 1;
+	int is_app_proj = (elen >= slen && strcmp(exe + elen - slen, app_suffix) == 0);
+	if (is_app_proj) snapshot_prev_log_on_restart();
 	L("cpaac loaded into pid %d (%s)%s", (int)getpid(), exe,
 	  access(OFF_FLAG, F_OK) == 0 ? " - DISABLED by " OFF_FLAG
 	                              : (is_aa_only_mode() ? " - CarPlay hooks off (mode=aa)" : ""));
@@ -4489,9 +4846,7 @@ __attribute__((constructor)) static void hello(void)
 				L("tunnel: notified bridge of fresh AppProjection start (pid %d)", (int)getpid());
 			close(fd);
 		}
-		static const char suffix[] = "/AppProjection";
-		size_t elen = strlen(exe), slen = sizeof suffix - 1;
-		if (elen >= slen && strcmp(exe + elen - slen, suffix) == 0) {
+		if (is_app_proj) {
 			pthread_t tid;
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);

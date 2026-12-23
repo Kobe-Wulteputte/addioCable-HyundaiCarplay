@@ -384,13 +384,17 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/wme_apsd/scansuppress/chanim_stats/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
 		wl -i wlan0 chanim_mode 2>&1 || true
 		wl -i wlan0 bw_cap 5g 2>&1 || true
 		wl -i wlan0 vhtmode 2>&1 || true
+		wl -i wlan0 mpc 2>&1 || true
+		wl -i wlan0 wme_apsd 2>&1 || true
+		wl -i wlan0 scansuppress 2>&1 || true
+		wl -i wlan0 chanim_stats 2>&1 | head -n 6 || true
 		wl -i wlan0 assoclist 2>&1 || true
 	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
 		echo "-- iap2bt wlcmd --"
@@ -438,6 +442,8 @@ redact_file "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
 redact_file "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
 redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
+redact_file "/tmp/flight_watch/telemetry.tsv" "$STAGE/logs/flight-telemetry.tsv" 65536
+redact_file "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.log" 65536
 # The last three boots (rotate_boot_history) - a collect stick on a single-port car replaces the
 # adapter, so the boot worth reading is usually an earlier one - and the saved AP and bridge
 # config those boots reuse, with the passphrase blanked.
@@ -453,8 +459,14 @@ for _cf in "$RW_OM/iap2/boot-ap.conf" "$RW_OM/iap2/boot.conf"; do
 done
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
+redact_file "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
 redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
 redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
+for _btf in aprojection_backtrace.txt AppManager_deregister.txt AppManager_backtrace.txt; do
+	if [ -f "$LOG_DATA/backtrace/$_btf" ]; then
+		tail -c 65536 "$LOG_DATA/backtrace/$_btf" 2>/dev/null | tr -cd '\11\12\15\40-\176' | redact_stream > "$STAGE/logs/$_btf"
+	fi
+done
 if [ -f "$RUN_DIR/iap2-chanmon.log" ]; then
 	redact_file "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
 elif [ -f "$RW_OM/iap2-chanmon.log" ]; then
@@ -497,12 +509,18 @@ fi
 	echo "== Backtraces & Ramoops =="
 	ls -lt "$LOG_DATA/backtrace" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/backtrace"
 	ls -lt "$LOG_DATA/ramoops" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/ramoops"
-	_newest_bt=$(ls -t "$LOG_DATA/backtrace"/* 2>/dev/null | head -n 1)
-	if [ -n "$_newest_bt" ] && [ -f "$_newest_bt" ]; then
-		echo "-- newest backtrace ($_newest_bt, last 8 KB) --"
-		tail -c 8192 "$_newest_bt" 2>/dev/null | tr -cd '\11\12\15\40-\176'
+	for _bt in $(ls -t "$LOG_DATA/backtrace"/*backtrace* 2>/dev/null | head -n 6); do
+		[ -f "$_bt" ] || continue
+		echo "-- backtrace ($_bt, last 16 KB) --"
+		tail -c 16384 "$_bt" 2>/dev/null | tr -cd '\11\12\15\40-\176'
 		echo ""
-	fi
+	done
+	for _am in "$LOG_DATA/backtrace/AppManager_deregister.txt" "$LOG_DATA/backtrace/AppManager_info.txt"; do
+		[ -f "$_am" ] || continue
+		echo "-- AppManager ($_am, last 8 KB) --"
+		tail -c 8192 "$_am" 2>/dev/null | tr -cd '\11\12\15\40-\176'
+		echo ""
+	done
 	echo "== dmesg (last 300 lines) =="
 	dmesg 2>/dev/null | tail -n 300 || echo "dmesg unavailable"
 } | redact_stream > "$STAGE/logs/kernel-and-crashes.txt"
@@ -536,12 +554,15 @@ EOF
 	append_section "iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 40960
 	append_section "iap2-usb-watch.log" "$STAGE/logs/iap2-usb-watch.log" 16384
 	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
+	append_section "cpaac-prev.log (pre-restart tail)" "$STAGE/logs/cpaac-prev.log" 32768
 	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
 	append_section "iap2vs.log (CarPlay Ultra)" "$STAGE/logs/iap2vs.log" 40960
 	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768
 	for _af in iap2-ap.log iap2-wpa5.log iap2-dhcp.log; do
 		append_section "$_af" "$STAGE/logs/$_af" 24576
 	done
+	append_section "flight-recorder.log" "$STAGE/logs/flight-recorder.log" 32768
+	append_section "flight-telemetry.tsv (tail)" "$STAGE/logs/flight-telemetry.tsv" 16384
 	append_section "dlt-projection-bt-wifi.txt" "$STAGE/logs/dlt-projection-bt-wifi.txt" 49152
 	append_section "dlt-cluster-tbt-can.txt" "$STAGE/logs/dlt-cluster-tbt-can.txt" 32768
 	append_section "kernel-and-crashes.txt" "$STAGE/logs/kernel-and-crashes.txt" 40960
@@ -621,12 +642,61 @@ show_popup() {
 	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
 	export DBUS_SESSION_BUS_ADDRESS
 
+	_lang="en"
+	if [ -f "$RW_OM/iap2/lang.conf" ]; then
+		_l=$(sed -n 's/^[[:space:]]*\(LANG=\)*\([a-zA-Z]*\).*/\2/p' "$RW_OM/iap2/lang.conf" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	elif [ -f /rw_data/ioniqapp/settings.conf ]; then
+		_l=$(sed -n 's/^LANG=\([a-zA-Z]*\).*/\1/p' /rw_data/ioniqapp/settings.conf 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	fi
+
 	if [ -s "$USB/ioniqApp-bugreport.txt" ]; then
-		_T="addioCable + IONIQ Tools - Logs Ready"
-		_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+		case "$_lang" in
+			de*)
+				_T="addioCable + IONIQ Tools - Logs bereit"
+				_B="Beide Diagnoseberichte auf USB gespeichert (Passwoerter & private Daten entfernt). USB-Stick kann abgezogen werden."
+				;;
+			fr*)
+				_T="addioCable + IONIQ Tools - Logs prêts"
+				_B="Les deux rapports ont été enregistrés sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable + IONIQ Tools - Log pronti"
+				_B="Entrambi i report diagnostici salvati su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			sv*)
+				_T="addioCable + IONIQ Tools - Loggar klara"
+				_B="Båda diagnosrapporterna sparade på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet."
+				;;
+			*)
+				_T="addioCable + IONIQ Tools - Logs Ready"
+				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+				;;
+		esac
 	else
-		_T="addioCable - Logs Ready"
-		_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+		case "$_lang" in
+			de*)
+				_T="addioCable - Logs bereit"
+				_B="Diagnosebericht auf USB gespeichert (Passwoerter & private Daten entfernt). Sie koennen den USB-Stick jetzt abziehen."
+				;;
+			fr*)
+				_T="addioCable - Logs prêts"
+				_B="Rapport de diagnostic enregistré sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable - Log pronti"
+				_B="Report diagnostico salvato su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			sv*)
+				_T="addioCable - Loggar klara"
+				_B="Diagnosrapport sparad på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet nu."
+				;;
+			*)
+				_T="addioCable - Logs Ready"
+				_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+				;;
+		esac
 	fi
 	_MS=10000
 	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }

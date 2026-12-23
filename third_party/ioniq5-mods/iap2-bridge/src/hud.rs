@@ -532,22 +532,119 @@ const M_PER_MILE: f64 = 1609.344;
 const M_PER_YARD: f64 = 0.9144;
 /// below this (~0.2 mi) an imperial distance with no explicit phone unit is shown in yards
 const YARDS_BELOW_M: u32 = 322;
+/// above this (~995 yd) yards would reach 4 digits (>= 1000, which blanks the Gen3 HUD), so switch to miles
+const YARDS_MAX_M: u32 = 910;
 
-/// iAP2/LIVI NavigationDistanceUnit: 1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards.
-fn unit_is_imperial(u: Option<u8>) -> Option<bool> {
-    match u {
-        Some(4) | Some(5) | Some(6) | Some(7) => Some(true),
-        Some(1) | Some(2) | Some(3) => Some(false),
-        _ => None,
+/// Normalized distance unit reported by the phone, unifying Apple's 0-based iAP2
+/// `RouteGuidanceDisplayUnits` (`0=km, 1=miles, 2=m, 3=yards, 4=feet`) and Android Auto's
+/// 1-based `NavigationDistanceUnit` (`1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PhoneUnit {
+    Meters,
+    Km,
+    Miles,
+    Yards,
+}
+
+impl PhoneUnit {
+    fn is_imperial(self) -> bool {
+        matches!(self, PhoneUnit::Miles | PhoneUnit::Yards)
+    }
+
+    /// Parse unit suffix (or display/metre ratio fallback) from iAP2 `*_display` strings such as
+    /// `"200\u{00a0}yd"`, `"0.5 mi"`, `"500 ft"`, `"90\u{00a0}m"`, `"1.2 km"`, or `"1.0"` at `1609 m`.
+    fn from_display_str(display: &str, dist_m: Option<u32>) -> Option<PhoneUnit> {
+        let s = display.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        let alpha_tail: String = s
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        match alpha_tail.as_str() {
+            "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => {
+                return Some(PhoneUnit::Km);
+            }
+            "mi" | "mile" | "miles" => return Some(PhoneUnit::Miles),
+            "yd" | "yds" | "yard" | "yards" | "ft" | "feet" => return Some(PhoneUnit::Yards),
+            "m" | "meter" | "meters" | "metre" | "metres" => return Some(PhoneUnit::Meters),
+            _ => {}
+        }
+        if alpha_tail.is_empty() {
+            if let Some(dm) = dist_m.filter(|&d| d >= 600) {
+                let num_s = s.replace(',', ".");
+                if let Ok(val) = num_s.parse::<f64>() {
+                    if val > 0.2 {
+                        let ratio = (dm as f64) / val;
+                        if (1350.0..=1900.0).contains(&ratio) {
+                            return Some(PhoneUnit::Miles);
+                        } else if (850.0..=1150.0).contains(&ratio) {
+                            return Some(PhoneUnit::Km);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Apple iAP2 `RouteGuidanceUpdate` (`0x5201` params `9` & `12`) / `0x5202` param `7`:
+    /// `0 = km`, `1 = miles`, `2 = m` (verified in LIVI `events.rs` `350 m -> "350", units=2`),
+    /// `3 = yards`, `4 = feet` (both small imperial units render as `Sub::Yards` on Hyundai clusters).
+    fn from_iap2(u: Option<u8>, display: Option<&str>, dist_m: Option<u32>) -> Option<PhoneUnit> {
+        if let Some(from_str) = display.and_then(|d| Self::from_display_str(d, dist_m)) {
+            // Explicit text suffix ("yd", "mi", "ft", "km", "m") always wins when present.
+            if display.is_some_and(|d| d.chars().any(|c| c.is_ascii_alphabetic())) {
+                return Some(from_str);
+            }
+            if u.is_none() || u.is_some_and(|v| v > 4) {
+                return Some(from_str);
+            }
+        }
+        match u {
+            Some(0) => Some(PhoneUnit::Km),
+            Some(1) => Some(PhoneUnit::Miles),
+            Some(2) => Some(PhoneUnit::Meters),
+            Some(3) | Some(4) => Some(PhoneUnit::Yards),
+            _ => None,
+        }
+    }
+
+    /// Android Auto `NavigationDistanceUnit` (`livi-aa-proto/proto/navigation.proto`):
+    /// `1 = METERS`, `2/3 = KILOMETERS`, `4/5 = MILES`, `6 = FEET`, `7 = YARDS`.
+    fn from_aa(u: i32) -> Option<PhoneUnit> {
+        match u {
+            1 => Some(PhoneUnit::Meters),
+            2 | 3 => Some(PhoneUnit::Km),
+            4 | 5 => Some(PhoneUnit::Miles),
+            6 | 7 => Some(PhoneUnit::Yards),
+            _ => None,
+        }
+    }
+}
+
+/// Quantize small-unit distances (metres or yards) to match OEM Hyundai `AppNavi` steps
+/// (`290, 280, ..., 20, 10, 5, 0`), avoiding distracting 1 m / 1 yd ticks and excess UART traffic.
+fn quantize_small(v: u32) -> u32 {
+    match v {
+        0..=2 => 0,
+        3..=7 => 5,
+        _ => ((v + 5) / 10) * 10,
     }
 }
 
 /// Pick the sub-unit for one distance given the resolved system and the phone's own unit (if any).
-fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<u8>) -> Sub {
+fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<PhoneUnit>) -> Sub {
     if imperial {
         match phone_unit {
-            Some(4) | Some(5) => Sub::Miles,
-            Some(6) | Some(7) => Sub::Yards,
+            Some(PhoneUnit::Miles) => Sub::Miles,
+            Some(PhoneUnit::Yards) if dist_m < YARDS_MAX_M => Sub::Yards,
+            Some(PhoneUnit::Yards) => Sub::Miles,
             _ => {
                 if dist_m < YARDS_BELOW_M {
                     Sub::Yards
@@ -572,13 +669,13 @@ fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<u8>) -> Sub {
 /// Encode a distance (metres) in the given sub-unit: (unit nibble, value for the LE field, tenths).
 fn enc(dist_m: u32, sub: Sub) -> (u8, u16, u8) {
     match sub {
-        Sub::Meters => (0, dist_m.min(0xFFFE) as u16, 0),
+        // Gen3 HUD blanks if unit nibble 0 (metres) or 4 (yards) receives >= 1000; cap at 990.
+        Sub::Meters => (0, quantize_small(dist_m).min(990) as u16, 0),
         Sub::Km => (1, (dist_m / 1000).min(0xFFFE) as u16, ((dist_m % 1000) / 100) as u8),
-        Sub::Yards => (
-            4,
-            ((dist_m as f64 / M_PER_YARD).round() as u32).min(0xFFFE) as u16,
-            0,
-        ),
+        Sub::Yards => {
+            let yds = (dist_m as f64 / M_PER_YARD).round() as u32;
+            (4, quantize_small(yds).min(990) as u16, 0)
+        }
         Sub::Miles => {
             let tenths = (dist_m as f64 / (M_PER_MILE / 10.0)).round() as u32;
             (2, (tenths / 10).min(0xFFFE) as u16, (tenths % 10) as u8)
@@ -615,8 +712,8 @@ struct Route {
     current: Vec<u16>,
     dist_to_maneuver: Option<u32>,
     dist_remaining: Option<u32>,
-    dist_to_maneuver_units: Option<u8>,
-    dist_remaining_units: Option<u8>,
+    dist_to_maneuver_units: Option<PhoneUnit>,
+    dist_remaining_units: Option<PhoneUnit>,
     time_remaining: Option<u64>,
     road: Option<String>,
     dest: Option<String>,
@@ -1019,8 +1116,14 @@ impl Hud {
             }
         }
         r.dist_to_maneuver = m.distance_to_maneuver.or(r.dist_to_maneuver);
-        r.dist_to_maneuver_units = m.distance_to_maneuver_units.or(r.dist_to_maneuver_units);
-        r.dist_remaining_units = m.distance_remaining_units.or(r.dist_remaining_units);
+        if m.distance_to_maneuver_units.is_some() || m.distance_to_maneuver_display.is_some() {
+            r.dist_to_maneuver_units = PhoneUnit::from_iap2(
+                m.distance_to_maneuver_units,
+                m.distance_to_maneuver_display.as_deref(),
+                r.dist_to_maneuver,
+            )
+            .or(r.dist_to_maneuver_units);
+        }
         let next_primary = r.primary_and_list_base(r.state == Some(2)).0;
         if prev_primary != next_primary {
             r.near = false;
@@ -1031,6 +1134,14 @@ impl Hud {
             r.near = false;
         }
         r.dist_remaining = m.distance_remaining.or(r.dist_remaining);
+        if m.distance_remaining_units.is_some() || m.distance_remaining_display.is_some() {
+            r.dist_remaining_units = PhoneUnit::from_iap2(
+                m.distance_remaining_units,
+                m.distance_remaining_display.as_deref(),
+                r.dist_remaining,
+            )
+            .or(r.dist_remaining_units);
+        }
         r.time_remaining = m.time_remaining.or(r.time_remaining);
         r.road = m.current_road_name.or(r.road.take());
         r.dest = m.destination_name.or(r.dest.take());
@@ -1045,9 +1156,10 @@ impl Hud {
                 r.dist_to_maneuver.is_some(),
             )
         {
-            log!("hud: guidance state {:?} maneuver state {:?} current {:?} to it {:?} m, remaining {:?} m / {:?} s, \
+            log!("hud: guidance state {:?} maneuver state {:?} current {:?} to it {:?} m ({:?}), remaining {:?} m ({:?}) / {:?} s, \
                   eta {:?}, road {:?}, destination {:?}, lanes #{:?} shown {}", r.state, m.maneuver_state, r.current,
-                 r.dist_to_maneuver, r.dist_remaining, r.time_remaining, m.eta, r.road, r.dest, r.lane_index, r.lanes_shown);
+                 r.dist_to_maneuver, r.dist_to_maneuver_units, r.dist_remaining, r.dist_remaining_units, r.time_remaining,
+                 m.eta, r.road, r.dest, r.lane_index, r.lanes_shown);
         }
         self.last_rx = Some(Instant::now());
         match r.state {
@@ -1294,7 +1406,7 @@ impl Hud {
         };
 
         self.route.dist_to_maneuver = Some(d_m);
-        self.route.dist_to_maneuver_units = (1..=7).contains(&unit).then_some(unit as u8);
+        self.route.dist_to_maneuver_units = PhoneUnit::from_aa(unit);
         self.route.near = if self.route.near { d_m <= NEAR_EXIT_M } else { d_m <= NEAR_M };
 
         let is_dest = self
@@ -1452,24 +1564,28 @@ impl Hud {
 
         match self.profile {
             Profile::Gen3 => {
-                // Resolve the unit system once for the whole route. Auto follows the phone's iAP2
-                // route-guidance units; if the phone sent none, Auto stays metric (stock behaviour).
+                // Resolve the unit system once for the whole route. Auto follows the phone's
+                // CarPlay iAP2 / Android Auto route-guidance units first, then falls back to the
+                // car's live cluster distance-unit setting from CAN 0x226 / 0x0882_2501, else metric.
                 let imp = match self.units {
                     Units::Metric => false,
                     Units::Imperial => true,
-                    Units::Auto => unit_is_imperial(r.dist_to_maneuver_units.or(r.dist_remaining_units))
+                    Units::Auto => r
+                        .dist_to_maneuver_units
+                        .or(r.dist_remaining_units)
+                        .map(PhoneUnit::is_imperial)
+                        .or_else(crate::ev::cluster_imperial)
                         .unwrap_or(false),
                 };
-                let d = le(dist);
+                let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
+                let v = le(val as u32);
                 f.can.push((0x4CC, if near {
-                    [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0, 0]
+                    [lk.mode, 0, 0, lk.arrow, v[0], v[1], nb, t << 4]
                 } else {
-                    let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
-                    let v = le(val as u32);
                     [lk.code, 0, 0, 0xFF, v[0], v[1], 0xF0 | nb, t << 4]
                 }));
                 // (unit nibble, tenths, LE value) for the 0x63E / 0x641 list entries
-                let list_entry = |m_opt: Option<u32>, unit: Option<u8>| -> (u8, u8, [u8; 2]) {
+                let list_entry = |m_opt: Option<u32>, unit: Option<PhoneUnit>| -> (u8, u8, [u8; 2]) {
                     match m_opt {
                         None => (0x0F, 0x0F, [0xFF, 0xFF]),
                         Some(v) => {
@@ -1489,10 +1605,11 @@ impl Hud {
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 // the built-in nav sends no metres in 0x640 for a roundabout: `ff ff ff 00 ff ff ff <bar>`
+                let d_q = le(quantize_small(dist).min(990));
                 f.can.push((0x640, if is_roundabout_code(lk.code) {
                     [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar(dist, near)]
                 } else {
-                    [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                    [d_q[0], d_q[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
                 }));
                 f.can.push((0x4E8, match r.dist_remaining {
                     Some(rem_m) => {
@@ -1520,11 +1637,12 @@ impl Hud {
                 // - far >= 1000 m:   [code, 0, 0, 0xFF, km_hi, km_lo, 0x1F, 0xF0 | tenth]
                 let bar_pct = if arrived || lk.mode == 0x71 { 0 } else { bar(dist, near) };
                 let bar_lvl = bar_pct / 10;
+                let dist_q = quantize_small(dist).min(990);
                 f.can.push((0x115, if near {
-                    let d = be(dist);
+                    let d = be(dist_q);
                     [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0x00, bar_lvl << 4]
                 } else if dist < 1000 {
-                    let d = be(dist);
+                    let d = be(dist_q);
                     [lk.code, 0, 0, 0xFF, d[0], d[1], 0x0F, 0xF0]
                 } else {
                     let km = be((dist / 1000).min(999));
@@ -1536,7 +1654,7 @@ impl Hud {
                 // 0x1E7 HU_CLU_PE_13: [unit<<4|tenth, HH, MM, 00, dist_hi, dist_lo, 09, 00] (BE)
                 if eh < 24 && em < 60 {
                     f.can.push((0x1E7, if rem < 1000 {
-                        let x = be(rem);
+                        let x = be(quantize_small(rem).min(990));
                         [0x00, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
                     } else {
                         let x = be((rem / 1000).min(9999));
@@ -1552,7 +1670,7 @@ impl Hud {
                 // u = 0 m / 1 km, t = tenth of a km; a missing item is F nibbles / FF FF. Items 2/3
                 // are the next maneuvers, only when the phone gives their distance.
                 let list_dist = |m: u32| -> (u8, u8, [u8; 2]) {
-                    if m < 1000 { (0, 0, be(m.min(9999))) } else { (1, ((m % 1000) / 100) as u8, be((m / 1000).min(999))) }
+                    if m < 1000 { (0, 0, be(quantize_small(m).min(990))) } else { (1, ((m % 1000) / 100) as u8, be((m / 1000).min(999))) }
                 };
                 let next = |k: u16| list_base.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
                 let items: Vec<(u8, u32)> = if arrived {
@@ -1879,25 +1997,109 @@ mod tests {
 
     #[test]
     fn sub_for_follows_phone_and_magnitude() {
-        // phone unit wins
-        assert_eq!(sub_for(300, true, Some(7)), Sub::Yards);
-        assert_eq!(sub_for(50, true, Some(4)), Sub::Miles);
+        // phone unit wins (unless yards would reach >= 1000 4-digit HUD blank threshold)
+        assert_eq!(sub_for(300, true, Some(PhoneUnit::Yards)), Sub::Yards);
+        assert_eq!(sub_for(950, true, Some(PhoneUnit::Yards)), Sub::Miles);
+        assert_eq!(sub_for(50, true, Some(PhoneUnit::Miles)), Sub::Miles);
         // imperial, no phone unit: magnitude switch at ~0.2 mi
         assert_eq!(sub_for(247, true, None), Sub::Yards);
         assert_eq!(sub_for(1931, true, None), Sub::Miles);
         // metric
         assert_eq!(sub_for(500, false, None), Sub::Meters);
         assert_eq!(sub_for(1500, false, None), Sub::Km);
-        // metric with the phone's km unit on approach: metres below 1 km, as the built-in nav
-        assert_eq!(sub_for(585, false, Some(2)), Sub::Meters);
-        assert_eq!(sub_for(999, false, Some(3)), Sub::Meters);
-        assert_eq!(sub_for(1000, false, Some(2)), Sub::Km);
-        assert_eq!(sub_for(1500, false, Some(1)), Sub::Km);
-        // iAP2/LIVI unit classification
-        assert_eq!(unit_is_imperial(Some(7)), Some(true));
-        assert_eq!(unit_is_imperial(Some(4)), Some(true));
-        assert_eq!(unit_is_imperial(Some(2)), Some(false));
-        assert_eq!(unit_is_imperial(None), None);
+        // metric with the phone's km unit on approach: metres below 1 km (capped at 990), as the built-in nav
+        assert_eq!(sub_for(585, false, Some(PhoneUnit::Km)), Sub::Meters);
+        assert_eq!(sub_for(999, false, Some(PhoneUnit::Km)), Sub::Meters);
+        assert_eq!(enc(996, Sub::Meters), (0, 990, 0));
+        assert_eq!(sub_for(1000, false, Some(PhoneUnit::Km)), Sub::Km);
+        assert_eq!(sub_for(1500, false, Some(PhoneUnit::Meters)), Sub::Km);
+
+        // Apple iAP2 RouteGuidanceDisplayUnits (0=km, 1=miles, 2=m, 3=yards, 4=feet) vs AA (1..=7)
+        assert_eq!(PhoneUnit::from_iap2(Some(0), None, None), Some(PhoneUnit::Km));
+        assert_eq!(PhoneUnit::from_iap2(Some(1), None, None), Some(PhoneUnit::Miles));
+        assert_eq!(PhoneUnit::from_iap2(Some(2), Some("350"), Some(350)), Some(PhoneUnit::Meters));
+        assert_eq!(PhoneUnit::from_iap2(Some(3), None, None), Some(PhoneUnit::Yards));
+        assert_eq!(PhoneUnit::from_iap2(Some(4), None, None), Some(PhoneUnit::Yards));
+        assert_eq!(PhoneUnit::from_iap2(None, Some("200\u{00a0}yd"), Some(183)), Some(PhoneUnit::Yards));
+        assert_eq!(PhoneUnit::from_iap2(None, Some("0.5 mi"), Some(805)), Some(PhoneUnit::Miles));
+        assert_eq!(PhoneUnit::from_iap2(None, Some("1.0"), Some(1609)), Some(PhoneUnit::Miles));
+        assert_eq!(PhoneUnit::from_aa(7).map(PhoneUnit::is_imperial), Some(true));
+        assert_eq!(PhoneUnit::from_aa(4).map(PhoneUnit::is_imperial), Some(true));
+        assert_eq!(PhoneUnit::from_aa(2).map(PhoneUnit::is_imperial), Some(false));
+        assert_eq!(PhoneUnit::from_aa(0), None);
+    }
+
+    #[test]
+    fn uk_and_us_carplay_imperial_units_and_appnavi_10_step_rounding() {
+        // Reproduces Issue #39 (UK 2023 IONIQ 5 EU 260128, iPhone 15 Pro Max):
+        // iOS CarPlay sends iAP2 RouteGuidanceDisplayUnits `1` (Miles) and `3` (Yards),
+        // which previously hit Android Auto's `1..=3 => Metric` branch, AND unrounded distances
+        // ticked down 1 m at a time, AND near-mode 0x4CC hardcoded unit byte 0 (metres).
+        assert_eq!(quantize_small(0), 0);
+        assert_eq!(quantize_small(2), 0);
+        assert_eq!(quantize_small(3), 5);
+        assert_eq!(quantize_small(5), 5);
+        assert_eq!(quantize_small(7), 5);
+        assert_eq!(quantize_small(8), 10);
+        assert_eq!(quantize_small(103), 100);
+        assert_eq!(quantize_small(247), 250);
+
+        let mut h = hud();
+        h.on_frame(&RouteGuidanceManeuverUpdate {
+            display_component_id: Some(0),
+            index: Some(0),
+            description: None,
+            maneuver_type: Some(2), // right turn
+            after_maneuver_road_name: Some("High St".into()),
+            distance_between: None,
+            distance_between_display: None,
+            distance_between_units: None,
+            driving_side: Some(1),
+            junction_type: None,
+            junction_element_angles: Vec::new(),
+            exit_angle: None,
+            linked_lane_guidance: None,
+            exit_info: None,
+        }.encode());
+
+        // 1. Far approach in UK CarPlay: 805 m (0.5 mi, iAP2 units=1 Miles), 1931 m remaining (1.2 mi, units=1)
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.current_maneuver_list = Some(0u16.to_be_bytes().to_vec());
+        u.distance_to_maneuver = Some(805);
+        u.distance_to_maneuver_display = Some("0.5".into());
+        u.distance_to_maneuver_units = Some(1); // iAP2 Miles!
+        u.distance_remaining = Some(1931);
+        u.distance_remaining_display = Some("1.2".into());
+        u.distance_remaining_units = Some(1); // iAP2 Miles!
+        u.time_remaining = Some(180);
+        h.tz_min = 0;
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        // 0x4CC far: 0.5 mi -> whole 0, unit nibble 2 (0xF2), tenths 5 (0x50)
+        assert_eq!(f.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0x00, 0x00, 0xF2, 0x50]));
+        // 0x63E HUD: 0.5 mi -> byte0 = (5 << 4) | 2 = 0x52, val = 0
+        assert_eq!(f.can[1], (0x63E, [0x52, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
+        // 0x4E8 destination: 1.2 mi -> byte0 = 0x22, val = 1, byte6 = 0x50 (imperial)
+        assert_eq!(f.can[3], (0x4E8, [0x22, 17, 15, 0xFF, 0x01, 0x00, 0x50, 0x00]));
+
+        // 2. Near approach in UK CarPlay: 153 m = 167.3 yd -> rounded to 170 yd (0x00AA), iAP2 units=3 (Yards)!
+        //    Both 0x4CC (cluster near arrow) and 0x63E (HUD) must show 170 yd (unit nibble 4), NOT 153 m!
+        u.distance_to_maneuver = Some(153);
+        u.distance_to_maneuver_display = Some("170".into());
+        u.distance_to_maneuver_units = Some(3); // iAP2 Yards!
+        u.distance_remaining = Some(247); // 270 yd
+        u.distance_remaining_units = Some(3);
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x0D, 0, 0, 0x0C, 170, 0x00, 0x04, 0x00]));
+        assert_eq!(f.can[1], (0x63E, [0x04, 0xFF, 170, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[3], (0x4E8, [0x04, 17, 15, 0x0C, 0x0E, 0x01, 0x50, 0x00]));
+
+        // 3. 1 m GPS jitter (153 m -> 152 m = 166.2 yd -> still 170 yd!) produces identical frames (no ticking)
+        let prev_frames = f.clone();
+        u.distance_to_maneuver = Some(152);
+        h.on_frame(&u.encode());
+        assert_eq!(h.frames().unwrap().can, prev_frames.can);
     }
 
     fn unhex(s: &str) -> Vec<u8> {
@@ -2079,7 +2281,7 @@ mod tests {
         let f = h.frames().unwrap();
         // right turn now, then the roundabout (0x63) 150 m later, then the right turn
         assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0x43, 0x63, 0x43]));
-        assert_eq!(f.can[1], (0x63E, [0x00, 0x00, 0xC8, 0x02, 0x96, 0x00, 0x01, 0x00])); // 712 m, 150 m, 1 km
+        assert_eq!(f.can[1], (0x63E, [0x00, 0x00, 0xC6, 0x02, 0x96, 0x00, 0x01, 0x00])); // 712 -> 710 m, 150 m, 1 km
     }
 
     #[test]
@@ -2128,13 +2330,13 @@ mod tests {
             u.encode()
         };
 
-        // Gen3 LHT near roundabout (103 m): 0x4CC uses 0x21 (clockwise 3D roundabout), list sends [0xC0, 0xC3]
+        // Gen3 LHT near roundabout (103 m -> quantized 100 m): 0x4CC uses 0x21 (clockwise 3D roundabout), list sends [0xC0, 0xC3]
         let mut h3 = hud();
         h3.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h3.on_frame(&rb_man(1, 28, Some(1), Some(90), "Next Rd").encode());
         h3.on_frame(&upd_near(0, 103));
         let f3 = h3.frames().unwrap();
-        assert_eq!(f3.can[0], (0x4CC, [0x21, 0, 0, 0x00, 0x67, 0x00, 0x00, 0x00]));
+        assert_eq!(f3.can[0], (0x4CC, [0x21, 0, 0, 0x00, 0x64, 0x00, 0x00, 0x00]));
         assert_eq!(f3.can[2].1[7], 30);
         assert_eq!(f3.list, Some(text_list(&[0xC0, 0xC3], "The Broadway")));
 
@@ -2153,13 +2355,13 @@ mod tests {
         assert_eq!(fr.can[0], (0x4CC, [0x20, 0, 0, 0x0C, 0x90, 0x01, 0x00, 0x00]));
         assert_eq!(fr.can[2], (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x5A]));
 
-        // Classic 2D near roundabout (103 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
+        // Classic 2D near roundabout (103 m -> quantized 100 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
         let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
         h2.now_utc = || 12 * 3600;
         h2.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h2.on_frame(&upd_near(0, 103));
         let f2 = h2.frames().unwrap();
-        assert_eq!(f2.can[0], (0x115, [0x21, 0, 0, 0x00, 0x00, 0x67, 0x00, 0x30]));
+        assert_eq!(f2.can[0], (0x115, [0x21, 0, 0, 0x00, 0x00, 0x64, 0x00, 0x30]));
 
         assert_eq!([lane_arrow(0), lane_arrow(45), lane_arrow(90), lane_arrow(-90), lane_arrow(180)], [1, 2, 3, 7, 5]);
     }
@@ -2215,16 +2417,16 @@ mod tests {
             destination_time_zone_offset_minutes: None,
         }.encode());
         let f = h.frames().unwrap();
-        // 0x115: BE 82m (0x0052), right turn 0x0C, near mode 0x0D, bar_lvl=3 (0x30)
-        assert_eq!(f.can[0], (0x115, [0x0D, 0, 0, 0x0C, 0x00, 0x52, 0x00, 0x30]));
+        // 0x115: BE 82m -> quantized 80m (0x0050), right turn 0x0C, near mode 0x0D, bar_lvl=3 (0x30)
+        assert_eq!(f.can[0], (0x115, [0x0D, 0, 0, 0x0C, 0x00, 0x50, 0x00, 0x30]));
         // 0x123: BAR_NOLANE (bytes 0-2 & 4-6 = FF), bar_pct = 30 (0x1E)
         assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 30]));
         // 0x1E7: 1.5 km -> byte0 = 0x15, 12:30, BE 1 km (0x0001), 0x09 0x00
         assert_eq!(f.can[2], (0x1E7, [0x15, 12, 30, 0x00, 0x00, 0x01, 0x09, 0x00]));
         assert!(f.can.iter().all(|(id, _)| *id != 0x4E8), "never emit 0x4E8 on 2D");
-        // TBT list: one item (82 m, no next maneuver) -> item 2/3 empty
-        assert_eq!(f.can[3], (0x507, [0x00, 0xFF, 0x00, 0x52, 0xFF, 0xFF, 0xFF, 0xFF]));
-        assert_eq!(f.can[4], (0x3CA, [0x00, 0xFF, 0x00, 0x52, 0xFF, 0xFF, 0xFF, 0xFF]));
+        // TBT list: one item (82 -> 80 m, no next maneuver) -> item 2/3 empty
+        assert_eq!(f.can[3], (0x507, [0x00, 0xFF, 0x00, 0x50, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[4], (0x3CA, [0x00, 0xFF, 0x00, 0x50, 0xFF, 0xFF, 0xFF, 0xFF]));
         assert_eq!(f.list, Some(text_list_2d(&[0x43], "R132")));
         assert!(f.lanes.is_none());
     }
@@ -2607,11 +2809,11 @@ mod tests {
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x05, 0x00, 0xF1, 0x90]));
 
-        // Dropping below 1,000 m (923 m) switches back to far metres (0xF0, 0x00)
+        // Dropping below 1,000 m (923 m -> quantized 920 m = 0x0398) switches back to far metres (0xF0, 0x00)
         h.on_frame(&upd(1, 923, 4500));
         let f = h.frames().unwrap();
-        assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x9B, 0x03, 0xF0, 0x00]));
-        assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x9B, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x98, 0x03, 0xF0, 0x00]));
+        assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x98, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
     }
 
     #[test]
@@ -3066,8 +3268,9 @@ mod tests {
         ua.distance_to_maneuver = Some(979);
         ha.on_frame(&ua.encode());
         let fa = ha.frames().unwrap();
-        assert_eq!(fa.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0xD3, 0x03, 0xF0, 0x00]));
+        // 979 m -> quantized 980 m (0x03D4 LE = D4 03)
+        assert_eq!(fa.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0xD4, 0x03, 0xF0, 0x00]));
         assert_eq!(fa.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x02, 0x43, 0x46, 0x00]));
-        assert_eq!(fa.can[1], (0x63E, [0x00, 0x00, 0xD3, 0x03, 0x96, 0x00, 0xFF, 0xFF]));
+        assert_eq!(fa.can[1], (0x63E, [0x00, 0x00, 0xD4, 0x03, 0x96, 0x00, 0xFF, 0xFF]));
     }
 }
