@@ -229,7 +229,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off vs-classic vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -472,7 +472,7 @@ set_cmd() {
 	[ -n "$_c" ] || return 1
 	mkdir -p /rw_data/om/iap2
 	if [ "$_c" = off ]; then
-		rm -f /rw_data/om/iap2/vs_cmd /run/iap2bt/vs-cmd /tmp/CANService
+		rm -f /rw_data/om/iap2/vs_cmd /run/iap2bt/vs-cmd
 		log "cmd-off: nothing goes to the car any more (at once + next boots)"
 	else
 		echo "$_c" > /rw_data/om/iap2/vs_cmd; open_smack /rw_data/om/iap2/vs_cmd
@@ -483,22 +483,45 @@ set_cmd() {
 }
 if ! has_marker deploy && ! has_marker deploy-all && set_cmd; then
 	[ "$_c" != off ] && [ -f "$VSB" ] && sh "$VSB" vs-start
+	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-ultra" ] || exit 0
+fi
+if { [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-ultra" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
+	mkdir -p /rw_data/om/iap2
+	if [ -f "$usb_root/vs-classic" ]; then
+		: > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic
+		rm -f /run/iap2bt/cpaac.ultra
+		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
+		log "vs-classic: Classic Dock-Only Climate mode set (Ultra theme off)"
+	else
+		rm -f /rw_data/om/iap2/vs_classic
+		if [ -f /rw_data/om/iap2/vs_listen ] && [ -d /run/iap2bt ]; then
+			: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
+		fi
+		log "vs-ultra: Full CarPlay Ultra theme mode restored (Climate & Vehicle apps)"
+	fi
+	for m in vs-classic vs-ultra; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	[ -f /rw_data/om/iap2/vs_listen ] && [ -f "$VSB" ] && sh "$VSB" vs-start
 	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || exit 0
 fi
 if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/vs-off" ]; then
-		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi
+		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi /run/iap2bt/cpaac.ultra
 		[ ! -f /rw_data/om/iap2/dock.conf ] && rm -f /run/iap2bt/cpaac.dock
-		[ -f /run/iap2bt/cpaac.ids ] && sed -i 's/,vehicleStateProtocol//' /run/iap2bt/cpaac.ids
+		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,vehicleStateProtocol//g' -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
 		[ -f "$VSB" ] && sh "$VSB" vs-stop
 		log "vs-off: vehicle state off (live + next boots)"
-	elif [ ! -s /rw_data/om/iap2/vspi.bplist ]; then
+	elif [ ! -s /rw_data/om/iap2/vspi.bplist ] && [ ! -x /rw_data/om/iap2/iap2vs ]; then
 		log "vs-on: /rw_data/om/iap2/vspi.bplist missing (deploy a bundle that has it) - nothing changed"
 	else
 		: > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen
 		if [ -d /run/iap2bt ]; then
-			cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
+			if [ -f /rw_data/om/iap2/vs_classic ]; then
+				rm -f /run/iap2bt/cpaac.ultra
+			else
+				: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
+			fi
+			[ ! -s /run/iap2bt/cpaac.vspi ] && [ -s /rw_data/om/iap2/vspi.bplist ] && cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
 			if [ ! -s /rw_data/om/iap2/dock.conf ]; then
 				echo 1 > /run/iap2bt/cpaac.dock && open_smack /run/iap2bt/cpaac.dock
 			fi
@@ -508,7 +531,7 @@ if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker de
 			fi
 		fi
 		[ -f "$VSB" ] && sh "$VSB" vs-start
-		log "vs-on: vehicle state on (climate + car page + volume + notices; bottom dock auto-enabled)"
+		log "vs-on: CarPlay Ultra vehicle state on (Climate & Vehicle apps + volume + notices; bottom dock auto-enabled)"
 	fi
 	for m in vs-on vs-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
@@ -747,7 +770,9 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if has_marker ht40-off; then rm -f /rw_data/om/iap2/ht40; consume_marker ht40-off; log "ht40-off with deploy"; fi
 	if has_marker vht80-on; then rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80; consume_marker vht80-on; log "vht80-on with deploy (5 GHz 80 MHz ch 149/80)"; fi
 	if has_marker vht80-off; then rm -f /rw_data/om/iap2/vht80; consume_marker vht80-off; log "vht80-off with deploy"; fi
-	if [ -f "$usb_root/vs-on" ]; then : > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-on" "$usb_root/vs-on.done"; log "vs-on with deploy (vehicle state, read only)"; fi
+	if [ -f "$usb_root/vs-classic" ]; then : > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-classic" "$usb_root/vs-classic.done"; log "vs-classic with deploy (Classic Dock-Only Climate)"; fi
+	if [ -f "$usb_root/vs-ultra" ]; then rm -f /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-ultra" "$usb_root/vs-ultra.done"; log "vs-ultra with deploy (Full CarPlay Ultra theme)"; fi
+	if [ -f "$usb_root/vs-on" ]; then : > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-on" "$usb_root/vs-on.done"; log "vs-on with deploy (CarPlay Ultra vehicle state, read only)"; fi
 	if [ -f "$usb_root/vs-off" ]; then rm -f /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-off" "$usb_root/vs-off.done"; log "vs-off with deploy"; fi
 	set_cmd
 	if [ -f "$usb_root/dock-bottom" ]; then echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-bottom" "$usb_root/dock-bottom.done"; log "dock-bottom with deploy"; fi

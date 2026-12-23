@@ -243,7 +243,7 @@ redact_file() {
 	echo ""
 
 	echo "== Installed addioCable Hashes =="
-	for f in "$RW_OM/iap2/iap2bt" "$RW_OM/iap2/libcpaac.so" "$RW_OM/iap2/libhudshim.so" "$RW_OM/iap2/iap2_bridge.sh"; do
+	for f in "$RW_OM/iap2/iap2bt" "$RW_OM/iap2/iap2vs" "$RW_OM/iap2/libcpaac.so" "$RW_OM/iap2/libhudshim.so" "$RW_OM/iap2/iap2_bridge.sh"; do
 		if [ -f "$f" ]; then
 			sha256sum "$f" 2>&1 || shasum -a 256 "$f" 2>&1 || ls -la "$f" 2>&1
 		else
@@ -274,6 +274,8 @@ redact_file() {
 	echo "== Wireless Mode & Config =="
 	for cf in "$RW_OM/iap2/mode.conf" "$RUN_DIR/mode" "$RW_OM/iap2/extra.conf" "$RW_OM/iap2_extra.conf" \
 	          "$RW_OM/iap2/corners.conf" "$RUN_DIR/cpaac.corners" \
+	          "$RW_OM/iap2/dock.conf" "$RUN_DIR/cpaac.dock" "$RUN_DIR/cpaac.ids" \
+	          "$RW_OM/iap2/vs_cmd" "$RW_OM/iap2/vs_seats" "$RW_OM/iap2/vs_kept" "$RUN_DIR/vs-cmd" "$RUN_DIR/vs-climate" \
 	          "$RW_OM/iap2/boot.trial" "$RW_OM/iap2/hudshim.trial" "$RW_OM/iap2/phones.cache"; do
 		if [ -f "$cf" ]; then
 			echo "-- $cf --"
@@ -281,7 +283,8 @@ redact_file() {
 		fi
 	done
 	echo "-- flags --"
-	ls -la "$RW_OM/iap2/autostart" "$RW_OM/iap2/nohudshim" "$RW_OM/iap2/wiredboot" "$RW_OM/iap2/display.conf" "$RW_OM/iap2/display_stock" 2>&1 || true
+	ls -la "$RW_OM/iap2/autostart" "$RW_OM/iap2/nohudshim" "$RW_OM/iap2/wiredboot" "$RW_OM/iap2/display.conf" "$RW_OM/iap2/display_stock" \
+	       "$RW_OM/iap2/vs_listen" "$RW_OM/iap2/vs_classic" "$RUN_DIR/cpaac.ultra" "$RUN_DIR/cpaac.vspi" /tmp/CANService 2>&1 || true
 	echo ""
 
 	echo "== Key Processes =="
@@ -290,7 +293,7 @@ redact_file() {
 		_comm=$(cat "$pdir/comm" 2>/dev/null)
 		_cmd=$(tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null)
 		case "$_comm $_cmd" in
-			*AppProjection*|*iap2bt*|*vbtd*|*micommanager_userspace*|*CANService*|*AppNavi*|*AppHomeScreen*|*BluetoothHMI*|*ApplicationManager*|*wpa_supplicant*|*dhcpd*)
+			*AppProjection*|*iap2bt*|*iap2vs*|*vbtd*|*micommanager_userspace*|*CANService*|*AppNavi*|*AppHomeScreen*|*BluetoothHMI*|*ApplicationManager*|*wpa_supplicant*|*dhcpd*)
 				_pid=${pdir#/proc/}
 				_rss=$(awk '/^VmRSS:/{print $2 " " $3}' "$pdir/status" 2>/dev/null)
 				_smk=$(tr -d '\0\n' < "$pdir/attr/current" 2>/dev/null)
@@ -392,6 +395,7 @@ redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
+redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
 redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
 if [ -f "$RUN_DIR/iap2-chanmon.log" ]; then
 	redact_file "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
@@ -474,6 +478,7 @@ EOF
 	append_section "iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 40960
 	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
 	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
+	append_section "iap2vs.log (CarPlay Ultra)" "$STAGE/logs/iap2vs.log" 40960
 	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768
 	for _af in iap2-ap.log iap2-wpa5.log iap2-dhcp.log; do
 		append_section "$_af" "$STAGE/logs/$_af" 24576
@@ -502,7 +507,7 @@ fi
 # Vehicle state (vs-on): what the phone sent (decode with scripts/vs-decode.py), and the
 # shim's lines about it from the whole cpaac.log (cpaac-run.log above only has its tail). The .bin files
 # are raw, so they stay out of the shareable report and archive.
-for _vf in "$RUN_DIR/vs-0.bin" "$RUN_DIR/vs-1.bin"; do
+for _vf in "$RUN_DIR/vs-0.bin" "$RUN_DIR/vs-1.bin" "$RUN_DIR/vs-2.bin"; do
 	[ -f "$_vf" ] && cp "$_vf" "$USB/collected/${_vf##*/}" 2>/dev/null || true
 done
 if [ -f "$RW_OM/iap2/vs_listen" ] && [ -f "$RUN_DIR/cpaac.log" ]; then

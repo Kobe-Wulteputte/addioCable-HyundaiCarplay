@@ -471,10 +471,16 @@ impl Frames {
 
     pub fn charging(&self) -> Option<bool> {
         let bms = self.raw[10].map(|d| (d[4] & 0x04) != 0);
-        let dc = self.raw[11].and_then(|d| {
-            let v = (d[0] >> 4) & 0x03;
-            (v <= 1).then_some(v == 1)
-        });
+        // On 29-bit CAN-FD (!slot11_has_wh), 0x0942_5A02 bits 5:4 can be 1 while unplugged;
+        // only use slot 11's DC flag on 11-bit 0x25C or when 0x0C83_2001 has not reported idle.
+        let dc = if self.slot11_has_wh || bms != Some(false) {
+            self.raw[11].and_then(|d| {
+                let v = (d[0] >> 4) & 0x03;
+                (v <= 1).then_some(v == 1)
+            })
+        } else {
+            None
+        };
         let ac = self.raw[15].map(|d| d[0] != 0);
         let chg_2d = self.raw[18].map(|d| (d[1] & 0x20) != 0);
         let dc_2d = self.raw[17].map(|d| (d[5] & 0x40) != 0);

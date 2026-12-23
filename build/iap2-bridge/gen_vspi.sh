@@ -35,7 +35,7 @@ fi
 W=$D/out/vspi-gen
 rm -rf "$W/src"; mkdir -p "$W/src"
 # (vehicle_state.rs declares its tests module under #[cfg(test)] only: tests.rs is left out)
-cp "$SRC/vehicle_state.rs" "$SRC/bplist.rs" "$SRC/opack.rs" "$SRC/image_archive.rs" "$W/src/"
+cp "$SRC/vehicle_state.rs" "$SRC/ui_sync.rs" "$SRC/bplist.rs" "$SRC/opack.rs" "$SRC/image_archive.rs" "$W/src/"
 cp -R "$SRC/vehicle_state" "$W/src/vehicle_state"
 : > "$W/src/vehicle_state/tests.rs"
 

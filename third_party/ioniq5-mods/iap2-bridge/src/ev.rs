@@ -68,6 +68,7 @@ const BASE_ENERGY_W_PER_H: [u64; 21] = [
 pub struct EvProfile {
     pub battery_wh: u32,
     pub auto_capacity: bool,
+    pub explicit_peak_dc: bool,
     pub plugs: String,
     pub wh_per_km: u32,
     pub is_2d: bool,
@@ -101,6 +102,56 @@ fn default_peak_dc_w(battery_wh: u32, is_2d: bool) -> u32 {
     } else {
         235_000
     }
+}
+
+/// Default DC peak power when `auto_capacity` learned usable Wh from BMS (`0x25C`):
+/// usable capacity is ~91-95% of nominal pack kWh (e.g. ~66 kWh usable on a 72.6 kWh E-GMP pack,
+/// ~50 kWh usable on a 53 kWh Standard Range pack), so >58.5 kWh usable on 3Gen E-GMP maps to 235 kW.
+fn auto_usable_peak_dc_w(usable_wh: u32, is_2d: bool) -> u32 {
+    if is_2d || usable_wh <= 47_000 {
+        85_000
+    } else if usable_wh <= 58_500 {
+        180_000
+    } else {
+        235_000
+    }
+}
+
+fn has_explicit_dc_watts(raw: &str) -> bool {
+    for entry in raw.split(',') {
+        let Some((name, watts)) = entry.trim().split_once(':') else {
+            continue;
+        };
+        let Ok(w) = watts.trim().parse::<u32>() else {
+            continue;
+        };
+        if w == 0 {
+            continue;
+        }
+        let is_dc = matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "combo1"
+                | "ccs1"
+                | "combo2"
+                | "ccs2"
+                | "chademo"
+                | "gbt"
+                | "gbtdc"
+                | "gbt_dc"
+                | "gbt-dc"
+                | "teslasupercharger"
+                | "nacs"
+                | "nacsdc"
+                | "nacs_dc"
+                | "nacs-dc"
+                | "tesla"
+                | "j3400"
+        );
+        if is_dc {
+            return true;
+        }
+    }
+    false
 }
 
 /// Normalize human-friendly connector aliases in `ev_plugs` (e.g. `CCS1`, `CCS2`, `Type2`,
@@ -173,6 +224,7 @@ impl EvProfile {
         is_2d: bool,
     ) -> Self {
         let auto_capacity = ev_battery_kwh.is_none();
+        let explicit_peak_dc = ev_plugs.is_some_and(has_explicit_dc_watts);
         let battery_wh = ev_battery_kwh
             .map(|k| (k * 1000.0).round() as u32)
             .unwrap_or(if is_2d { 49_000 } else { BATTERY_WH });
@@ -223,6 +275,7 @@ impl EvProfile {
         Self {
             battery_wh,
             auto_capacity,
+            explicit_peak_dc,
             plugs,
             wh_per_km,
             is_2d,
@@ -452,10 +505,10 @@ pub fn encode_aa_energy_model_live(
     pb_bytes(&mut out, 3, &dt_map);
 
     // Field 4: DC fast-charging power curve (energy_wh -> max_power_w)
-    let effective_dc_w = if profile.auto_capacity {
-        default_peak_dc_w(cap_wh, profile.is_2d)
-    } else {
+    let effective_dc_w = if profile.explicit_peak_dc || !profile.auto_capacity {
         profile.peak_dc_w.max(25_000)
+    } else {
+        auto_usable_peak_dc_w(cap_wh, profile.is_2d)
     };
     let (energy_axis, charge_axis, _) = charging_axes(cap_wh, effective_dc_w);
     let mut chg_curve = Vec::with_capacity(128);
@@ -855,6 +908,8 @@ impl EvTelemetry {
                     if (1..=0xFD).contains(&data[3]) {
                         self.ac_charging = true;
                         self.charging = Some(true);
+                    } else if data[3] == 0 && !self.has_obc_status {
+                        self.ac_charging = false;
                     }
                 }
                 0x2B7 | 0x0AC2_B502 if data.len() >= 2 => {
@@ -916,7 +971,11 @@ impl EvTelemetry {
                 0x25C | 0x0942_5A02 if !data.is_empty() => {
                     let dc = (data[0] >> 4) & 0x03;
                     if dc <= 1 {
-                        self.dc_charging = dc == 1;
+                        // On 29-bit CAN-FD IONIQ 6, 0x0942_5A02 (0x25A chunk 2) can carry bits 5:4 == 1
+                        // while unplugged; 0x0C83_2001 (BMS_01_200MS) is authoritative for active charging.
+                        if id == 0x25C || !self.has_bms_200ms || self.charging != Some(false) {
+                            self.dc_charging = dc == 1;
+                        }
                     }
                     if id == 0x25C && data.len() >= 6 {
                         let units = u16::from_le_bytes([data[4], data[5]]);
@@ -1770,6 +1829,7 @@ mod tests {
         EvProfile {
             battery_wh,
             auto_capacity: false,
+            explicit_peak_dc: has_explicit_dc_watts(plugs),
             plugs: plugs.to_string(),
             wh_per_km: if is_2d { 150 } else { 180 },
             is_2d,
@@ -2565,6 +2625,80 @@ mod tests {
         tel_warm.hvac_on = Some(false);
         let snap_warm = build_aa_ev_snapshot_bytes(&p_auto, &tel_warm, None, None, 1);
         assert_ne!(snap_live, snap_warm, "live winter HVAC/temperature alters AA VehicleEnergyModelData");
+    }
+
+    #[test]
+    fn auto_capacity_preserves_235kw_on_72_6kwh_usable_66kwh_and_honors_explicit_plugs() {
+        let extract_max_dc_w = |model: &[u8]| -> u64 {
+            let top = decode_pb_fields(model);
+            let f4 = top
+                .iter()
+                .find(|(id, _)| *id == 4)
+                .and_then(|(_, v)| match v {
+                    PbVal::Bytes(b) => Some(decode_pb_fields(b)),
+                    _ => None,
+                })
+                .expect("Field 4 charging curve");
+            f4.into_iter()
+                .filter_map(|(_, pv)| match pv {
+                    PbVal::Bytes(b) => {
+                        let pt = decode_pb_fields(b);
+                        pt.into_iter().find_map(|(k, v)| match (k, v) {
+                            (2, PbVal::Varint(w)) => Some(w),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+
+        // 2022 EU IONIQ 5 72.6 kWh nominal (~66,000 Wh learned usable) with auto_capacity
+        let p_auto = EvProfile::from_params(None, None, "metric", false);
+        assert!(p_auto.auto_capacity && !p_auto.explicit_peak_dc);
+        let model_66 = encode_aa_energy_model_live(&p_auto, 33_000, 66_000, None);
+        assert_eq!(extract_max_dc_w(&model_66), 235_000);
+
+        // Standard Range 53 kWh (~50,500 Wh learned usable) with auto_capacity -> 180 kW
+        let model_50 = encode_aa_energy_model_live(&p_auto, 25_000, 50_500, None);
+        assert_eq!(extract_max_dc_w(&model_50), 180_000);
+
+        // Explicit ev_plugs wattage must always win even when auto_capacity is true
+        let p_explicit_235 =
+            EvProfile::from_params(None, Some("Combo2:235000,Mennekes:10900"), "metric", false);
+        assert!(p_explicit_235.auto_capacity && p_explicit_235.explicit_peak_dc);
+        assert_eq!(
+            extract_max_dc_w(&encode_aa_energy_model_live(&p_explicit_235, 33_000, 66_000, None)),
+            235_000
+        );
+
+        let p_explicit_100 =
+            EvProfile::from_params(None, Some("Combo2:100000,Mennekes:10900"), "metric", false);
+        assert!(p_explicit_100.explicit_peak_dc);
+        assert_eq!(
+            extract_max_dc_w(&encode_aa_energy_model_live(&p_explicit_100, 33_000, 74_000, None)),
+            100_000
+        );
+    }
+
+    #[test]
+    fn canfd_29bit_unplugged_09425a02_does_not_flap_charging_when_0c832001_says_idle() {
+        let mut tel = EvTelemetry::default();
+        // Unplugged IONIQ 6 at 91.5% SoC: 0x0C83_2001 reports bms_chg == false
+        assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x00, 0, 0, 183]));
+        assert_eq!(tel.charging, Some(false));
+        assert!(!tel.is_charging());
+
+        // 30 ms later 0x0942_5A02 arrives with d[0] = 0x10 while unplugged: must NOT flap chg=true!
+        assert!(!tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!tel.dc_charging);
+        assert!(!tel.is_charging());
+
+        // When actually DC fast-charging, 0x0C83_2001 sets bms_chg == true and 0x0942_5A02 sets dc_charging == true
+        assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x04, 0, 0, 183]));
+        assert!(tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(tel.dc_charging && tel.is_charging());
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

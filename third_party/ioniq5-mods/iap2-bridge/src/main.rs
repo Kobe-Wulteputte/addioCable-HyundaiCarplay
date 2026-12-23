@@ -39,7 +39,7 @@ use iap2_link::LinkConfig;
 use iap2_mfi::{AuthCoprocessor, NoCoprocessor};
 use livi_helper_stack::bringup::{BringupEvent, CpConfig, run_accessory};
 use livi_helper_stack::driver::spawn_link_stream;
-use livi_helper_stack::ident::{Identity, Transport};
+use livi_helper_stack::ident::{Identity, Theme, Transport};
 use livi_helper_stack::mfi_async::SharedCoprocessor;
 use livi_helper_stack::vehicle::{Fuels, Plugs, Vehicle, VehicleFeed};
 use livi_wifi::{Channel, OnAir, Security};
@@ -128,6 +128,23 @@ fn ap_on_air() -> Option<OnAir> {
     })
 }
 
+const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
+
+/// Advertise the CarPlay Ultra theme (`44C9FA31EC:985:19.0`) in iAP2 Identification &
+/// CarPlayStartSession only when BOTH `cpaac.ultra` and `cpaac.vspi` are staged in `/run/iap2bt`,
+/// guaranteeing theme advertisement stays strictly synchronized with `libcpaac.so` & `iap2vs`.
+fn current_ultra_theme(shim_identity_path: &str) -> Option<Theme> {
+    let run_dir = std::path::Path::new(shim_identity_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("/run/iap2bt"));
+    if run_dir.join("cpaac.ultra").exists() && run_dir.join("cpaac.vspi").exists() {
+        Theme::parse(ULTRA_THEME_SPEC)
+    } else {
+        None
+    }
+}
+
 fn identity(c: &conf::Conf, ev_profile: &ev::EvProfile) -> Identity {
     Identity {
         name: c.name.clone(),
@@ -139,7 +156,7 @@ fn identity(c: &conf::Conf, ev_profile: &ev::EvProfile) -> Identity {
             ..Default::default()
         },
         plugs: if c.ev { Plugs::parse(&ev_profile.plugs) } else { Plugs::default() },
-        theme: None,
+        theme: current_ultra_theme(&c.shim_identity),
     }
 }
 
@@ -162,7 +179,7 @@ fn cp_config(c: &conf::Conf) -> CpConfig {
         ap_on_air: Some(ap_on_air),
         on_cable: None,
         start_again: None,
-        theme: None,
+        theme: current_ultra_theme(&c.shim_identity),
     }
 }
 
@@ -1498,6 +1515,12 @@ async fn run(mut c: conf::Conf) {
         }
         // at boot the shim may write the receiver key only after our first lookup
         let mut cp = cp;
+        let ultra_theme = current_ultra_theme(&c.shim_identity);
+        id.theme = ultra_theme.clone();
+        cp.theme = ultra_theme;
+        if id.theme.is_some() {
+            log!("session #{sid}: CarPlay Ultra theme ({ULTRA_THEME_SPEC}) enabled");
+        }
         if cp.public_key.is_empty() {
             if let Some(pk) = shim_public_key(&c.shim_identity) {
                 log!("receiver public key from libcpaac.so ({}): {}...", c.shim_identity, &pk[..16]);
@@ -1972,6 +1995,9 @@ async fn run(mut c: conf::Conf) {
                         }
                     });
                     let (auth, mut id, mut cp, tev_tx, vfeed, ev_models) = (auth.clone(), id.clone(), cp.clone(), tev_tx.clone(), feed(c.ev), ev_models.clone());
+                    let ultra_theme = current_ultra_theme(&c.shim_identity);
+                    id.theme = ultra_theme.clone();
+                    cp.theme = ultra_theme;
                     if !c.name_pinned {
                         if let Some(fresh) = conf::vbt_device_name() {
                             if id.name != fresh {
@@ -3415,5 +3441,23 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = theirs.read(&mut buf).await.unwrap();
         assert_eq!(n, 0, "BT link stream must observe immediate EOF on Wi-Fi tunnel handover");
+    }
+
+    #[test]
+    fn ultra_theme_requires_both_ultra_flag_and_vspi_plist() {
+        let dir = std::env::temp_dir().join(format!("iap2bt-ultra-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pk_path = dir.join("cpaac.pk");
+        let pk_str = pk_path.to_str().unwrap();
+
+        assert_eq!(super::current_ultra_theme(pk_str), None);
+        std::fs::write(dir.join("cpaac.ultra"), "").unwrap();
+        assert_eq!(super::current_ultra_theme(pk_str), None, "must not advertise theme without cpaac.vspi");
+        std::fs::write(dir.join("cpaac.vspi"), b"bplist00").unwrap();
+        let theme = super::current_ultra_theme(pk_str).expect("Ultra theme active");
+        assert_eq!((theme.id.as_str(), theme.version, theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

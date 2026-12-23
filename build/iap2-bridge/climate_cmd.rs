@@ -421,6 +421,24 @@ pub fn deliver(program: &str, frame: &Frame) -> Result<(), String> {
     Err(if why.is_empty() { format!("failed ({})", out.status) } else { why })
 }
 
+/// Runs `<program> ask-initial`: asks `com.lge.car.micom` `/Can` for a one-shot emission of the
+/// current DATC climate (`SetDATCInitialRequest`) and USM seat/body (`SetUSMInitialRequest`) CAN
+/// frames (the exact read-only queries `AppHomeScreen` makes at boot) so `iap2vs` immediately sees
+/// live climate state even when CarPlay Ultra is enabled minutes after boot without touching HVAC.
+pub fn request_initial(program: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new(program)
+        .arg("ask-initial")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if why.is_empty() { format!("failed ({})", out.status) } else { why })
+}
+
 /// One D-Bus method call, com.lge.car.micom /Can com.lge.car.micom.can SetCANMicomRecv(ay), and its
 /// answer. Written out because the unit may have no busctl; it can call nothing else.
 #[cfg(unix)]
@@ -513,7 +531,7 @@ pub mod bus {
         Err(io::Error::other("no answer among 100 messages"))
     }
 
-    pub fn call(frame: &Frame) -> io::Result<()> {
+    fn connect_and_hello() -> io::Result<UnixStream> {
         let mut s = UnixStream::connect(SOCKETS[0]).or_else(|_| UnixStream::connect(SOCKETS[1]))?;
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
         s.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -532,6 +550,11 @@ pub mod bus {
         let bus = "org.freedesktop.DBus";
         s.write_all(&message(1, &[(1, "o", "/org/freedesktop/DBus"), (2, "s", bus), (3, "s", "Hello"), (6, "s", bus)], &[]))?;
         wait(&mut s, 1)?;
+        Ok(s)
+    }
+
+    pub fn call(frame: &Frame) -> io::Result<()> {
+        let mut s = connect_and_hello()?;
         let mut body = (frame.len() as u32).to_le_bytes().to_vec();
         body.extend(frame);
         s.write_all(&message(
@@ -540,6 +563,27 @@ pub mod bus {
             &body,
         ))?;
         wait(&mut s, 2)
+    }
+
+    /// Read-only initial state request (`SetDATCInitialRequest` + `SetUSMInitialRequest`, 0 args),
+    /// matching `AppHomeScreen` at boot so MICOM broadcasts current DATC `0x380..0x384` / `0x0E038*`
+    /// and USM seat/defog/wheel `0x496`/`0x475`/`0x414`/`0x418` frames onto SocketCAN immediately.
+    pub fn ask_initial() -> io::Result<()> {
+        let mut s = connect_and_hello()?;
+        for (serial, member) in [(2u32, "SetDATCInitialRequest"), (3u32, "SetUSMInitialRequest")] {
+            s.write_all(&message(
+                serial,
+                &[
+                    (1, "o", "/Can"),
+                    (2, "s", "com.lge.car.micom.can"),
+                    (3, "s", member),
+                    (6, "s", "com.lge.car.micom"),
+                ],
+                &[],
+            ))?;
+            wait(&mut s, serial)?;
+        }
+        Ok(())
     }
 }
 

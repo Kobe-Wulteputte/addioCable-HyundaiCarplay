@@ -760,8 +760,9 @@ port_owner(){
 # AppProjection runs, so they are made once and never replaced.
 # What the front seats have (heating, ventilation, steps) comes from the car: iap2vs keeps it in $OM/iap2/vs_seats
 # and rewrites cpaac.vspi; vs_info makes the same description at boot, before the car has said anything.
-vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, and command setting
-  _vi=$(dirname "$0")/iap2vs; _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
+vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, Ultra/Classic mode, and command setting
+  _vi=$(dirname "$0")/iap2vs; [ -s "$_vi" ] || _vi="$OM/iap2/iap2vs"
+  _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
   if [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
      { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } &&
      "$B/vs-describe" describe $_st "$OM/iap2/vs_cmd" > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then
@@ -770,8 +771,19 @@ vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, and comm
   rm -f "$B/vs-describe"; cp "$OM/iap2/vspi.bplist" "$1" 2>/dev/null
 }
 start_vs(){
-  [ -f "$R/cpaac.vspi" ] || return 0
-  _vs=$(dirname "$0")/iap2vs
+  _vs=$(dirname "$0")/iap2vs; [ -s "$_vs" ] || _vs="$OM/iap2/iap2vs"
+  if [ -f "$OM/iap2/vs_listen" ] && [ -d "$R" ]; then
+    if [ -f "$OM/iap2/vs_classic" ]; then
+      rm -f "$R/cpaac.ultra"
+    else
+      : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
+    fi
+    if vs_info "$R/cpaac.vspi.tmp" && [ -s "$R/cpaac.vspi.tmp" ]; then
+      chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
+      mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
+    fi
+  fi
+  [ -f "$R/cpaac.vspi" ] || { rm -f "$R/cpaac.ultra"; return 0; }
   if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
   for p in $(cat "$R/vs.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
   for f in cpvs.up cpvs.down vs.notice; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
@@ -779,16 +791,21 @@ start_vs(){
   if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
   chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
   rm -f "$R/vs-cmd" /tmp/CANService
+  # Always stage /tmp/CANService so iap2vs can issue read-only SetDATCInitialRequest / SetUSMInitialRequest
+  # even in View-only mode; climate/volume writes stay strictly gated on $R/vs-cmd.
+  if cp "$_vs" /tmp/CANService && chmod 755 /tmp/CANService; then
+    chsmack -a '_' /tmp/CANService 2>/dev/null
+  else
+    L "vehicle state: cannot stage /tmp/CANService - initial CAN query & commands unavailable"
+  fi
   _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
-  if [ -n "$_cmd" ]; then
-    if cp "$_vs" /tmp/CANService && chmod 755 /tmp/CANService; then
-      chsmack -a '_' /tmp/CANService 2>/dev/null; echo "$_cmd" > "$R/vs-cmd"
-    else
-      L "climate commands: cannot stage the sender - read only"; _cmd=
-    fi
+  if [ -n "$_cmd" ] && [ -x /tmp/CANService ]; then
+    echo "$_cmd" > "$R/vs-cmd"
+  else
+    _cmd=
   fi
   setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" "$OM/iap2/vs_kept" "$R/vs.notice" >> "$R/iap2vs.log" 2>&1 < /dev/null &
-  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (climate + car page + volume + notices; commands: ${_cmd:-none})"
+  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (ultra=$([ -f "$R/cpaac.ultra" ] && echo yes || echo classic); commands: ${_cmd:-none})"
 }
 stop_vs(){
   for p in $(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null); do kill "$p" 2>/dev/null; done
@@ -967,14 +984,19 @@ write_ids(){
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
   # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
   # car's climate settings, heard on CAN. Nothing goes to the car.
-  rm -f "$R/cpaac.vspi"
+  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-    if [ -s "$OM/iap2/vspi.bplist" ] && vs_info "$R/cpaac.vspi.tmp"; then
+    if [ ! -f "$OM/iap2/vs_classic" ]; then
+      : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
+    fi
+    if { [ -s "$OM/iap2/vspi.bplist" ] || [ -s "$(dirname "$0")/iap2vs" ] || [ -s "$OM/iap2/iap2vs" ]; } && vs_info "$R/cpaac.vspi.tmp"; then
       chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
       mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
       ENF="$ENF,vehicleStateProtocol"
-      L "vehicle state: ON (vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
+      [ -f "$R/cpaac.ultra" ] && ENF="$ENF,altScreen,uiSync"
+      L "vehicle state: ON (ultra=$([ -f "$R/cpaac.ultra" ] && echo yes || echo classic), vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
     else
+      rm -f "$R/cpaac.ultra"
       L "vehicle state: vs_listen set but $OM/iap2/vspi.bplist missing - off"
     fi
   fi
