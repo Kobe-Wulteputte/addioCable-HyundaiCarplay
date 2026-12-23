@@ -22,6 +22,9 @@
  *   - In-session iAP2: bridges iAPSendMessage and the encrypted type-130 data stream to iap2bt.
  *   - Playout fix (2026-12-06): exact-frame timeline (frames=1) + per-handle smoothed snd_pcm_delay
  *     EMA (ema_ms=500) to eliminate 1 ms quantisation and 18 ms burst swings.
+ *   - Display corners (opt-in, cpaac.corners): tells the phone the car handles CarPlay's rounded
+ *     corners ("cornerMasks" in the /info display entry), so the picture arrives square with no
+ *     black corner triangles.
  *
  * Kill switch: /run/iap2bt/cpaac.off disables all hooks cleanly.
  * Diagnostics: /run/iap2bt/cpaac.diag enables optional PCM spectral checks and WAV capture.
@@ -93,6 +96,8 @@
 #define ALERTPCM_FLAG CPAAC_RUNDIR "/cpaac.alertpcm"
 #define ALTOPUS48_FLAG CPAAC_RUNDIR "/cpaac.altopus48"
 #define DISPLAY_CONF CPAAC_RUNDIR "/cpaac.display"
+#define CORNERS_CONF CPAAC_RUNDIR "/cpaac.corners"
+#define DOCK_CONF CPAAC_RUNDIR "/cpaac.dock"
 #define MARGIN_CONF CPAAC_RUNDIR "/cpaac.margin"
 #define SMOOTH_CONF CPAAC_RUNDIR "/cpaac.smooth"
 #define DELAY_CONF CPAAC_RUNDIR "/cpaac.delay"
@@ -330,6 +335,143 @@ EXPORT int32_t AirPlayInfoArrayAddAudioLatency(void **arr, uint32_t type, const 
 	return st;
 }
 
+static int dock_edge(void)
+{
+	char b[8] = {0};
+	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	return n > 0 && b[0] >= '0' && b[0] <= '2' ? b[0] - '0' : -1;
+}
+
+/* ---- CarPlay's rounded display corners ----
+ * iOS rounds the corners of the CarPlay picture and fills what is outside them with black; on a
+ * rectangular panel that shows as four black triangles (plain to see with a light UI or bezel).
+ * Apple's answer (WWDC23 session 10150, "corner clipping masks") is for the car to say it handles
+ * the corners itself: the display entry in /info carries "cornerMasks" = true and the phone then
+ * sends the picture unclipped, edge to edge, with a mask the car MAY blend over each corner. On a
+ * rectangular screen nothing is blended: the square picture is the result wanted. The CarPlay
+ * plug-in in this unit (320.17) predates the key, so AirPlayInfoArrayAddScreenDisplay never sets
+ * it; we add it to the entry the SDK has just appended.
+ *
+ * Opt-in, CORNERS_CONF (read at every /info and session SETUP, so a change applies at the next
+ * CarPlay connection, without a reboot):
+ *   masks=1     "cornerMasks" = true on the display entry (the fix itself)
+ *   viewarea=1  also describe the whole display as one view area with no safe area ("viewAreas",
+ *               "initialViewArea") and accept the phone's "viewAreas" feature in the SETUP reply;
+ *               receivers known to get square corners this way declare both. Only with masks=1.
+ *               (When DOCK_CONF is active, dock_info adds the dock-aware view area instead while
+ *               preserving cornerMasks = true.)
+ *   feature=1   also accept the phone's "cornerMasks" feature in the SETUP reply (the phone then
+ *               sends its mask PNG, which nothing here draws). Only with masks=1.
+ * Not verified in a car yet: see docs/CORNERS.md. */
+static void corners_cfg(long *masks, long *viewarea, long *feature)
+{
+	long m = 0, v = 0, f = 0;
+	if (!disabled() && conf_get(CORNERS_CONF, "masks", &m) && m == 1) {
+		if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
+		if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+	} else {
+		m = 0;
+	}
+	if (masks) *masks = m;
+	if (viewarea) *viewarea = v;
+	if (feature) *feature = f;
+}
+
+/* [{widthPixels, heightPixels, originXPixels: 0, originYPixels: 0}]: the whole display, no safeArea */
+static void *corners_view_areas(uint32_t w, uint32_t h)
+{
+	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	void *(*mdict)(void *, long, const void *, const void *) = (void *(*)(void *, long, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutable");
+	void *(*marr)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFArrayCreateMutable");
+	void (*add)(void *, const void *) = (void (*)(void *, const void *))dlsym(RTLD_DEFAULT, "CFArrayAppendValue");
+	void *(*mnum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	const void *kcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryKeyCallBacksCFLTypes"),
+		   *vcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryValueCallBacksCFLTypes"),
+		   *acb = dlsym(RTLD_DEFAULT, "kCFLArrayCallBacksCFLTypes");
+	if (!str || !mdict || !marr || !add || !mnum || !set || !rel || !kcb || !vcb || !acb) return NULL;
+	void *arr = marr(NULL, 0, acb), *area = mdict(NULL, 0, kcb, vcb);
+	const char *keys[4] = {"widthPixels", "heightPixels", "originXPixels", "originYPixels"};
+	int64_t vals[4] = {w, h, 0, 0};
+	int ok = arr && area;
+	for (int i = 0; ok && i < 4; i++) {
+		void *k = str(NULL, keys[i], 0x08000100), *n = mnum(NULL, 4 /* kCFNumberSInt64Type */, &vals[i]);
+		if (k && n) set(area, k, n);
+		else ok = 0;
+		if (k) rel(k);
+		if (n) rel(n);
+	}
+	if (ok) add(arr, area);
+	if (area) rel(area);
+	if (!ok && arr) rel(arr), arr = NULL;
+	return arr;
+}
+
+/* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to */
+static void corners_apply(const void *displays, uint32_t w, uint32_t h)
+{
+	long masks, viewarea;
+	static int said = -1;
+	corners_cfg(&masks, &viewarea, NULL);
+	if (!masks) {
+		if (said > 0) L("corners: off - the display entry is the SDK's again"), said = 0;
+		return;
+	}
+	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	long (*count)(const void *) = (long (*)(const void *))dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	const void *(*at)(const void *, long) = (const void *(*)(const void *, long))dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	unsigned long (*tid)(const void *) = (unsigned long (*)(const void *))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+	unsigned long (*atid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
+	unsigned long (*dtid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFDictionaryGetTypeID");
+	unsigned long (*btid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFBooleanGetTypeID");
+	void *(*mnum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	/* CF-lite's true: a global that HOLDS the object (CFLBooleanRef kCFLBooleanTrue), so one more
+	 * dereference than the callback structs above */
+	const void **ptrue = (const void **)dlsym(RTLD_DEFAULT, "kCFLBooleanTrue");
+	if (!ptrue) ptrue = (const void **)dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+	const void *yes = ptrue ? *ptrue : NULL;
+	if (!str || !set || !count || !at || !tid || !atid || !dtid || !btid || !rel || !yes) {
+		if (said != -2) L("corners: CoreUtils functions missing - the display entry is left as is"), said = -2;
+		return;
+	}
+	/* nothing is written unless every object is what the SDK source says it is */
+	long n = tid(displays) == atid() ? count(displays) : 0;
+	const void *entry = n > 0 ? at(displays, n - 1) : NULL;
+	if (!entry || tid(entry) != dtid() || tid(yes) != btid()) {
+		if (said != -2) L("corners: unexpected display entry or boolean type - left as is"), said = -2;
+		return;
+	}
+	void *k = str(NULL, "cornerMasks", 0x08000100);
+	if (!k) return;
+	set((void *)entry, k, yes);
+	rel(k);
+	int va = 0, has_dock = dock_edge() >= 0;
+	if (viewarea && !has_dock && mnum) {
+		int64_t zero = 0;
+		void *areas = corners_view_areas(w, h), *ka = str(NULL, "viewAreas", 0x08000100),
+		     *ki = str(NULL, "initialViewArea", 0x08000100), *first = mnum(NULL, 4, &zero);
+		if (areas && ka && ki && first) set((void *)entry, ka, areas), set((void *)entry, ki, first), va = 1;
+		if (areas) rel(areas);
+		if (ka) rel(ka);
+		if (ki) rel(ki);
+		if (first) rel(first);
+	}
+	int state = 1 + va + (has_dock ? 2 : 0) + (int)(w & 0xfff) * 8;	/* log once per setting and per display width */
+	if (said != state) {
+		L("corners: cornerMasks=true on the %ux%u display entry%s%s", w, h,
+		  va ? " + one full-display view area (no safe area)" :
+		  (viewarea && has_dock) ? " (view area delegated to dock_info)" : "",
+		  (viewarea && !has_dock && !va) ? " (view area could not be built)" : "");
+		said = state;
+	}
+}
+
 /* Diagnostics only: the framework's /info screen entry. The call site in
  * libCarPlayAppFramework (getScreenDisplays) fills 9 arguments: the info array, a display id
  * (CFString built from a UUID), a flags word assembled from CarPlayAppFrameworkPrivate fields
@@ -375,7 +517,9 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 	}
 	L("screenDisplay: id='%s' flags=0x%x n1=%u n2=%u n3=%u n4=%u n5=%u n6=%u%s",
 	  s ? s : "?", a, b, c, d, e, f, g, ov ? " (cpaac.display)" : "");
-	return real(arr, id, a, b, c, d, e, f, g);
+	int32_t st = real(arr, id, a, b, c, d, e, f, g);
+	if (st == 0 && arr && *arr) corners_apply(*arr, d, e);
+	return st;
 }
 
 /* ---- diagnostics: what the phone is actually told ----
@@ -757,17 +901,6 @@ static const void *cfl_displays(const struct cfl *c, const void *info)
  * iOS shows the temperatures in the dock only when it is at the bottom, and this SDK sends no viewAreas at
  * all (side dock). The main display gets one view area, the whole screen (LIVI info.rs area(), as
  * CarPlay Ultra-Lite sends it). Works without the vehicle state; without the file /info is as before. */
-#define DOCK_CONF CPAAC_RUNDIR "/cpaac.dock"
-static int dock_edge(void)
-{
-	char b[8] = {0};
-	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) return -1;
-	ssize_t n = read(fd, b, sizeof b - 1);
-	close(fd);
-	return n > 0 && b[0] >= '0' && b[0] <= '2' ? b[0] - '0' : -1;
-}
-
 static void dock_info(void *info, int edge)
 {
 	static int said;
@@ -1387,6 +1520,13 @@ static void enable_features(const void *request, void **response)
 		/* Default to iAPChannel even if cpaac.ids is momentarily being refreshed at boot */
 		snprintf(want, sizeof want, "iAPChannel");
 	}
+	/* the corner fix's optional features (cpaac.corners), still only those the phone offered */
+	long cm, cva, cfeat;
+	corners_cfg(&cm, &cva, &cfeat);
+	if (cva && !strstr(want, "viewAreas"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
+	if (cfeat && !strstr(want, "cornerMasks"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");

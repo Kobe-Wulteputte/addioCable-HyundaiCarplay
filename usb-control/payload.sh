@@ -36,6 +36,9 @@
 #   set-display    install custom iap2_display.conf -> reboot
 #   clear-display  remove display.conf/display_stock (restore panel default) -> reboot
 #   display-stock  opt into framework 243x91 default on 12.3" panels -> reboot
+#   corners-on     live: ask the phone for a square CarPlay picture, no black rounded corners (cornerMasks)
+#   corners-viewarea / corners-mask  live: the same plus a view area / plus the phone's mask feature
+#   corners-off    live: back to the phone's own rounded corners (default)
 #   probe-wifi     read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
 #   reboot         reboot the head unit cleanly (no pinhole)
 
@@ -226,7 +229,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -371,6 +374,7 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 			echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
 			echo "-- boot time --"; uptime 2>&1; cat /proc/uptime 2>&1; dmesg 2>/dev/null | grep -iE 'watchdog|soft lockup|oom|killed process|reboot' | tail -10
 			echo "== display override =="; ls -l /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock 2>&1; cat /rw_data/om/iap2/display.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.display 2>&1
+			echo "== display corners =="; cat /rw_data/om/iap2/corners.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.corners 2>&1; grep -a 'corners:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
 			echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
 			echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
 			echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
@@ -554,6 +558,30 @@ if [ -f "$usb_root/alertpcm-on" ] || [ -f "$usb_root/alertpcm-off" ]; then
 	exit 0
 fi
 
+# CarPlay's rounded display corners (docs/CORNERS.md). Live and persistent: the shim reads
+# /run/iap2bt/cpaac.corners at every /info and session SETUP, so it applies at the next CarPlay
+# connection. corners-off wins over the others; corners-mask over corners-viewarea over corners-on.
+if has_marker corners-on || has_marker corners-viewarea || has_marker corners-mask || has_marker corners-off; then
+	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	if has_marker corners-off; then
+		rm -f /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
+		log "corners-off: removed (run + persistent) - the phone draws its own rounded corners again; reconnect CarPlay"
+	else
+		CV="masks=1"
+		has_marker corners-viewarea && CV="masks=1 viewarea=1"
+		has_marker corners-mask && CV="masks=1 viewarea=1 feature=1"
+		# shellcheck disable=SC2086
+		printf '%s\n' $CV > /rw_data/om/iap2/corners.conf
+		cp /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
+		open_smack /rw_data/om/iap2/corners.conf
+		open_smack /run/iap2bt/cpaac.corners
+		log "corners: $CV written live (run + persistent) - reconnect CarPlay to apply"
+	fi
+	for m in corners-on corners-viewarea corners-mask corners-off; do consume_marker "$m"; done
+	# with a deploy on the same stick the setting is in place for the first boot; carry on to it
+	if has_marker deploy || has_marker deploy-all; then log "corners: a deploy is pending - continuing"; else exit 0; fi
+fi
+
 if [ -f "$usb_root/altopus48-on" ] || [ -f "$usb_root/altopus48-off" ]; then
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
 	if [ -f "$usb_root/altopus48-on" ]; then
@@ -700,7 +728,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 			log "deployed collect_logs.sh (from scripts/)"
 		fi
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev vspi.bplist; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf corners.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"

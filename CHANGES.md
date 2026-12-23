@@ -9,6 +9,10 @@ patched `vbtd`, `cpaac` shim, `iap2_bridge.sh`, Owner menu). Everything below is
   - Exact-frame timeline (`frames=1` default) with ±2 frame/read slewing above 25 ms drift.
   - Per-handle EMA smoothing on `snd_pcm_delay` (`ema_ms=500` default, `DlySlot[8]`) to eliminate
     1 ms quantisation and 18 ms burst swings without cross-talk between main/alt/mic handles.
+- **CarPlay display corners (opt-in, `docs/CORNERS.md`, not car-verified):** `cpaac.corners`
+  `masks=1` adds `cornerMasks` = true to the `/info` display entry so the phone sends a square
+  picture instead of black rounded corners; `viewarea=1` / `feature=1` add a full-display view
+  area and the matching SETUP `enabledFeatures`. Host test: `scripts/test-corners.sh`.
 - **Display & margin controls:** `AirPlayInfoArrayAddScreenDisplay` logs and optionally overrides
   the AirPlay screen descriptor (`cpaac.display`), and `cpaac.margin` adds optional playout margin
   (re-armed across stream resets).

@@ -107,6 +107,12 @@ n6=0
 or `n5=292`, `n6=110` (real panel). Note: the physical size alone created a smaller viewport in the
 wireless path; do not ship it without matching the view areas.
 
+## F-bis. Display corners (black corner triangles)
+
+`corners-on` -> reconnect CarPlay -> look at the corners in light appearance. If they are still
+black: `corners-viewarea`, then `corners-mask`. `corners-off` reverts. No reboot for any of them.
+Steps, expected log lines and what to collect: `docs/CORNERS.md`.
+
 ## G. Emergency / rollback
 
 | Goal | Markers |
