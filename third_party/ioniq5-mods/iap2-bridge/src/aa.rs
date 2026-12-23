@@ -430,6 +430,42 @@ async fn write_tx_fifo(
 }
 
 const AA_SOCK_CONNECT_ATTEMPTS: usize = 150;
+/// How long a phone-opened session waits for the AP before giving up. The car-side dial is gated
+/// on the same readiness and retries afterwards.
+const AA_NETWORK_WAIT: Duration = Duration::from_secs(45);
+const AA_NETWORK_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Ready,
+    TimedOut,
+    Shutdown,
+}
+
+/// Poll `ready` (it may block: it runs `wpa_cli`/`ip`) until it holds, `max` passes, or shutdown.
+async fn wait_until<F>(ready: F, max: Duration, poll: Duration, shutdown_rx: &mut oneshot::Receiver<()>) -> Wait
+where
+    F: Fn() -> bool + Clone + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + max;
+    loop {
+        let check = ready.clone();
+        if tokio::task::spawn_blocking(check).await.unwrap_or(false) {
+            return Wait::Ready;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Wait::TimedOut;
+        }
+        tokio::select! {
+            _ = &mut *shutdown_rx => return Wait::Shutdown,
+            _ = tokio::time::sleep(poll) => {}
+        }
+    }
+}
+
+fn aa_network_ready_now() -> bool {
+    crate::aa_network_ready()
+}
 
 async fn run_session(
     aid: u64,
@@ -440,6 +476,29 @@ async fn run_session(
     mut shutdown_rx: oneshot::Receiver<()>,
     end_tx: mpsc::UnboundedSender<SessionEnd>,
 ) {
+    // The receiver starts WPP the moment we connect. A phone that opens its channel before our AP
+    // is up must wait here, or the car's AA stack stalls after WifiVersionResponse for the boot.
+    let t0 = std::time::Instant::now();
+    if !aa_network_ready_now() {
+        crate::log!("AA session #{aid}: AP not on air yet - holding WPP until it is (up to {} s)", AA_NETWORK_WAIT.as_secs());
+    }
+    match wait_until(aa_network_ready_now, AA_NETWORK_WAIT, AA_NETWORK_POLL, &mut shutdown_rx).await {
+        Wait::Ready => {
+            if t0.elapsed() > Duration::from_millis(300) {
+                crate::log!("AA session #{aid}: AP on air after {:.1} s - starting WPP", t0.elapsed().as_secs_f64());
+            }
+        }
+        Wait::TimedOut => {
+            crate::log!("AA session #{aid}: AP still not on air after {} s - not starting WPP (it would stall); the car-side dial retries", AA_NETWORK_WAIT.as_secs());
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            return;
+        }
+        Wait::Shutdown => {
+            crate::log!("AA session #{aid}: shutdown requested while waiting for the AP");
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            return;
+        }
+    }
     let mut stream = None;
     for attempt in 0..AA_SOCK_CONNECT_ATTEMPTS {
         match UnixStream::connect(&aa_sock).await {
@@ -542,6 +601,29 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wpp_waits_for_the_network() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ms = Duration::from_millis;
+        // Ready at once: no waiting.
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        assert_eq!(wait_until(|| true, ms(200), ms(5), &mut rx).await, Wait::Ready);
+        // The AP comes up on the fourth check: the session proceeds then, not before.
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let r = wait_until(move || c.fetch_add(1, Ordering::SeqCst) >= 3, ms(2000), ms(5), &mut rx).await;
+        assert_eq!(r, Wait::Ready);
+        assert_eq!(n.load(Ordering::SeqCst), 4);
+        // Never up: give up instead of starting a WPP that would stall.
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        assert_eq!(wait_until(|| false, ms(30), ms(5), &mut rx).await, Wait::TimedOut);
+        // A newer channel replaces this session while it waits.
+        let (tx, mut rx) = oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert_eq!(wait_until(|| false, ms(2000), ms(5), &mut rx).await, Wait::Shutdown);
+    }
 
     #[test]
     fn classify_bytes_identifies_iap2_wpp_and_noise() {

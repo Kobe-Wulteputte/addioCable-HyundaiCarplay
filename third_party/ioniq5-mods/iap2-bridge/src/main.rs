@@ -1095,6 +1095,15 @@ fn iface_ipv4(iface: &str) -> Option<std::net::Ipv4Addr> {
     it.next()?.split('/').next()?.parse().ok()
 }
 
+/// What the Android Auto receiver needs before it starts WPP: our AP on air and its IPv4 address
+/// on the interface (the address goes into `WifiStartRequest`). Started earlier, the car's AA stack
+/// takes the phone's `WifiVersionResponse` and then never sends `WifiStartRequest` (EV6, 2026-12-23:
+/// WPP began 2 s before the AP came up and that boot never connected).
+fn aa_network_ready() -> bool {
+    let Some(c) = CONF.get() else { return false };
+    ap_on_air().is_some() && iface_ipv4(&c.wifi_iface).is_some()
+}
+
 fn iface_mac_colon(iface: &str) -> Option<String> {
     let raw = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
     let mac = raw.trim().to_ascii_uppercase();
