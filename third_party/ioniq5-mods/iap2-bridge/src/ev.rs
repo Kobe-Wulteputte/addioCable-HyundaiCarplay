@@ -104,19 +104,6 @@ fn default_peak_dc_w(battery_wh: u32, is_2d: bool) -> u32 {
     }
 }
 
-/// Default DC peak power when `auto_capacity` learned usable Wh from BMS (`0x25C`):
-/// usable capacity is ~91-95% of nominal pack kWh (e.g. ~66 kWh usable on a 72.6 kWh E-GMP pack,
-/// ~50 kWh usable on a 53 kWh Standard Range pack), so >58.5 kWh usable on 3Gen E-GMP maps to 235 kW.
-fn auto_usable_peak_dc_w(usable_wh: u32, is_2d: bool) -> u32 {
-    if is_2d || usable_wh <= 47_000 {
-        85_000
-    } else if usable_wh <= 58_500 {
-        180_000
-    } else {
-        235_000
-    }
-}
-
 fn has_explicit_dc_watts(raw: &str) -> bool {
     for entry in raw.split(',') {
         let Some((name, watts)) = entry.trim().split_once(':') else {
@@ -505,11 +492,11 @@ pub fn encode_aa_energy_model_live(
     pb_bytes(&mut out, 3, &dt_map);
 
     // Field 4: DC fast-charging power curve (energy_wh -> max_power_w)
-    let effective_dc_w = if profile.explicit_peak_dc || !profile.auto_capacity {
-        profile.peak_dc_w.max(25_000)
-    } else {
-        auto_usable_peak_dc_w(cap_wh, profile.is_2d)
-    };
+    // Always derive peak DC power from `profile.peak_dc_w` (explicit `ev_plugs` wattage, explicit
+    // `ev_battery_kwh` pack preset, or model class default — 235 kW on 3Gen E-GMP, 85 kW on 2D Inster),
+    // never from live `learned_capacity_wh` (`cap_wh`), which varies across SoC and pack temperature
+    // (e.g. 57.2..59.8 kWh on a MY22 72.6 kWh IONIQ 5) and must only scale the energy axis.
+    let effective_dc_w = profile.peak_dc_w.max(25_000);
     let (energy_axis, charge_axis, _) = charging_axes(cap_wh, effective_dc_w);
     let mut chg_curve = Vec::with_capacity(128);
     for (&e_wh, &p_w) in energy_axis.iter().zip(charge_axis.iter()) {
@@ -2654,15 +2641,24 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // 2022 EU IONIQ 5 72.6 kWh nominal (~66,000 Wh learned usable) with auto_capacity
+        // 2022 EU IONIQ 5 72.6 kWh nominal with auto_capacity:
+        // keeps 235 kW across both ~66 kWh and cold/low-SoC 57.2 kWh learned `0x25C` capacity!
         let p_auto = EvProfile::from_params(None, None, "metric", false);
         assert!(p_auto.auto_capacity && !p_auto.explicit_peak_dc);
         let model_66 = encode_aa_energy_model_live(&p_auto, 33_000, 66_000, None);
         assert_eq!(extract_max_dc_w(&model_66), 235_000);
+        let model_57 = encode_aa_energy_model_live(&p_auto, 20_000, 57_200, None);
+        assert_eq!(extract_max_dc_w(&model_57), 235_000);
 
-        // Standard Range 53 kWh (~50,500 Wh learned usable) with auto_capacity -> 180 kW
-        let model_50 = encode_aa_energy_model_live(&p_auto, 25_000, 50_500, None);
+        // Explicit Standard Range 53 kWh / 58 kWh preset -> 180 kW regardless of learned usable Wh
+        let p_53 = EvProfile::from_params(Some(53.0), None, "metric", false);
+        let model_50 = encode_aa_energy_model_live(&p_53, 25_000, 50_500, None);
         assert_eq!(extract_max_dc_w(&model_50), 180_000);
+
+        // 2D Hyundai Inster with auto_capacity -> 85 kW
+        let p_2d = EvProfile::from_params(None, None, "metric", true);
+        let model_2d = encode_aa_energy_model_live(&p_2d, 22_000, 46_000, None);
+        assert_eq!(extract_max_dc_w(&model_2d), 85_000);
 
         // Explicit ev_plugs wattage must always win even when auto_capacity is true
         let p_explicit_235 =

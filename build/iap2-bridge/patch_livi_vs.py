@@ -62,8 +62,71 @@ def main() -> None:
     body_rs.write_text("".join(lines), encoding="utf-8")
     replace_once(
         body_rs,
+        """        services.push(heating_service(
+            1025,
+            ["driverSeatHeatingLevel", "driverSeatHeatingOn"],
+            "seat_front_left",
+        ));
+        services.push(heating_service(
+            1029,
+            ["passengerSeatHeatingLevel", "passengerSeatHeatingOn"],
+            "seat_front_right",
+        ));""",
+        """        services.push(heating_service(
+            1025,
+            ["driverSeatHeatingLevel", "driverSeatHeatingOn"],
+            crate::climate_can::driver_layout_key(),
+        ));
+        services.push(heating_service(
+            1029,
+            ["passengerSeatHeatingLevel", "passengerSeatHeatingOn"],
+            crate::climate_can::passenger_layout_key(),
+        ));""",
+    )
+    replace_once(
+        body_rs,
         "    services.extend(BELTS",
         "    services.retain(|s| crate::climate_can::has_seat(s.iid));\n    services.extend(BELTS",
+    )
+    climate_rs = src / "vehicle_state" / "climate.rs"
+    replace_once(
+        climate_rs,
+        """            zone(
+                518,
+                [
+                    "driverTemperatureOn",
+                    "driverTargetTemperature",
+                    "driverCurrentTemperature",
+                ],
+                "seat_front_left",
+            ),
+            zone(
+                532,
+                [
+                    "passengerTemperatureOn",
+                    "passengerTargetTemperature",
+                    "passengerCurrentTemperature",
+                ],
+                "seat_front_right",
+            ),""",
+        """            zone(
+                518,
+                [
+                    "driverTemperatureOn",
+                    "driverTargetTemperature",
+                    "driverCurrentTemperature",
+                ],
+                crate::climate_can::driver_layout_key(),
+            ),
+            zone(
+                532,
+                [
+                    "passengerTemperatureOn",
+                    "passengerTargetTemperature",
+                    "passengerCurrentTemperature",
+                ],
+                crate::climate_can::passenger_layout_key(),
+            ),""",
     )
     replace_once(
         src / "vehicle_state" / "rules.rs",

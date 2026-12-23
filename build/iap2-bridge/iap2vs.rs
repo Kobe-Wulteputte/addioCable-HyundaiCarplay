@@ -51,12 +51,51 @@ struct Profile {
     vehicle_name: String,
     is_ev: bool,
     is_2d: bool,
+    rhd: bool,
     ultra: bool,
     seats: [u8; 2],
     cmd_all: bool,
     precond_script: Option<String>,
     sli_script: Option<String>,
     tools_script: Option<String>,
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "rhd" => Some(true),
+        "0" | "false" | "no" | "off" | "lhd" => Some(false),
+        _ => None,
+    }
+}
+
+fn detect_rhd() -> bool {
+    if let Ok(ov) = std::fs::read_to_string("/rw_data/om/iap2/rhd")
+        && let Some(b) = parse_bool_flag(&ov)
+    {
+        return b;
+    }
+    if let Ok(live) = std::fs::read_to_string("/run/iap2bt/cpaac.rhd")
+        && let Some(b) = parse_bool_flag(&live)
+    {
+        let cached = if b { "1\n" } else { "0\n" };
+        if Path::new("/rw_data/om/iap2").is_dir()
+            && std::fs::read_to_string("/rw_data/om/iap2/vs_rhd").ok().as_deref() != Some(cached)
+        {
+            let _ = replace("/rw_data/om/iap2/vs_rhd", cached.as_bytes());
+        }
+        return b;
+    }
+    if let Ok(saved) = std::fs::read_to_string("/rw_data/om/iap2/vs_rhd")
+        && let Some(b) = parse_bool_flag(&saved)
+    {
+        return b;
+    }
+    if let Ok(ver) = std::fs::read_to_string("/etc/version.txt")
+        && ver.to_ascii_uppercase().contains(".AUS.")
+    {
+        return true;
+    }
+    false
 }
 
 fn detect_ultra() -> bool {
@@ -209,6 +248,7 @@ impl Profile {
             vehicle_name,
             is_ev,
             is_2d,
+            rhd: detect_rhd(),
             ultra: detect_ultra(),
             seats: climate_can::seats(),
             cmd_all: allowed.allows_all(),
@@ -257,7 +297,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
     rows.push(row(
         "seats",
         "Seats (driver · passenger)",
-        "carseat.left",
+        if p.rhd { "carseat.right" } else { "carseat.left" },
         sec,
         RowKind::Line("-".into()),
     ));
@@ -294,6 +334,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
 
 /// The description in `/info` (`cpaac.vspi`) and the `configResponse` answered here must describe the exact same car.
 fn build_car(p: &Profile) -> VehicleState {
+    climate_can::set_rhd(p.rhd);
     let engines = if p.is_ev {
         Engines {
             combustion: None,
@@ -359,11 +400,12 @@ fn save_seats_and_info(info: &str, saved: &str, profile: &Profile) {
         std::fs::read_to_string(saved).is_ok_and(|s| s == text) || std::fs::write(saved, &text).is_ok();
     let result = write_info_plist(info, profile);
     println!(
-        "[iap2vs] {} profile {} (ev={}, 2d={}, ultra={}, cmd_all={}), seats driver {:?}, passenger {:?}; description {}, {}",
+        "[iap2vs] {} profile {} (ev={}, 2d={}, rhd={}, ultra={}, cmd_all={}), seats driver {:?}, passenger {:?}; description {}, {}",
         uptime(),
         profile.vehicle_name,
         profile.is_ev,
         profile.is_2d,
+        profile.rhd,
         profile.ultra,
         profile.cmd_all,
         climate_can::seat_steps(d),
@@ -386,11 +428,14 @@ fn replace(path: &str, data: &[u8]) -> io::Result<()> {
         let mut label = [0u8; 256];
         unsafe {
             let n = libc::getxattr(old.as_ptr(), name.as_ptr(), label.as_mut_ptr().cast(), label.len());
-            if n > 0 && libc::setxattr(to.as_ptr(), name.as_ptr(), label.as_ptr().cast(), n as usize, 0) != 0
-            {
-                let e = io::Error::last_os_error();
-                let _ = std::fs::remove_file(&new);
-                return Err(e);
+            if n > 0 {
+                if libc::setxattr(to.as_ptr(), name.as_ptr(), label.as_ptr().cast(), n as usize, 0) != 0 {
+                    let e = io::Error::last_os_error();
+                    let _ = std::fs::remove_file(&new);
+                    return Err(e);
+                }
+            } else {
+                let _ = libc::setxattr(to.as_ptr(), name.as_ptr(), b"*".as_ptr().cast(), 1, 0);
             }
         }
     }
@@ -712,10 +757,11 @@ fn run(
     let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
     let (mut up, mut down) = (open(up)?, open(down)?);
     println!(
-        "[iap2vs] {} ready (profile: {}, ev: {}, commands: {:?})",
+        "[iap2vs] {} ready (profile: {}, ev: {}, rhd: {}, commands: {:?})",
         uptime(),
         advertised_profile.vehicle_name,
         advertised_profile.is_ev,
+        advertised_profile.rhd,
         allowed()
     );
 
@@ -944,9 +990,10 @@ fn run(
                             let _ = state.set_history(notice_history.clone());
                         }
                         println!(
-                            "[iap2vs] {} new phone session {tag:08x} ({}, ultra={})",
+                            "[iap2vs] {} new phone session {tag:08x} ({}, rhd={}, ultra={})",
                             uptime(),
                             active_profile.vehicle_name,
+                            active_profile.rhd,
                             active_profile.ultra
                         );
                     }
@@ -1170,8 +1217,8 @@ fn run(
 
         let now = Instant::now();
         if now >= next_housekeeping {
-            next_housekeeping = now + Duration::from_secs(2);
-            // Keep cpaac.vspi synced while no session is active if vs_cmd or scripts changed
+            next_housekeeping = now + Duration::from_secs(if session.is_none() { 1 } else { 2 });
+            // Keep cpaac.vspi synced while no session is active if vs_cmd, cpaac.rhd, or scripts changed
             if session.is_none() {
                 let detected = Profile::detect(allow_path);
                 if detected != advertised_profile {
@@ -1367,6 +1414,7 @@ mod tests {
             vehicle_name: "IONIQ 6".into(),
             is_ev: true,
             is_2d: false,
+            rhd: false,
             ultra: true,
             seats: [6, 6],
             cmd_all: true,
@@ -1418,5 +1466,105 @@ mod tests {
         let n2 = parse_notice("Door open", "IONIQ 6").unwrap();
         assert_eq!((n2.symbol.as_str(), n2.title.as_str(), n2.text.as_str()), ("car", "IONIQ 6", "Door open"));
         assert!(parse_notice("   ", "IONIQ 6").is_none());
+    }
+
+    #[test]
+    fn rhd_swaps_driver_and_passenger_layout_keys_in_climate_and_seats() {
+        fn zone_and_seat_layout(p: &Profile) -> Vec<(i64, String)> {
+            let car = build_car(p);
+            let (_, val) = car.info_entry();
+            let bplist::Value::Dict(top) = val else { panic!("expected dict") };
+            let plugin = top
+                .iter()
+                .find_map(|(k, v)| (k == "pluginConfigs").then_some(v))
+                .and_then(|v| match v {
+                    bplist::Value::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|v| match v {
+                    bplist::Value::Dict(d) => Some(d),
+                    _ => None,
+                })
+                .expect("pluginConfigs[0]");
+            let accs = plugin
+                .iter()
+                .find_map(|(k, v)| (k == "accessories").then_some(v))
+                .and_then(|v| match v {
+                    bplist::Value::Array(a) => Some(a),
+                    _ => None,
+                })
+                .expect("accessories");
+            let mut out = Vec::new();
+            for acc in accs {
+                let bplist::Value::Dict(ad) = acc else { continue };
+                let Some(bplist::Value::Array(svcs)) = ad.iter().find_map(|(k, v)| (k == "services").then_some(v)) else {
+                    continue;
+                };
+                for svc in svcs {
+                    let bplist::Value::Dict(sd) = svc else { continue };
+                    let Some(bplist::Value::Int(iid)) = sd.iter().find_map(|(k, v)| (k == "iid").then_some(v)) else {
+                        continue;
+                    };
+                    let iid = *iid as i64;
+                    if !matches!(iid, 518 | 532 | 1025 | 1029) {
+                        continue;
+                    }
+                    let Some(bplist::Value::Array(chars)) =
+                        sd.iter().find_map(|(k, v)| (k == "characteristics").then_some(v))
+                    else {
+                        continue;
+                    };
+                    for ch in chars {
+                        let bplist::Value::Dict(cd) = ch else { continue };
+                        let is_layout = cd
+                            .iter()
+                            .any(|(k, v)| k == "type" && matches!(v, bplist::Value::Int(0x3600_0065)));
+                        if is_layout
+                            && let Some(bplist::Value::String(s)) =
+                                cd.iter().find_map(|(k, v)| (k == "initialValue").then_some(v))
+                        {
+                            out.push((iid, s.clone()));
+                        }
+                    }
+                }
+            }
+            out.sort_by_key(|(iid, _)| *iid);
+            out
+        }
+
+        climate_can::set_seats([6, 6]);
+        let lhd = Profile {
+            vehicle_name: "IONIQ 5".into(),
+            is_ev: true,
+            is_2d: false,
+            rhd: false,
+            ultra: true,
+            seats: [6, 6],
+            cmd_all: true,
+            precond_script: None,
+            sli_script: None,
+            tools_script: None,
+        };
+        assert_eq!(
+            zone_and_seat_layout(&lhd),
+            vec![
+                (518, "seat_front_left".into()),
+                (532, "seat_front_right".into()),
+                (1025, "seat_front_left".into()),
+                (1029, "seat_front_right".into()),
+            ]
+        );
+
+        let mut rhd = lhd.clone();
+        rhd.rhd = true;
+        assert_eq!(
+            zone_and_seat_layout(&rhd),
+            vec![
+                (518, "seat_front_right".into()),
+                (532, "seat_front_left".into()),
+                (1025, "seat_front_right".into()),
+                (1029, "seat_front_left".into()),
+            ]
+        );
     }
 }
