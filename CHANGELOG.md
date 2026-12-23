@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.9`: Fix `AudioStreamContext` `outputAlsa` (`+0x80`) mono->stereo upmix & heap OOB `SIGSEGV`, add stateful ALSA sample-rate resampler (`24/16 kHz -> 48 kHz`), and capture `aprojection_backtrace.txt` + `cpaac-prev.log` (`#2`))
+
+- **Fix CarPlay Alert/AltAudio 2× "Chipmunk" Prompts & Mid-Session `AppProjection` `SIGSEGV` + Add Stateful ALSA Resampler (`vendor/cpaac.c`, reported by `@Adrixop95` on EU 2024 Hyundai Elantra `CN7_PE` `260820` in Issue #2):**
+  - **Root causes:**
+    1. In `libCarPlayMediaFramework.so` (`260128` & `260820`, `0xaeee..0xb1c4` and `0xca9d`), `AudioStreamContext` stores `DeviceALSA *inputAlsa` (microphone capture, allocated only when `+0x28` `hasInput == 1`) at **`+0x78`** and `DeviceALSA *outputAlsa` (playback) at **`+0x80`**. `AudioStreamPrepare` in `v1.2.4..v1.2.8` read `+0x78` instead of **`+0x80`**, so output-only `101/default` (`alt48k` navigation prompts, `Opus 48000 Hz x1`) and `100/alert` (`mainAlert48k` alert prompts) saw `NULL` and **never activated mono->stereo upmixing on `outputAlsa`**.
+    2. Because `AudioStream`'s output thread (`0xd356..0xd371`) allocates `calloc(1, periodFrames * mBytesPerFrame)` (`2 * N` bytes for 1ch S16_LE) and calls `snd_pcm_writei(alt48k_pcm, buf, N)` on a 2-channel stereo (`4 bytes/frame`) ALSA handle, ALSA read **`4 * N` bytes from a `2 * N`-byte heap buffer** — causing both **2× speed "chipmunk" navigation prompts** and **heap out-of-bounds reads (`SIGSEGV` / `Signal 11` in `AppProjection`)** whenever the buffer sat within `2 * N` bytes of an unmapped page boundary.
+    3. If a 16-bit PCM stream negotiates a sample rate different from its pre-opened ALSA handle (e.g. `24000 Hz` or `16000 Hz` onto a `48000 Hz` handle), channel duplication alone does not convert sample rates.
+  - **Fix:**
+    1. Updated `AudioStreamPrepare` to resolve `outputAlsa` at **`ctx + 0x80`** (never touching `inputAlsa` at `ctx + 0x78`).
+    2. Hooked `snd_pcm_hw_params_set_rate` and `snd_pcm_hw_params_set_rate_near` alongside `snd_pcm_hw_params_set_channels` and added a stateful Q16.16 linear sample-rate resampler + mono-to-stereo upmixer in `snd_pcm_writei` / `snd_pcm_mmap_writei` (with matching `snd_pcm_delay` stream-rate scaling), handling both `1ch -> 2ch` and arbitrary `s_rate -> alsa_rate` (`24 kHz / 16 kHz -> 48 kHz`) cleanly across period boundaries.
+- **Pre-Restart `cpaac-prev.log` Snapshot & Crash Backtrace Collection (`vendor/cpaac.c`, `scripts/collect_logs.sh`, `scripts/flight_collect.sh`, `usb-control/payload.sh`, Issue #2):**
+  - When `AppProjection` restarts, `libcpaac.so` now snapshots the last 256 KB of `/run/iap2bt/cpaac.log` to `/run/iap2bt/cpaac-prev.log` before logging the new instance's `/info` dump.
+  - Fixed `scripts/collect_logs.sh` so `/log_data/backtrace/AppManager_info.txt` (updated on every foreground app switch) no longer overshadows `/log_data/backtrace/aprojection_backtrace.txt` and `AppManager_deregister.txt`; all `*backtrace*` files, `AppManager_deregister.txt`, and `cpaac-prev.log` are now automatically redacted and bundled in `addioCable-bugreport.txt` and `addioCable-logs.tar.gz`.
+
 ## 2026-12-23 (`v1.2.8`: Fix CarPlay TBT imperial `yd/mi` unit detection & near-turn `0x4CC` yards encoding, add OEM `AppNavi` 10-step distance rounding (`#39`), and bundle `IONIQ Tools v2.7.2` with 3-option & 4-option ISLA support)
 
 - **CarPlay TBT Imperial (`yd` / `mi`) Unit Detection, Near-Turn `0x4CC` Yards Encoding & OEM `AppNavi` Distance Rounding (`third_party/ioniq5-mods/iap2-bridge/src/{hud.rs,ev.rs}`, reported by `@SydProom` on UK 2023 IONIQ 5 EU `260128` in Issue #39):**

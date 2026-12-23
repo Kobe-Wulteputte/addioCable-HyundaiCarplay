@@ -439,8 +439,14 @@ redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
+redact_file "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
 redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
 redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
+for _btf in aprojection_backtrace.txt AppManager_deregister.txt AppManager_backtrace.txt; do
+	if [ -f "$LOG_DATA/backtrace/$_btf" ]; then
+		tail -c 65536 "$LOG_DATA/backtrace/$_btf" 2>/dev/null | tr -cd '\11\12\15\40-\176' | redact_stream > "$STAGE/logs/$_btf"
+	fi
+done
 if [ -f "$RUN_DIR/iap2-chanmon.log" ]; then
 	redact_file "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
 elif [ -f "$RW_OM/iap2-chanmon.log" ]; then
@@ -483,12 +489,18 @@ fi
 	echo "== Backtraces & Ramoops =="
 	ls -lt "$LOG_DATA/backtrace" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/backtrace"
 	ls -lt "$LOG_DATA/ramoops" 2>/dev/null | head -n 20 || echo "no $LOG_DATA/ramoops"
-	_newest_bt=$(ls -t "$LOG_DATA/backtrace"/* 2>/dev/null | head -n 1)
-	if [ -n "$_newest_bt" ] && [ -f "$_newest_bt" ]; then
-		echo "-- newest backtrace ($_newest_bt, last 8 KB) --"
-		tail -c 8192 "$_newest_bt" 2>/dev/null | tr -cd '\11\12\15\40-\176'
+	for _bt in $(ls -t "$LOG_DATA/backtrace"/*backtrace* 2>/dev/null | head -n 6); do
+		[ -f "$_bt" ] || continue
+		echo "-- backtrace ($_bt, last 16 KB) --"
+		tail -c 16384 "$_bt" 2>/dev/null | tr -cd '\11\12\15\40-\176'
 		echo ""
-	fi
+	done
+	for _am in "$LOG_DATA/backtrace/AppManager_deregister.txt" "$LOG_DATA/backtrace/AppManager_info.txt"; do
+		[ -f "$_am" ] || continue
+		echo "-- AppManager ($_am, last 8 KB) --"
+		tail -c 8192 "$_am" 2>/dev/null | tr -cd '\11\12\15\40-\176'
+		echo ""
+	done
 	echo "== dmesg (last 300 lines) =="
 	dmesg 2>/dev/null | tail -n 300 || echo "dmesg unavailable"
 } | redact_stream > "$STAGE/logs/kernel-and-crashes.txt"
@@ -521,6 +533,7 @@ EOF
 	append_section "CONTROL.log" "$STAGE/logs/CONTROL.log" 24576
 	append_section "iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 40960
 	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
+	append_section "cpaac-prev.log (pre-restart tail)" "$STAGE/logs/cpaac-prev.log" 32768
 	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
 	append_section "iap2vs.log (CarPlay Ultra)" "$STAGE/logs/iap2vs.log" 40960
 	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768
