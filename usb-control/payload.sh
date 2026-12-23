@@ -761,9 +761,6 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 			log "deploy: USB Wi-Fi staging failed"
 			exit 1
 		fi
-		if grep -qx 'bluetooth: NDG vbtd-63' "$usb_root/INSTALL.log"; then
-			cp "$usb_root/iap2/usb-wifi/ndg63.sh" "$uw.new/ndg63.sh" || exit 1
-		fi
 		chsmack -a '_' "$uw.new" "$uw.new"/* "$uw.new"/*/* 2>/dev/null || true
 		rm -rf "$uw.old"
 		[ ! -d "$uw" ] || mv "$uw" "$uw.old" || exit 1

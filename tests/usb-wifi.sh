@@ -86,8 +86,7 @@ for bus in pci sdio; do
     refuse sh "$pkg/usb-wifi.sh" load DK
     rm -r "$d"
 done
-# Standalone EV6 vbtd-63: active daemon is vbtd-63, no NDG provider running (pidof stub returns
-# nothing), so preflight must accept it via the ported receive-tap patch, not the NDG path.
+# EV6 vbtd-63: preflight accepts it via the ported receive-tap patch.
 touch app/bin/vbtd-63
 rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-63" tmp/vbtd
 preflight 'bluetooth: vbtd-63 patch'
@@ -112,11 +111,9 @@ grep -q '88x2bu.ko rtw_country_code=DK' inserted
 sh staged/usb-wifi.sh bound
 sh staged/usb-wifi.sh load DK
 [ "$(wc -l < inserted)" -eq 1 ]
-sh staged/usb-wifi.sh bind-test
-[ "$(wc -l < inserted)" -eq 1 ]
 rm sys/class/net/wlan0/device
 rmdir sys/class/net/wlan0/phy80211 sys/class/net/wlan0
-sh staged/usb-wifi.sh bind-test
+sh staged/usb-wifi.sh load DK
 [ "$(wc -l < inserted)" -eq 2 ]
 rm "$usb/1/iface/driver"
 refuse sh staged/usb-wifi.sh bound

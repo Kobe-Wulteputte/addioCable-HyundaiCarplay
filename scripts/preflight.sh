@@ -102,14 +102,8 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			v63=$(hash "$ROOT/app/bin/vbtd-63")
 			say "vbtd-63 sha256: $v63"
 			[ "$v63" = "$VBTD63_SHA_260128" ] || fail "stock vbtd-63 is not the supported 260128 daemon"
-			# Prefer an already-running NDG Bluetooth-only provider if one is staged and ready;
-			# otherwise fall back to the standalone vbtd-63 receive-tap patch (same shape as vbtd-51).
-			ndg="${usb%/*}/ndg63.sh"
-			if [ -f "$ndg" ] && . "$ndg" && identity=$(ndg63_verify "$ROOT") && ndg63_ready "$identity" "$ROOT"; then
-				say "bluetooth: NDG vbtd-63"
-			else
-				say "bluetooth: vbtd-63 patch"
-			fi
+			# The standalone vbtd-63 receive-tap patch (same shape as vbtd-51).
+			say "bluetooth: vbtd-63 patch"
 		else
 			[ "$active" = "$VBTD" ] || pidof vbtd-51 >/dev/null 2>&1 ||
 				fail "USB Wi-Fi requires a supported active Bluetooth daemon"

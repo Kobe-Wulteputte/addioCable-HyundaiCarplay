@@ -28,9 +28,10 @@ patched `vbtd`, the unit's framework libraries and firmware, `unit-bin/`, `logs/
 
 ## USB Wi-Fi
 
-The release builder extracts the [NDG USB Wi-Fi module](https://github.com/arvkmr/ndg/tree/479a5733e4376e5e0c899fab3dcdc16702d8a739/tooling/modules/usb-wifi)
-from arvkmr/ndg. The NDG loader and selector retain their GPLv3 license.
-The [driver source and build recipe](https://github.com/arvkmr/ndg/tree/479a5733e4376e5e0c899fab3dcdc16702d8a739/third_party/usb-wifi)
-identify the Realtek and Linux driver sources. The package includes the GPLv2
-text, Realtek notices and the Ralink license for unmodified rt2870.bin.
-See [USB Wi-Fi](docs/USB-WIFI.md) for the corresponding source archive.
+The USB Wi-Fi loader and selector (`third_party/usb-wifi/package`) are part of
+addioCable (GPL-3.0-or-later). The kernel modules are built in CI from the
+[driver source and build recipe](third_party/usb-wifi), which pins the Realtek
+and Linux 4.1.27 sources by hash. The package includes the GPLv2 text, Realtek
+notices and the Ralink license for unmodified rt2870.bin. Releases publish
+`usb-wifi-source.tar.gz` as the corresponding source; see
+[USB Wi-Fi](docs/USB-WIFI.md).

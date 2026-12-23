@@ -39,12 +39,16 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
 
+      - name: Build USB Wi-Fi drivers from pinned upstream sources
+        # Every module is compiled here from hash-pinned GPLv2 sources and must match
+        # third_party/usb-wifi/package/etc/SHA256SUMS byte for byte.
+        run: ./scripts/build-usb-wifi-drivers.sh dist/usb-wifi-drivers
+
       - name: Verify USB Wi-Fi selection and prepare corresponding source
         run: |
           ./tests/usb-wifi.sh
           ./tests/usb-startup.sh
           ./tests/usb-workers.sh
-          ./tests/ndg63.sh
           mkdir -p dist/zips
           ./scripts/package-usb-wifi.sh dist/wifi-check dist/zips/usb-wifi-source.tar.gz
 
