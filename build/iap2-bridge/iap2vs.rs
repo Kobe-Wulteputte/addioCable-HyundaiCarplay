@@ -99,13 +99,36 @@ fn detect_rhd() -> bool {
 }
 
 fn detect_ultra() -> bool {
+    if std::env::var("IAP2VS_ULTRA").ok().as_deref() == Some("1") {
+        return true;
+    }
     if Path::new("/rw_data/om/iap2/vs_classic").exists() {
         return false;
     }
     if Path::new("/run/iap2bt").is_dir() && Path::new("/run/iap2bt/cpaac.ids").exists() {
         return Path::new("/run/iap2bt/cpaac.ultra").exists();
     }
-    true
+    Path::new("/rw_data/om/iap2/vs_ultra").exists()
+}
+
+fn detect_vehicle_dark() -> Option<bool> {
+    if let Ok(raw) = std::fs::read_to_string("/run/iap2bt/cpaac.theme") {
+        let t = raw.trim().to_ascii_lowercase();
+        let m = t.strip_prefix("theme=").unwrap_or(&t);
+        match m {
+            "sensor" | "stock" => return None,
+            "dark" | "night" => return Some(true),
+            "light" | "day" => return Some(false),
+            _ => {}
+        }
+    }
+    if Path::new("/tmp/GUI_THEME_NIGHT").exists() {
+        return Some(true);
+    }
+    if Path::new("/tmp/GUI_THEME_DAY").exists() {
+        return Some(false);
+    }
+    None
 }
 
 fn detect_non_ev_powertrain() -> bool {
@@ -950,6 +973,9 @@ fn run(
                         active_profile = advertised_profile.clone();
                         state = build_car(&active_profile);
                         ui_sync.reopen();
+                        if let Some(dark) = detect_vehicle_dark() {
+                            let _ = ui_sync.set_dark(dark);
+                        }
                         goals.clear();
                         if !frames.has_climate_frames() {
                             spawn_initial_can_query(sender_prog.clone(), "new phone session without climate frames");
@@ -1313,6 +1339,13 @@ fn run(
                         break;
                     }
                     answers.extend(updates);
+                }
+            }
+            if active_profile.ultra
+                && let Some(dark) = detect_vehicle_dark()
+            {
+                for r in ui_sync.set_dark(dark) {
+                    raw_answers.push((2, r));
                 }
             }
             if !raw_answers.is_empty() {
