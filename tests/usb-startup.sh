@@ -111,6 +111,36 @@ for scenario in missing cancel duplicate late very_late no_ap no_dhcp delayed_dh
     done
 done
 echo 'USB startup ordering checks passed (42 cases)'
+# boot (the unit before vbtd.service and the launcher): with the adapter already plugged in, return
+# into the fast start-at-boot path (early binds + bootrun); without it, hand over to the watcher.
+cat > boot.sh <<'SH'
+set -u
+OM=om USB_WIFI=om/iap2/usb-wifi USB_LOCK=lock R=run B=b
+. ./coordinator
+sleep(){ echo tick >> events; }
+setsid(){ echo "spawned $*" >> events; }
+usb_enter "$1"
+echo "returned early=$USB_EARLY" >> events
+SH
+for case in present absent bootrun wiredboot; do
+    : > events; rm -f adapter om/iap2/wiredboot om/iap2-usb-watch.log
+    case "$case" in present|bootrun|wiredboot) touch adapter ;; esac
+    [ "$case" != wiredboot ] || touch om/iap2/wiredboot
+    mode=boot; [ "$case" != bootrun ] || mode=bootrun
+    sh boot.sh "$mode"
+    sleep 0.3
+    case "$case" in
+        present) grep -qx 'returned early=1' events && ! grep -q spawned events
+                 grep -q 'fast start' om/iap2-usb-watch.log ;;
+        absent)  ! grep -q returned events && grep -q 'spawned sh boot.sh usbboot' events
+                 [ "$(grep -c tick events)" = 3 ]
+                 grep -q 'background watcher takes over' om/iap2-usb-watch.log ;;
+        bootrun) grep -qx 'returned early=1' events ;;
+        wiredboot) ! grep -q returned events && ! grep -q spawned events ;;
+    esac
+done
+rm -f om/iap2/wiredboot
+echo 'USB boot path checks passed (4 cases)'
 : > events
 echo 0 > om/iap2/boot.trial
 # A 63 deployment must never call the 51 patch or restart path.

@@ -158,18 +158,18 @@ select_vbtd_profile(){
     [ -n "$_rt" ] && [ -e "$_rt" ] && _st=$_rt
   fi
   if [ -z "$_st" ] || [ ! -e "$_st" ]; then
-    # Symlink already replaced (re-entry) or absent: pick the on-disk stock whose sha matches a
-    # known profile, preferring vbtd-63 (the EV6's active daemon) then vbtd-51.
-    for _cand in /app/bin/vbtd-63 /app/bin/vbtd-51; do
-      [ -f "$_cand" ] || continue
-      _cs=$(sha "$_cand")
-      if { [ -n "${VBTD_VBTD63_STOCK_SHA:-}" ] && [ "$_cs" = "$VBTD_VBTD63_STOCK_SHA" ]; } ||
-         [ "$_cs" = "${VBTD_260128_STOCK_SHA:-}" ] ||
-         { [ -n "${VBTD_260820_STOCK_SHA:-}" ] && [ "$_cs" = "$VBTD_260820_STOCK_SHA" ]; }; then
-        _st=$_cand; break
-      fi
-    done
-    [ -n "$_st" ] || _st=/app/bin/vbtd-51
+    # Symlink already replaced by our patched file (re-entry): the stock this boot patched.
+    _rec=$(cat "$R/vbtd.stock" 2>/dev/null)
+    case "$_rec" in /app/bin/vbtd-51|/app/bin/vbtd-63) [ -e "$_rec" ] && _st=$_rec ;; esac
+  fi
+  if [ -z "$_st" ] || [ ! -e "$_st" ]; then
+    # Symlink not made yet (the boot unit runs before vbtd.service): the firmware's own rule from
+    # /etc/setup_bt_patchram.sh - PCB 11 and 12 run vbtd-63, every other board vbtd-51. Both
+    # binaries ship on every unit, so which files exist says nothing about the board.
+    case "$(cat /sys/module/micom/parameters/pcb_version 2>/dev/null)" in
+      11|12) _st=/app/bin/vbtd-63 ;;
+      *) _st=/app/bin/vbtd-51 ;;
+    esac
   fi
   VBTD_STOCK_PATH=$_st
   _ss=$(sha "$_st")
@@ -1850,7 +1850,12 @@ connect_early=20"
   fi
   # Wi-Fi: the OEM station stack off, the driver in, then the AP
   evict_oem_wifi
-  [ -e /sys/class/net/wlan0 ] || load_wifi
+  if [ "${USB_EARLY:-0}" = 1 ]; then
+    # USB adapter present at boot (usb_enter boot): its driver instead of bcmdhd
+    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { L "USB Wi-Fi: driver load or binding failed"; exit 1; }
+  else
+    [ -e /sys/class/net/wlan0 ] || load_wifi
+  fi
   if ap_up_saved; then ap_finish
   else L "full AP setup"; ap_up; fi
   write_ids   # again, now that wlan0 (the deviceID) exists
@@ -1872,7 +1877,8 @@ connect_early=20"
     echo 0 > "$TRIAL"
     [ -f "$OM/iap2/hudshim.trial" ] && echo 0 > "$OM/iap2/hudshim.trial"
     L "came up: start at boot OK (trial reset)"
-    hudshim_up
+    if [ "${USB_EARLY:-0}" = 1 ]; then start_ap_keeper   # restarts the AP if the USB radio drops
+    else hudshim_up; fi
     lane_send
     ap_on_air && { sed '/^connect_early=/d' "$CONF" > "$CONF.save" && mv "$CONF.save" "$CONF"; boot_cache_save; }
   else

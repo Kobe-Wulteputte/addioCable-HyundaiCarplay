@@ -15,6 +15,19 @@ usb_watch(){
         >> "$USB_WATCH_LOG" 2>/dev/null || :
 }
 
+USB_EARLY=0
+# The boot unit has a 20 s budget and the launcher waits on it: allow the adapter 3 s to enumerate.
+usb_adapter_at_boot(){
+    _n=0
+    until sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1; do
+        [ "$_n" -lt 3 ] || { usb_watch "boot: no adapter yet - background watcher takes over"; return 1; }
+        sleep 1
+        _n=$((_n + 1))
+    done
+    : > "$USB_WATCH_LOG" 2>/dev/null
+    usb_watch "boot: supported adapter present - fast start (early binds + bootrun)"
+}
+
 usb_enabled(){
     [ ! -f "$OM/iap2/wiredboot" ] &&
         { [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ]; }
@@ -22,11 +35,22 @@ usb_enabled(){
 
 usb_enter(){
     case "$1" in
-        hudshimearly|hudshimwait|bootrun) exit 0 ;;
+        hudshimearly|hudshimwait) exit 0 ;;
         boot)
             usb_enabled || exit 0
+            # Adapter already plugged in: the fast start-at-boot path, as for a built-in radio.
+            # The early part binds the patched vbtd and the audio shim before vbtd.service and the
+            # launcher start, so nothing is restarted and the phone's Bluetooth link is never
+            # dropped; bootrun then starts iap2bt at once and brings the AP up from the saved
+            # config. Without an adapter at boot, the background worker waits for one instead.
+            if [ "$USB_NDG63" = 0 ] && usb_adapter_at_boot; then
+                USB_EARLY=1
+                return
+            fi
             setsid sh "$0" usbboot </dev/null >/dev/null 2>&1 &
             exit 0 ;;
+        # Started only by the early boot part above, after it found the adapter.
+        bootrun) USB_EARLY=1; return ;;
         off|uninstall)
             if [ -d "$USB_LOCK" ]; then
                 : > "$USB_LOCK/cancel"
