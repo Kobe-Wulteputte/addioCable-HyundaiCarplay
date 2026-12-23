@@ -7,9 +7,9 @@
 //! in JacobPantuso/numen-docs, docs/cluster-and-hud.md), and writes them to the micom UART the way
 //! micommanager does:
 //!   0x4CC maneuver   `<mode> 00 00 <arrow> <metres LE> 00 00` within 400 m (mode 0D turn, 1F
-//!                    U-turn, 60+k/C0+k roundabout, 71 destination; arrow = clockwise angle in
-//!                    7.5 degree steps), `<HUD code> 00 00 ff <metres LE> f0 00` up to 999 m,
-//!                    else `<HUD code> 00 00 ff <km LE> f1 <tenths<<4>`; 09/0A calculating,
+//!                    U-turn, 20 RHT / 21 LHT 3D roundabout, 71 destination; arrow = clockwise
+//!                    angle in 7.5 degree steps), `<HUD code> 00 00 ff <metres LE> f0 00` up to
+//!                    999 m, else `<HUD code> 00 00 ff <km LE> f1 <tenths<<4>`; 09/0A calculating,
 //!                    03 guidance ended
 //!   0x63E distances  `<t1<<4|u1> <u2<<4|t2> <d1 LE> <d2 LE> <d3 LE>` (this turn, next turn;
 //!                    u=0 m, 1 km, 2 mi, 4 yd, F none; t = tenths). 0x641 only on guidance end.
@@ -359,19 +359,15 @@ fn roundabout(exit_angle: Option<i16>, left_hand: bool) -> Look {
 }
 
 fn roundabout_for_profile(exit_angle: Option<i16>, left_hand: bool, profile: Profile) -> Look {
+    let _ = profile;
     let base = if left_hand { 0xC0 } else { 0x60 };
     let (k, arrow) = exit_angle.map_or((0, 0x00), roundabout_octant);
     let code = base + k;
-    let mode = match profile {
-        // IONIQ 6 built-in nav (RHT, 2026-12-22 16:46/16:47): within 400 m of a roundabout 0x4CC
-        // d0 is 0x20 with the exit in `arrow` (`20 00 00 24 2c 01 00 00`, 3/4 left at 300 m;
-        // `20 00 00 0c 90 01 00 00`, 1/4 right at 400 m) and the cluster draws its 3D roundabout
-        // view. Left-hand traffic keeps 0xC0+k (no capture yet).
-        Profile::Gen3 => if left_hand { code } else { 0x20 },
-        // OEM 2D AppNavi (`sendClusterTurnData_Linux`) uses 0x21 (LHT clockwise) / 0x20 (RHT
-        // anticlockwise) with `dir = arrow` within 400 m, and `0xC0+k` / `0x60+k` + `dir = 0xFF` far.
-        Profile::Classic2D => if left_hand { 0x21 } else { 0x20 },
-    };
+    // Factory AppNavi (`Navi::CLUSTER::Turn::CInformation::SetCaseRotary`) emits `0x21` for LHT
+    // clockwise 3D roundabouts and `0x20` for RHT counter-clockwise 3D roundabouts with the exit
+    // direction in `arrow` within 400 m across both Classic2D (`0x115`) and Gen3 (`0x4CC`), while
+    // `0xC0+k` / `0x60+k` with `arrow = 0xFF` are the far (> 400 m) and F2 TBT-list icon codes.
+    let mode = if left_hand { 0x21 } else { 0x20 };
     Look { code, arrow, mode }
 }
 
@@ -419,7 +415,18 @@ pub fn look_for_profile(m: &RouteGuidanceManeuverUpdate, profile: Profile) -> Lo
         48 => l(0x44, 0x12),                   // sharp right
         49 => l(0x47, 0x2A),                   // slight left
         50 => l(0x42, 0x06),                   // slight right
-        _ => l(0x41, 0x00),                    // straight, follow road, ramps on, ferries, ...
+        9 | 51 => match m.exit_angle.unwrap_or(0) {
+            a if a >= 15 => match profile {
+                Profile::Gen3 => l(0x42, 0x06),
+                Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+            },
+            a if a <= -15 => match profile {
+                Profile::Gen3 => l(0x47, 0x2A),
+                Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
+            },
+            _ => l(0x41, 0x00),
+        },
+        _ => l(0x41, 0x00),                    // straight, follow road, ferries, ...
     }
 }
 
@@ -613,11 +620,83 @@ struct Route {
     time_remaining: Option<u64>,
     road: Option<String>,
     dest: Option<String>,
+    source: Option<String>,
     lane_index: Option<u16>,
     lanes_shown: bool,
     near: bool,
     maneuvers: BTreeMap<u16, RouteGuidanceManeuverUpdate>,
     lanes: BTreeMap<u16, LaneGuidanceInformation>,
+}
+
+impl Route {
+    fn is_google_maps(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("google"))
+    }
+
+    /// Active slice of `self.current`, skipping any leading `ProceedToRoute` (`maneuver_type == 11`)
+    /// depart stub when an actual maneuver follows it (e.g. `[0, 1]` at route start).
+    fn active_current(&self) -> &[u16] {
+        let mut s = self.current.as_slice();
+        while s.len() > 1 {
+            let is_proceed = self
+                .maneuvers
+                .get(&s[0])
+                .and_then(|m| m.maneuver_type)
+                .is_some_and(|t| t == 11);
+            if is_proceed {
+                s = &s[1..];
+            } else {
+                break;
+            }
+        }
+        s
+    }
+
+    /// Returns `(primary_maneuver_idx, list_after_idx)`:
+    /// - `primary_maneuver_idx` is always the first active maneuver (`active[0]`), which is the
+    ///   immediate upcoming turn `distance_to_maneuver` counts down to in both Apple Maps and
+    ///   Google Maps (or the first non-`ProceedToRoute` queued maneuver when `current` is empty
+    ///   and `dist_to_maneuver` is already known).
+    /// - `list_after_idx` is the base index after which the cluster TBT list's "next" slots
+    ///   (`+1`, `+2`) start:
+    ///   - Google Maps puts `[current_turn, next_turn_preview]` in `current_maneuver_list` (with
+    ///     `distance_between == None` on subsequent maneuvers), so `next_turn` starts at
+    ///     `primary_maneuver_idx + 1` (`list_after_idx == primary_maneuver_idx`).
+    ///   - Apple Maps groups a compound/refined current junction as `[a, b]` (both carrying the
+    ///     current junction's `distance_between: Some(_)`) and jumps to `b + 1` after that single
+    ///     junction completes, so `list_after_idx == b` (`active.last()`).
+    fn primary_and_list_base(&self, arrived: bool) -> (Option<u16>, Option<u16>) {
+        let active = self.active_current();
+        if let Some(&first) = active.first() {
+            let list_base = match active.last().copied() {
+                Some(last)
+                    if last > first
+                        && !self.is_google_maps()
+                        && self
+                            .maneuvers
+                            .get(&last)
+                            .and_then(|m| m.distance_between)
+                            .is_some() =>
+                {
+                    last
+                }
+                _ => first,
+            };
+            return (Some(first), Some(list_base));
+        }
+        if !arrived && self.dist_to_maneuver.is_some() {
+            let fallback = self
+                .maneuvers
+                .iter()
+                .find(|(_, m)| m.maneuver_type != Some(11))
+                .or_else(|| self.maneuvers.iter().next())
+                .map(|(&idx, _)| idx);
+            return (fallback, fallback);
+        }
+        (None, None)
+    }
 }
 
 pub struct Hud {
@@ -837,9 +916,14 @@ impl Hud {
                 log!("hud: maneuver #{i} type {:?} side {:?} junction {:?} exit angle {:?} angles {:?} after {:?} \
                       between {:?} m lanes {:?}", m.maneuver_type, m.driving_side, m.junction_type, m.exit_angle,
                      m.junction_element_angles, m.after_maneuver_road_name, m.distance_between, m.linked_lane_guidance);
+                if i == 0 && matches!(self.route.state, Some(5)) {
+                    // New maneuver table arriving during an in-place reroute (`state == 5` without an
+                    // intervening `state == 0`/`3`): drop stale tail indices from the previous route.
+                    self.route.maneuvers.clear();
+                }
                 self.route.maneuvers.insert(i, m);
+                let (cur, list_base) = self.route.primary_and_list_base(self.route.state == Some(2));
                 while self.route.maneuvers.len() > MAX_MANEUVERS {
-                    let cur = self.route.current.last().copied();
                     let evict_first = self.route.maneuvers.keys().next().copied()
                         .is_some_and(|first| cur.is_some_and(|c| first < c));
                     if evict_first {
@@ -848,9 +932,9 @@ impl Hud {
                         self.route.maneuvers.pop_last();
                     }
                 }
-                let relevant = match self.route.current.last().copied() {
-                    Some(c) => i >= c && i <= c.saturating_add(2),
-                    None => i <= 2 && self.route.dist_to_maneuver.is_some(),
+                let relevant = match (cur, list_base) {
+                    (Some(c), Some(lb)) => i >= c && i <= lb.saturating_add(2),
+                    _ => i <= 2 && self.route.dist_to_maneuver.is_some(),
                 };
                 if !relevant {
                     return;
@@ -904,11 +988,19 @@ impl Hud {
         let r = &mut self.route;
         if m.state == Some(0) {
             *r = Route::default();
-        } else if matches!(m.state, Some(3) | Some(5)) {
+        } else if m.state == Some(3) && r.state != Some(3) {
+            // Fresh route calculation (`state == 3`): clear stale maneuvers/lanes from any prior
+            // route. Do NOT wipe `current` or `dist_to_maneuver` on transient `state == 5`
+            // (rerouting): `frames()` already renders `0x0A` while `state == 5`, and delta-encoded
+            // `0x5201` updates returning to `state == 1` on the same route omit unchanged
+            // `current_maneuver_list` / `distance_to_maneuver` TLVs.
+            r.maneuvers.clear();
+            r.lanes.clear();
             r.current.clear();
             r.dist_to_maneuver = None;
             r.near = false;
         }
+        let prev_primary = r.primary_and_list_base(r.state == Some(2)).0;
         let before = (
             r.state,
             r.current.clone(),
@@ -917,6 +1009,9 @@ impl Hud {
             r.dist_to_maneuver.is_some(),
         );
         r.state = m.state.or(r.state);
+        if let Some(src) = m.source_name {
+            r.source = Some(src);
+        }
         if let Some(list) = m.current_maneuver_list.as_deref() {
             let parsed: Vec<u16> = list.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
             if !parsed.is_empty() || !matches!(r.state, Some(1) | Some(6)) {
@@ -926,7 +1021,8 @@ impl Hud {
         r.dist_to_maneuver = m.distance_to_maneuver.or(r.dist_to_maneuver);
         r.dist_to_maneuver_units = m.distance_to_maneuver_units.or(r.dist_to_maneuver_units);
         r.dist_remaining_units = m.distance_remaining_units.or(r.dist_remaining_units);
-        if before.1 != r.current {
+        let next_primary = r.primary_and_list_base(r.state == Some(2)).0;
+        if prev_primary != next_primary {
             r.near = false;
         }
         if let Some(d) = r.dist_to_maneuver {
@@ -1315,14 +1411,7 @@ impl Hud {
             return Some(f);
         }
         let arrived = r.state == Some(2);
-        // Apple Maps sends two indexes while one maneuver hands over to the next (`[1, 2]`, then
-        // `[3]`): the last one is the maneuver it shows first and counts down to (IONIQ 6,
-        // 2026-12-22: with the first, the cluster showed #2 as "next" and hid the roundabout #3).
-        let cur = r.current.last().copied().or_else(|| {
-            (!arrived && r.dist_to_maneuver.is_some())
-                .then(|| r.maneuvers.keys().next().copied())
-                .flatten()
-        });
+        let (cur, list_base) = r.primary_and_list_base(arrived);
         let m = cur.and_then(|i| r.maneuvers.get(&i));
         let lk = if arrived {
             Look { code: 0x71, arrow: 0, mode: 0x71 }
@@ -1389,7 +1478,7 @@ impl Hud {
                         }
                     }
                 };
-                let next = |k: u16| cur.and_then(|c| r.maneuvers.get(&(c + k)));
+                let next = |k: u16| list_base.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
                 // Google Maps leaves distance_between unset on most maneuvers: send "no distance"
                 // (unit F) rather than 0 m.
                 let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().and_then(|n| n.distance_between);
@@ -1465,7 +1554,7 @@ impl Hud {
                 let list_dist = |m: u32| -> (u8, u8, [u8; 2]) {
                     if m < 1000 { (0, 0, be(m.min(9999))) } else { (1, ((m % 1000) / 100) as u8, be((m / 1000).min(999))) }
                 };
-                let next = |k: u16| cur.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
+                let next = |k: u16| list_base.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
                 let items: Vec<(u8, u32)> = if arrived {
                     Vec::new()
                 } else {
@@ -2008,10 +2097,10 @@ mod tests {
         assert_eq!(roundabout(Some(-90), false), Look { code: 0x69, arrow: 0x24, mode: 0x20 });
         assert_eq!(roundabout(Some(-45), false), Look { code: 0x6B, arrow: 0x2A, mode: 0x20 });
 
-        // LHT (clockwise 0xC0 + k, e.g. Australia / UK)
-        assert_eq!(roundabout(Some(0), true), Look { code: 0xC0, arrow: 0x00, mode: 0xC0 });
-        assert_eq!(roundabout(Some(90), true), Look { code: 0xC3, arrow: 0x0C, mode: 0xC3 });
-        assert_eq!(roundabout(Some(-90), true), Look { code: 0xC9, arrow: 0x24, mode: 0xC9 });
+        // LHT (clockwise 0xC0 + k far/list, near mode 0x21 3D roundabout view as AppNavi SetCaseRotary sends)
+        assert_eq!(roundabout(Some(0), true), Look { code: 0xC0, arrow: 0x00, mode: 0x21 });
+        assert_eq!(roundabout(Some(90), true), Look { code: 0xC3, arrow: 0x0C, mode: 0x21 });
+        assert_eq!(roundabout(Some(-90), true), Look { code: 0xC9, arrow: 0x24, mode: 0x21 });
 
         let rb_man = |i: u16, kind: u8, side: Option<u8>, angle: Option<i16>, road: &str| RouteGuidanceManeuverUpdate {
             display_component_id: Some(0),
@@ -2029,7 +2118,7 @@ mod tests {
             linked_lane_guidance: None,
             exit_info: None,
         };
-        assert_eq!(look(&rb_man(0, 19, Some(1), None, "U")), Look { code: 0xC6, arrow: 0x18, mode: 0xC6 });
+        assert_eq!(look(&rb_man(0, 19, Some(1), None, "U")), Look { code: 0xC6, arrow: 0x18, mode: 0x21 });
         assert_eq!(look(&rb_man(0, 19, Some(0), None, "U")), Look { code: 0x66, arrow: 0x18, mode: 0x20 });
 
         let upd_near = |cur: u16, to: u32| {
@@ -2039,13 +2128,13 @@ mod tests {
             u.encode()
         };
 
-        // Gen3 near roundabout (103 m): 0x4CC keeps 0xC0 (not 0x0D), list sends [0xC0, 0xC3]
+        // Gen3 LHT near roundabout (103 m): 0x4CC uses 0x21 (clockwise 3D roundabout), list sends [0xC0, 0xC3]
         let mut h3 = hud();
         h3.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h3.on_frame(&rb_man(1, 28, Some(1), Some(90), "Next Rd").encode());
         h3.on_frame(&upd_near(0, 103));
         let f3 = h3.frames().unwrap();
-        assert_eq!(f3.can[0], (0x4CC, [0xC0, 0, 0, 0x00, 0x67, 0x00, 0x00, 0x00]));
+        assert_eq!(f3.can[0], (0x4CC, [0x21, 0, 0, 0x00, 0x67, 0x00, 0x00, 0x00]));
         assert_eq!(f3.can[2].1[7], 30);
         assert_eq!(f3.list, Some(text_list(&[0xC0, 0xC3], "The Broadway")));
 
@@ -2553,7 +2642,7 @@ mod tests {
         // 3. LHT (Australia / UK: turn_side=1) clockwise roundabout 1st exit left (turn_angle=90, turn_number=1) at 150 m
         h.on_aa_nav_packet("T\t1\t13\t90\t1\tPacific Hwy\nD\t150\t12\t150000\t1\n");
         let f = h.frames().expect("AA LHT roundabout");
-        assert_eq!(f.can[0], (0x4CC, [0xC9, 0, 0, 0x24, 0x96, 0, 0, 0]));
+        assert_eq!(f.can[0], (0x4CC, [0x21, 0, 0, 0x24, 0x96, 0, 0, 0]));
 
         // 4. Imperial distance (unit=4 miles, 1.5 mi = 2414 m) -> nibble 2, 1.5 mi
         h.on_aa_nav_packet("T\t1\t9\t-1\t-1\tI-95 N\nD\t2414\t90\t1500\t4\n");
@@ -2839,5 +2928,146 @@ mod tests {
         assert!(!h.arrived_latched);
         assert!(h.active);
         assert!(h.frames().is_some());
+    }
+
+    #[test]
+    fn google_maps_and_apple_maps_multi_maneuver_lists_and_reroute_transitions_stay_in_sync() {
+        // 1. Replays Issue #19 (2023 IONIQ 6 AU RHD, driving_side = Some(1), Google Maps on CarPlay):
+        //    #0 ProceedToRoute (11), #1 LeftTurn (1), #2 RoundaboutExit3 (+90 deg), #3 RoundaboutExit2 (0 deg),
+        //    #4 RightTurn (2), #5 RightTurn (2).
+        let gm_man = |i: u16, kind: u8, angle: Option<i16>, road: &str| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(road.into()),
+                distance_between: None,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: Some(1),
+                junction_type: angle.map(|_| 1),
+                junction_element_angles: Vec::new(),
+                exit_angle: angle,
+                linked_lane_guidance: None,
+                exit_info: None,
+            }
+            .encode()
+        };
+        let gm_upd = |cur: &[u16], to: Option<u32>, state: Option<u8>| {
+            let list = (!cur.is_empty()).then(|| {
+                cur.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>()
+            });
+            RouteGuidanceUpdate {
+                display_component_id: Some(0),
+                state,
+                maneuver_state: None,
+                current_road_name: Some("Approach Rd".into()),
+                destination_name: Some("Sydney".into()),
+                eta: None,
+                time_remaining: Some(300),
+                distance_remaining: Some(2000),
+                distance_remaining_display: None,
+                distance_remaining_units: None,
+                distance_to_maneuver: to,
+                distance_to_maneuver_display: None,
+                distance_to_maneuver_units: None,
+                current_maneuver_list: list,
+                maneuver_count: Some(6),
+                visible_in_app: Some(true),
+                lane_guidance_index: None,
+                lane_guidance_count: None,
+                lane_guidance_shown: Some(false),
+                source_name: Some("Google Maps".into()),
+                source_supports_route_guidance: Some(true),
+                destination_time_zone_offset_minutes: None,
+            }
+            .encode()
+        };
+
+        let mut h = Hud::new_for_car("", "auto", "Ioniq 6");
+        assert_eq!(h.profile, Profile::Gen3);
+        h.on_frame(&gm_upd(&[], None, Some(3)));
+        h.on_frame(&gm_man(0, 11, None, "Start St"));
+        h.on_frame(&gm_man(1, 1, None, "Turn 1 Left"));
+        h.on_frame(&gm_man(2, 30, Some(90), "Roundabout 1 Right"));
+        h.on_frame(&gm_man(3, 29, Some(0), "Roundabout 2 Straight"));
+        h.on_frame(&gm_man(4, 2, None, "Turn 4 Right"));
+        h.on_frame(&gm_man(5, 2, None, "Turn 5 Right"));
+
+        // At route start `[0, 1]`: skips #0 (ProceedToRoute=11) -> primary is #1 (LeftTurn 0x46, arrow 0x24).
+        h.on_frame(&gm_upd(&[0, 1], Some(0), Some(1)));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x0D, 0, 0, 0x24, 0, 0, 0, 0]));
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0x46, 0xC3, 0xC0]));
+
+        // Approaching #1 (`[1, 2]`, 40 m): must show #1 (LeftTurn 40 m), NOT skip ahead to #2!
+        h.on_frame(&gm_upd(&[1, 2], Some(40), Some(1)));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x0D, 0, 0, 0x24, 40, 0, 0, 0]));
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0x46, 0xC3, 0xC0]));
+
+        // Approaching #2 (`[2, 3]`, 100 m): must show #2 (LHT clockwise 3D roundabout 0x21 + arrow 0x0C), NOT #3!
+        h.on_frame(&gm_upd(&[2, 3], Some(100), Some(1)));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0x21, 0, 0, 0x0C, 100, 0, 0, 0]));
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0xC3, 0xC0, 0x43]));
+
+        // Approaching #3 at 500 m (`[3]` -> `[3, 4]` -> `[3]`): must stay on #3 (0xC0 far 500 m) without
+        // flickering to #4 (RightTurn 0x43)!
+        h.on_frame(&gm_upd(&[3], Some(500), Some(1)));
+        assert_eq!(h.frames().unwrap().can[0], (0x4CC, [0xC0, 0, 0, 0xFF, 0xF4, 0x01, 0xF0, 0x00]));
+        h.on_frame(&gm_upd(&[3, 4], Some(500), Some(1)));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x4CC, [0xC0, 0, 0, 0xFF, 0xF4, 0x01, 0xF0, 0x00]));
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0xC0, 0x43, 0x43]));
+
+        // Transient reroute (`state = 5`) followed by delta `state = 1` (no `current` or `distance` TLV)
+        // must resume #3 at 500 m immediately instead of freezing on `0x09` calculating.
+        let mut delta_reroute = RouteGuidanceUpdate::decode(&gm_upd(&[], None, Some(5))).unwrap();
+        delta_reroute.current_maneuver_list = None;
+        delta_reroute.distance_to_maneuver = None;
+        h.on_frame(&delta_reroute.encode());
+        assert_eq!(h.frames().unwrap().can[0].1[0], 0x0A);
+
+        let mut delta_resume = delta_reroute;
+        delta_resume.state = Some(1);
+        h.on_frame(&delta_resume.encode());
+        assert_eq!(h.frames().unwrap().can[0], (0x4CC, [0xC0, 0, 0, 0xFF, 0xF4, 0x01, 0xF0, 0x00]));
+
+        // 2. Apple Maps compound junction `[4, 5]` (#4 RightTurn 979 m + #5 LeftTurn compound sub-step,
+        //    followed 150 m later by #6 LeftTurn): primary turn must be #4 (RightTurn 0x43), NOT #5 (LeftTurn 0x46),
+        //    and TBT list next entry must be #6 (150 m).
+        let am_man = |i: u16, kind: u8, between: u32| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(format!("D{i}")),
+                distance_between: Some(between),
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: Some(1),
+                junction_type: Some(0),
+                junction_element_angles: Vec::new(),
+                exit_angle: None,
+                linked_lane_guidance: None,
+                exit_info: None,
+            }
+            .encode()
+        };
+        let mut ha = Hud::new_for_car("", "auto", "Ioniq 6");
+        ha.on_frame(&am_man(4, 2, 1000)); // RightTurn
+        ha.on_frame(&am_man(5, 1, 1000)); // LeftTurn (compound secondary)
+        ha.on_frame(&am_man(6, 1, 150));  // LeftTurn 150 m later
+        let mut ua = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        ua.current_maneuver_list = Some([4u16.to_be_bytes(), 5u16.to_be_bytes()].concat());
+        ua.distance_to_maneuver = Some(979);
+        ha.on_frame(&ua.encode());
+        let fa = ha.frames().unwrap();
+        assert_eq!(fa.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0xD3, 0x03, 0xF0, 0x00]));
+        assert_eq!(fa.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x02, 0x43, 0x46, 0x00]));
+        assert_eq!(fa.can[1], (0x63E, [0x00, 0x00, 0xD3, 0x03, 0x96, 0x00, 0xFF, 0xFF]));
     }
 }
