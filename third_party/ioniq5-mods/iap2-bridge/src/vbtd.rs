@@ -138,7 +138,7 @@ pub async fn discover(conn: &Connection, pid: u32) -> Vec<Obj> {
     out
 }
 
-async fn introspect(conn: &Connection, bus: &str, path: &str) -> Option<String> {
+pub(crate) async fn introspect(conn: &Connection, bus: &str, path: &str) -> Option<String> {
     let reply = tokio::time::timeout(
         DBUS_RPC_TIMEOUT,
         conn.call_method(Some(bus), path, Some("org.freedesktop.DBus.Introspectable"), "Introspect", &()),
@@ -150,7 +150,7 @@ async fn introspect(conn: &Connection, bus: &str, path: &str) -> Option<String> 
 }
 
 /// Minimal introspection XML scan (both quote styles): interfaces with their methods, child nodes.
-fn parse(xml: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+pub(crate) fn parse(xml: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let attr = |tag: &str, s: &str| -> Option<String> {
         let rest = &s[s.find(tag)? + tag.len()..];
         let q = rest.chars().next()?;

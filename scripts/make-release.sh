@@ -75,6 +75,7 @@ EOF
 fi
 
 mkdir -p "$OUT/usb/iap2" "$OUT/usb/scripts" "$OUT/docs"
+"$D/scripts/package-usb-wifi.sh" "$OUT/usb/iap2/usb-wifi"
 install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/payload.sh"
 install -m 755 "$D/usb-control/payload.sh" "$OUT/usb/iap2/payload.sh"
 install -m 755 "$B/iap2bt" "$OUT/usb/iap2/iap2bt"
@@ -96,7 +97,7 @@ install -m 755 "$D/scripts/preflight.sh" "$OUT/usb/scripts/preflight.sh"
 install -m 755 "$D/scripts/probe-wifi.sh" "$OUT/usb/scripts/probe-wifi.sh"
 install -m 755 "$D/install.sh" "$OUT/install.sh"
 install -m 755 "$D/uninstall.sh" "$OUT/uninstall.sh"
-for f in docs/INSTALL.md docs/SUPPORTED.md AGENTS.md README.md LICENSE NOTICE.md; do
+for f in docs/INSTALL.md docs/SUPPORTED.md docs/USB-WIFI.md AGENTS.md README.md LICENSE NOTICE.md; do
 	if [ -s "$D/$f" ]; then install -m 644 "$D/$f" "$OUT/$f"; else echo "warn: missing $D/$f"; fi
 done
 
@@ -267,6 +268,15 @@ def build_install_zip(filename, mode_marker=None):
             if os.path.isfile(p):
                 add_file(zf, doc, p)
     print(f"usb-zip: {out_path} ({os.path.getsize(out_path)} B)")
+
+# No control payload or deployment marker in the standalone read-only probe.
+with zipfile.ZipFile(os.path.join(zips_dir, "addioCable-USB-WiFi-Probe.zip"), "w") as zf:
+    add_file(zf, "payload.sh", os.path.join(repo_dir, "scripts/probe-usb-wifi.sh"), True)
+    add_file(zf, "scripts/preflight.sh", os.path.join(usb_dir, "scripts/preflight.sh"))
+    for root, dirs, files in os.walk(os.path.join(usb_dir, "iap2/usb-wifi")):
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            add_file(zf, os.path.relpath(path, usb_dir), path)
 
 build_install_zip("addioCable-USB-Install.zip", mode_marker=None)
 build_install_zip("addioCable-USB-Install-CarPlay-Only.zip", mode_marker="mode-carplay")

@@ -10,6 +10,12 @@ ROOT=${ROOT_PREFIX:-}
 SKIP_WIFI=${SKIP_WIFI:-0}
 VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
 VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
+VBTD63_SHA_260128=c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9
+# The bridge's patched copies (build/iap2-bridge/vbtd_patch*.inc): the fast boot path runs them as a
+# real file at /tmp/vbtd, so an update over a running install finds one there instead of the symlink.
+VBTD_PATCHED_260128=7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc
+VBTD_PATCHED_260820=20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8
+VBTD63_PATCHED_260128=d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818
 FW_SHA_260128=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
 FW_SHA_260820=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793
 say() { printf '%s\n' "$*"; }
@@ -54,7 +60,7 @@ fi
 if [ "$SKIP_WIFI" = "0" ]; then
 	wifi=0
 	wifi_src=""
-	if [ -e "$ROOT/sys/class/net/wlan0" ]; then
+	if [ -e "$ROOT/sys/class/net/wlan0" ] && [ ! -e "$ROOT/sys/class/net/wlan0/device/../idVendor" ]; then
 		wifi=1; wifi_src="wlan0"
 	fi
 	if [ "$wifi" = "0" ] && [ -d "$ROOT/sys/bus/pci/devices" ]; then
@@ -73,8 +79,53 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			[ "$(cat "$d/vendor" 2>/dev/null)" = "0x02d0" ] && { wifi=1; wifi_src="SDIO Broadcom"; }
 		done
 	fi
-	[ "$wifi" = "1" ] || fail "no Wi-Fi radio (wlan0 absent, no Broadcom PCIe/SDIO device) - wireless CarPlay is impossible on this unit"
-	say "wifi: Broadcom radio present ($wifi_src)"
+	if [ "$wifi" = 1 ]; then
+		[ ! -e "$ROOT/sys/class/net/wlan0/device/../idVendor" ] || fail "USB occupies wlan0 alongside built-in Wi-Fi"
+		say "wifi: Broadcom radio present ($wifi_src)"
+	else
+		usb="$(dirname "$0")/../iap2/usb-wifi/usb-wifi.sh"
+		[ -f "$usb" ] || fail "no native radio or USB Wi-Fi package"
+		# The adapter does not need to be connected during the install: every supported driver
+		# family is staged, and the boot worker starts wireless only when exactly one supported
+		# adapter is present. Without one the unit keeps its stock services.
+		sh "$usb" verify || fail "USB Wi-Fi driver package failed verification"
+		adapter=$(sh "$usb" status 2>/dev/null)
+		case "$adapter" in
+			none|"")
+				say "usb wifi: no supported adapter connected - wireless starts at boot once one is plugged in" ;;
+			multiple)
+				say "usb wifi: more than one supported adapter connected - wireless starts only with exactly one" ;;
+			unsupported-platform)
+				fail "USB Wi-Fi drivers need x86_64 4.1.27-abl" ;;
+			*)
+				sh "$usb" check || fail "the connected USB Wi-Fi adapter failed its check" ;;
+		esac
+		# Some units ship both binaries but boot the unsupported Bluetooth stack.
+		active=$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)
+		if [ ! -L "$ROOT/tmp/vbtd" ] && [ -f "$ROOT/tmp/vbtd" ]; then
+			# Accept a real file only when it is exactly the bridge's patched copy of a supported daemon.
+			case "$(hash "$ROOT/tmp/vbtd")" in
+				"$VBTD63_PATCHED_260128")
+					active="$ROOT/app/bin/vbtd-63"
+					say "bluetooth: the bridge's patched vbtd-63 is running (update over an existing install)" ;;
+				"$VBTD_PATCHED_260128"|"$VBTD_PATCHED_260820")
+					active="$VBTD"
+					say "bluetooth: the bridge's patched vbtd-51 is running (update over an existing install)" ;;
+			esac
+		fi
+		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
+			[ "$FW_BUILD" = 260128 ] || fail "unknown vbtd-63 firmware pair"
+			v63=$(hash "$ROOT/app/bin/vbtd-63")
+			say "vbtd-63 sha256: $v63"
+			[ "$v63" = "$VBTD63_SHA_260128" ] || fail "stock vbtd-63 is not the supported 260128 daemon"
+			# The standalone vbtd-63 receive-tap patch (same shape as vbtd-51).
+			say "bluetooth: vbtd-63 patch"
+		else
+			[ "$active" = "$VBTD" ] || pidof vbtd-51 >/dev/null 2>&1 ||
+				fail "USB Wi-Fi requires a supported active Bluetooth daemon"
+		fi
+		say "wifi: USB fallback"
+	fi
 else
 	say "wifi: skipped (SKIP_WIFI=1)"
 fi

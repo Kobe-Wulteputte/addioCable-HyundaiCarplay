@@ -25,3 +25,13 @@
 
 Files that are deliberately **not** committed: `AP.txt`/WPA passphrase, `iap2bt`, `libcpaac.so`,
 patched `vbtd`, the unit's framework libraries and firmware, `unit-bin/`, `logs/`, build outputs.
+
+## USB Wi-Fi
+
+The USB Wi-Fi loader and selector (`third_party/usb-wifi/package`) are part of
+addioCable (GPL-3.0-or-later). The kernel modules are built in CI from the
+[driver source and build recipe](third_party/usb-wifi), which pins the Realtek
+and Linux 4.1.27 sources by hash. The package includes the GPLv2 text, Realtek
+notices and the Ralink license for unmodified rt2870.bin. Releases publish
+`usb-wifi-source.tar.gz` as the corresponding source; see
+[USB Wi-Fi](docs/USB-WIFI.md).

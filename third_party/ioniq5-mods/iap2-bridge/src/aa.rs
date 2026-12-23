@@ -18,7 +18,33 @@ const IAP2_DETECT: [u8; 6] = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
 
 const MAX_CACHE_ENTRIES: usize = 32;
 const WPP_OVERALL_TIMEOUT: Duration = Duration::from_secs(25);
-const WPP_POST_INFO_IDLE: Duration = Duration::from_secs(4);
+/// After WifiInfoResponse the phone joins our AP, then sends WifiConnectStatus - the normal end of
+/// WPP. Joining can take a while (8 s on the EV6, 2026-12-23): the old 4 s quiet close shut the
+/// RFCOMM channel first, so the phone redid WPP from the start (~4 s lost). Silence this long
+/// still ends a session whose phone never sends WifiConnectStatus.
+const WPP_POST_INFO_IDLE: Duration = Duration::from_secs(15);
+
+/// Readiness and timings for one WPP session (tests pass short ones).
+#[derive(Clone, Copy)]
+struct WppTiming {
+    ready: fn() -> bool,
+    network_wait: Duration,
+    network_poll: Duration,
+    overall: Duration,
+    post_info_idle: Duration,
+}
+
+impl WppTiming {
+    fn car() -> Self {
+        Self {
+            ready: aa_network_ready_now,
+            network_wait: AA_NETWORK_WAIT,
+            network_poll: AA_NETWORK_POLL,
+            overall: WPP_OVERALL_TIMEOUT,
+            post_info_idle: WPP_POST_INFO_IDLE,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SppProto {
@@ -325,12 +351,73 @@ impl PhoneCache {
     }
 }
 
+/// A WPP frame whose message is WifiConnectStatus (id 6): the phone's last message of a handshake.
+/// Arriving with no session open, it is the tail of one that already ended - the phone sends it
+/// once its TCP :5288 session is up. Opening a receiver session for it makes the receiver start a
+/// new WPP and tear down the live Android Auto session (EV6, 2026-12-23: `force_teardown_aa` 0.2 s
+/// after ESTABLISHED, and the phone then only showed "Android Auto is available").
+pub fn is_stray_connect_status(data: &[u8]) -> bool {
+    data.len() >= 4 && data[2] == 0x00 && data[3] == 6
+}
+
+/// The `status` (protobuf field 1, int32) of a WifiConnectStatus frame: 0 means the phone joined the
+/// Wi-Fi, anything else is its reason for giving up. None if the frame carries no readable status.
+pub fn connect_status_code(data: &[u8]) -> Option<i32> {
+    let mut b = data.get(4..)?.iter();
+    if *b.next()? != 0x08 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.next()?;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v as i64 as i32);
+        }
+    }
+    None
+}
+
+/// "status=N" for the log, or "status unreadable".
+pub fn connect_status_text(data: &[u8]) -> String {
+    match connect_status_code(data) {
+        Some(0) => "status=0 (joined)".to_string(),
+        Some(n) => format!("status={n} (phone did not join)"),
+        None => "status unreadable".to_string(),
+    }
+}
+
 pub fn aa_ready(ready_file: &str, sock_path: &str) -> bool {
     Path::new(ready_file).exists() && Path::new(sock_path).exists()
 }
 
+/// The receiver writes `active_file` when a session is ESTABLISHED and removes it on a normal
+/// teardown, but not when AppManager kills AppProjection (EV6, 2026-12-23: AppProjection was
+/// SIGTERMed every ~10 s and the stale file made iap2bt answer the phone's every retry with
+/// "session is still healthy" for the rest of the boot). So also require a live TCP connection on
+/// the receiver's :5288.
 pub fn aa_active(active_file: &str) -> bool {
-    Path::new(active_file).exists()
+    Path::new(active_file).exists() && aa_tcp_established()
+}
+
+const AA_TCP_PORT: u16 = 5288;
+
+fn aa_tcp_established() -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .any(|f| std::fs::read_to_string(f).is_ok_and(|t| tcp_table_has_established(&t, AA_TCP_PORT)))
+}
+
+/// Whether a `/proc/net/tcp`-format table has an ESTABLISHED (state 01) socket on local `port`.
+fn tcp_table_has_established(table: &str, port: u16) -> bool {
+    let want = format!("{port:04X}");
+    table.lines().skip(1).any(|l| {
+        let mut f = l.split_whitespace();
+        let local = f.nth(1);
+        let state = f.nth(1);
+        state == Some("01")
+            && local.and_then(|a| a.rsplit_once(':')).is_some_and(|(_, p)| p.eq_ignore_ascii_case(&want))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -356,7 +443,7 @@ impl Session {
     ) -> Self {
         let (rx_tx, rx_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        tokio::spawn(run_session(aid, uipc_ch, aa_sock, tx_fifo, rx_rx, shutdown_rx, end_tx));
+        tokio::spawn(run_session(aid, uipc_ch, aa_sock, tx_fifo, rx_rx, shutdown_rx, end_tx, WppTiming::car()));
         Self { aid, uipc_ch, rx_tx, shutdown_tx: Some(shutdown_tx) }
     }
 
@@ -389,6 +476,9 @@ async fn write_tx_fifo(
         let mut ok = false;
         for attempt in 0..50 {
             if fifo.is_none() {
+                // Write-only on purpose: with no vbtd TX thread reading, the open fails (ENXIO) and is
+                // retried instead of frames silently queueing in a pipe nobody drains. On the car the
+                // first ENXIO cleared on the next 100 ms retry (2026-12-22 logs).
                 match std::fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
@@ -427,6 +517,42 @@ async fn write_tx_fifo(
 }
 
 const AA_SOCK_CONNECT_ATTEMPTS: usize = 150;
+/// How long a phone-opened session waits for the AP before giving up. The car-side dial is gated
+/// on the same readiness and retries afterwards.
+const AA_NETWORK_WAIT: Duration = Duration::from_secs(45);
+const AA_NETWORK_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Ready,
+    TimedOut,
+    Shutdown,
+}
+
+/// Poll `ready` (it may block: it runs `wpa_cli`/`ip`) until it holds, `max` passes, or shutdown.
+async fn wait_until<F>(ready: F, max: Duration, poll: Duration, shutdown_rx: &mut oneshot::Receiver<()>) -> Wait
+where
+    F: Fn() -> bool + Clone + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + max;
+    loop {
+        let check = ready.clone();
+        if tokio::task::spawn_blocking(check).await.unwrap_or(false) {
+            return Wait::Ready;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Wait::TimedOut;
+        }
+        tokio::select! {
+            _ = &mut *shutdown_rx => return Wait::Shutdown,
+            _ = tokio::time::sleep(poll) => {}
+        }
+    }
+}
+
+fn aa_network_ready_now() -> bool {
+    crate::aa_network_ready()
+}
 
 async fn run_session(
     aid: u64,
@@ -436,7 +562,31 @@ async fn run_session(
     mut rx_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     end_tx: mpsc::UnboundedSender<SessionEnd>,
+    t: WppTiming,
 ) {
+    // The receiver starts WPP the moment we connect. A phone that opens its channel before our AP
+    // is up must wait here, or the car's AA stack stalls after WifiVersionResponse for the boot.
+    let t0 = std::time::Instant::now();
+    if !(t.ready)() {
+        crate::log!("AA session #{aid}: AP not on air yet - holding WPP until it is (up to {} s)", t.network_wait.as_secs());
+    }
+    match wait_until(t.ready, t.network_wait, t.network_poll, &mut shutdown_rx).await {
+        Wait::Ready => {
+            if t0.elapsed() > Duration::from_millis(300) {
+                crate::log!("AA session #{aid}: AP on air after {:.1} s - starting WPP", t0.elapsed().as_secs_f64());
+            }
+        }
+        Wait::TimedOut => {
+            crate::log!("AA session #{aid}: AP still not on air after {} s - not starting WPP (it would stall); the car-side dial retries", t.network_wait.as_secs());
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            return;
+        }
+        Wait::Shutdown => {
+            crate::log!("AA session #{aid}: shutdown requested while waiting for the AP");
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            return;
+        }
+    }
     let mut stream = None;
     for attempt in 0..AA_SOCK_CONNECT_ATTEMPTS {
         match UnixStream::connect(&aa_sock).await {
@@ -468,7 +618,7 @@ async fn run_session(
     crate::log!("AA session #{aid}: connected to {aa_sock} for UIPC ch={uipc_ch}");
     let mut fifo: Option<std::fs::File> = None;
     let mut buf = vec![0u8; 4096];
-    let overall_deadline = tokio::time::Instant::now() + WPP_OVERALL_TIMEOUT;
+    let overall_deadline = tokio::time::Instant::now() + t.overall;
     let mut post_info_deadline: Option<tokio::time::Instant> = None;
     let mut handover_sent = false;
 
@@ -478,12 +628,14 @@ async fn run_session(
                 crate::log!("AA session #{aid}: shutdown requested");
                 break;
             }
-            _ = tokio::time::sleep_until(overall_deadline) => {
-                crate::log!("AA session #{aid}: WPP overall timeout ({} s)", WPP_OVERALL_TIMEOUT.as_secs());
+            // Caps the exchange up to WifiInfoResponse; after it the phone is joining the AP, and
+            // only WifiConnectStatus or post_info_idle of silence ends the session.
+            _ = tokio::time::sleep_until(overall_deadline), if post_info_deadline.is_none() => {
+                crate::log!("AA session #{aid}: WPP overall timeout ({} s)", t.overall.as_secs());
                 break;
             }
             _ = tokio::time::sleep_until(post_info_deadline.unwrap_or(overall_deadline)), if post_info_deadline.is_some() => {
-                crate::log!("AA session #{aid}: WPP handover complete (4 s quiet after WifiInfoResponse)");
+                crate::log!("AA session #{aid}: WPP handover assumed ({:.0} s quiet after WifiInfoResponse, no WifiConnectStatus)", t.post_info_idle.as_secs_f64());
                 handover_sent = true;
                 break;
             }
@@ -498,9 +650,9 @@ async fn run_session(
                         crate::log!("{}", format_tx_log(uipc_ch, data));
                         if n >= 4 && data[2] == 0x00 && data[3] == 3 {
                             handover_sent = true;
-                            post_info_deadline = Some(tokio::time::Instant::now() + WPP_POST_INFO_IDLE);
+                            post_info_deadline = Some(tokio::time::Instant::now() + t.post_info_idle);
                         } else if post_info_deadline.is_some() {
-                            post_info_deadline = Some(tokio::time::Instant::now() + WPP_POST_INFO_IDLE);
+                            post_info_deadline = Some(tokio::time::Instant::now() + t.post_info_idle);
                         }
                         let _ = write_tx_fifo(&mut fifo, &tx_fifo, uipc_ch, data).await;
                     }
@@ -521,12 +673,12 @@ async fn run_session(
                     break;
                 }
                 if is_connect_status {
-                    crate::log!("AA session #{aid}: WifiConnectStatus received - closing WPP RFCOMM session");
+                    crate::log!("AA session #{aid}: WifiConnectStatus received ({}) - closing WPP RFCOMM session", connect_status_text(&data));
                     handover_sent = true;
                     break;
                 }
                 if post_info_deadline.is_some() {
-                    post_info_deadline = Some(tokio::time::Instant::now() + WPP_POST_INFO_IDLE);
+                    post_info_deadline = Some(tokio::time::Instant::now() + t.post_info_idle);
                 }
             }
         }
@@ -539,6 +691,157 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aa_session_needs_an_established_5288_connection() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        // The receiver listening on :5288 (0A) - no session yet.
+        let listen = "   0: 00000000:14A8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4101 1\n";
+        // The phone's Android Auto connection to 10.42.0.1:5288.
+        let est = "   1: 01002A0A:14A8 64002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4102 1\n";
+        // An established connection where 5288 is only the remote port does not count.
+        let remote = "   2: 01002A0A:B3C2 64002A0A:14A8 01 00000000:00000000 00:00000000 00000000     0        0 4103 1\n";
+        // A dying connection (TIME_WAIT 06) does not count.
+        let tw = "   3: 01002A0A:14A8 64002A0A:B3C3 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n";
+        assert!(tcp_table_has_established(&format!("{hdr}{listen}{est}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{listen}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{remote}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{tw}"), 5288));
+        assert!(!tcp_table_has_established("", 5288));
+        // A tcp6 line for the same connection.
+        let est6 = "   0: 0000000000000000FFFF000001002A0A:14A8 0000000000000000FFFF000064002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4104 1\n";
+        assert!(tcp_table_has_established(&format!("{hdr}{est6}"), 5288));
+    }
+
+    #[test]
+    fn connect_status_code_is_read() {
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x00]), Some(0));
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]), Some(5));
+        let minus_one = [0x00, 0x0d, 0x00, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(connect_status_code(&minus_one), Some(-1));
+        assert_eq!(connect_status_code(&[0x00, 0x02, 0x00, 0x06]), None);
+        assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x10, 0x00]), None);
+        assert!(connect_status_text(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]).contains("did not join"));
+    }
+
+    #[test]
+    fn stray_connect_status_is_recognised() {
+        // WifiConnectStatus as the phone sent it on the EV6 (len 2, id 6, status 0).
+        assert!(is_stray_connect_status(&CONNECT_STATUS));
+        // The opening messages of a real handshake must still start a session.
+        assert!(!is_stray_connect_status(&[0x00, 0x0B, 0x00, 0x05, 0x08, 0x01])); // WifiVersionResponse
+        assert!(!is_stray_connect_status(&[0x00, 0x00, 0x00, 0x02])); // WifiInfoRequest
+        assert!(!is_stray_connect_status(&INFO_RESPONSE));
+        assert!(!is_stray_connect_status(&[0x00, 0x02, 0x00]));
+        // In Both mode the stray status classifies as Android Auto, so the guard on that arm catches it.
+        assert_eq!(classify_bytes(&CONNECT_STATUS), Some(SppProto::AndroidAuto));
+    }
+
+    /// Fake receiver + FIFO with a reader, then run the real session loop with short timings.
+    async fn wpp_harness(tag: &str) -> (std::path::PathBuf, tokio::net::UnixListener, String, std::fs::File) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("aawpp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("aa.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let fifo = dir.join("tx");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A reader must exist or the session's write-only open fails (that is the point of it).
+        let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        (dir, listener, fifo.to_str().unwrap().to_string(), reader)
+    }
+
+    fn short_timing() -> WppTiming {
+        WppTiming {
+            ready: || true,
+            network_wait: Duration::from_millis(100),
+            network_poll: Duration::from_millis(10),
+            overall: Duration::from_millis(300),
+            post_info_idle: Duration::from_millis(1500),
+        }
+    }
+
+    const INFO_RESPONSE: [u8; 8] = [0x00, 0x04, 0x00, 0x03, 0, 0, 0, 0];
+    const CONNECT_STATUS: [u8; 6] = [0x00, 0x02, 0x00, 0x06, 0x08, 0x00];
+
+    #[tokio::test]
+    async fn wpp_waits_for_connect_status_after_info() {
+        let (dir, listener, fifo, _reader) = wpp_harness("late").await;
+        let (rx_tx, rx_rx) = mpsc::unbounded_channel();
+        let (_shut_tx, shut_rx) = oneshot::channel();
+        let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+        let sock = dir.join("aa.sock").to_str().unwrap().to_string();
+        tokio::spawn(run_session(1, 11, sock, fifo, rx_rx, shut_rx, end_tx, short_timing()));
+        let (mut aaw, _) = listener.accept().await.unwrap();
+        aaw.write_all(&INFO_RESPONSE).await.unwrap();
+        // The phone takes longer than the overall cap to join the AP (8 s on the EV6, scaled down).
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        rx_tx.send(CONNECT_STATUS.to_vec()).unwrap();
+        let mut got = [0u8; 6];
+        tokio::time::timeout(Duration::from_secs(2), aaw.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(got, CONNECT_STATUS, "WifiConnectStatus must reach the receiver");
+        let end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv()).await.unwrap().unwrap();
+        assert!(end.handover_sent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wpp_ends_after_quiet_without_connect_status() {
+        let (dir, listener, fifo, _reader) = wpp_harness("quiet").await;
+        let (_rx_tx, rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_shut_tx, shut_rx) = oneshot::channel();
+        let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+        let sock = dir.join("aa.sock").to_str().unwrap().to_string();
+        let t0 = std::time::Instant::now();
+        tokio::spawn(run_session(2, 11, sock, fifo, rx_rx, shut_rx, end_tx, short_timing()));
+        let (mut aaw, _) = listener.accept().await.unwrap();
+        aaw.write_all(&INFO_RESPONSE).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(4), end_rx.recv()).await.unwrap().unwrap();
+        assert!(end.handover_sent);
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(1400), "ended after {took:?}, before the quiet window");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wpp_overall_cap_still_ends_a_stalled_exchange() {
+        let (dir, listener, fifo, _reader) = wpp_harness("stall").await;
+        let (_rx_tx, rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_shut_tx, shut_rx) = oneshot::channel();
+        let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+        let sock = dir.join("aa.sock").to_str().unwrap().to_string();
+        tokio::spawn(run_session(3, 11, sock, fifo, rx_rx, shut_rx, end_tx, short_timing()));
+        let (_aaw, _) = listener.accept().await.unwrap();
+        // No WifiInfoResponse ever: the 300 ms cap ends it, with no handover.
+        let end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv()).await.unwrap().unwrap();
+        assert!(!end.handover_sent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wpp_waits_for_the_network() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ms = Duration::from_millis;
+        // Ready at once: no waiting.
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        assert_eq!(wait_until(|| true, ms(200), ms(5), &mut rx).await, Wait::Ready);
+        // The AP comes up on the fourth check: the session proceeds then, not before.
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let r = wait_until(move || c.fetch_add(1, Ordering::SeqCst) >= 3, ms(2000), ms(5), &mut rx).await;
+        assert_eq!(r, Wait::Ready);
+        assert_eq!(n.load(Ordering::SeqCst), 4);
+        // Never up: give up instead of starting a WPP that would stall.
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        assert_eq!(wait_until(|| false, ms(30), ms(5), &mut rx).await, Wait::TimedOut);
+        // A newer channel replaces this session while it waits.
+        let (tx, mut rx) = oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert_eq!(wait_until(|| false, ms(2000), ms(5), &mut rx).await, Wait::Shutdown);
+    }
 
     #[test]
     fn classify_bytes_identifies_iap2_wpp_and_noise() {
@@ -697,4 +1000,8 @@ mod tests {
         srv.await.expect("server task");
         let _ = std::fs::remove_file(&sock_path);
     }
+
+    // Regression: the phone's first WPP frame must not be lost when the patched vbtd TX thread has
+    // not opened its read end of the TX FIFO yet. A write-only O_NONBLOCK open would return ENXIO
+    // and drop the frame; the read+write open buffers it for the vbtd reader to drain in order.
 }

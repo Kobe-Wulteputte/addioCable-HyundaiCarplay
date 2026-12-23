@@ -941,6 +941,23 @@ fn fallback_after_inbound_silence(mode: conf::WirelessMode) -> aa::SppProto {
     }
 }
 
+/// Protocol to label the next inbound channel with after a car-side `ConnectSPP`, or `None` when
+/// the dial was only a guess (Both mode, phone type unknown). vbtd's `ConnectSPP` returns `Ok(0)`
+/// before SDP confirms the phone offers the service, so a guessed iAP2 dial to an Android phone
+/// used to label the phone's own Android Auto channel as CarPlay: ~6 s of iAP2 detect, a failed
+/// bring-up, then Android Auto (EV6, 2026-12-22). Unlabelled, the channel takes the deferred path:
+/// iAP2 peers send `FF 55` at once, silence for `PENDING_PROTO_WAIT_MS` means Android Auto.
+fn outbound_label(
+    mode: conf::WirelessMode,
+    resolved: Option<aa::SppProto>,
+    dialled: aa::SppProto,
+) -> Option<aa::SppProto> {
+    match (mode, resolved) {
+        (conf::WirelessMode::Both, None) => None,
+        _ => Some(dialled),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialOutcome {
     NotReady,
@@ -1013,7 +1030,7 @@ async fn dial_device_projection(
             aa::SppProto::CarPlay => (c.phone_uuid.as_str(), "iAP2"),
             aa::SppProto::AndroidAuto => (c.aa_phone_uuid.as_str(), "Android Auto"),
         };
-        *last_outbound = Some((proto, mac.clone(), Instant::now()));
+        *last_outbound = outbound_label(c.mode, resolved, proto).map(|p| (p, mac.clone(), Instant::now()));
         let r = connect_spp_clean(conn, d, uuid, svc, cleanup_uuids, rec_rx, chan_tx, known_ports).await;
         if matches!(r, Ok(0)) {
             // Note: vbtd's ConnectSPP returns Ok(0) asynchronously when the SDP/RFCOMM request is
@@ -1078,7 +1095,8 @@ async fn inspect_new_serial_port(
 /// Our replies go to the TX thread the vbtd patch starts (D-Bus SerialPort.SendData is useless in
 /// this build: it hands VBTSppManager an empty address, so every send ends in "Not connected"). Fixed
 /// 1028-byte FIFO frames - u16 UIPC channel, u16 length, up to 1024 payload bytes - so each atomic
-/// write is exactly one frame for the reader. The write end stays open for the whole session.
+/// write is exactly one frame for the reader. Opened write-only: with no reader the open fails
+/// (ENXIO) and is retried, so frames never queue unseen. The handle stays open for the session.
 async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Option<u16>>, path: String) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1159,6 +1177,32 @@ fn iface_ipv4(iface: &str) -> Option<std::net::Ipv4Addr> {
     let mut it = text.split_whitespace();
     it.find(|t| *t == "inet")?;
     it.next()?.split('/').next()?.parse().ok()
+}
+
+/// What the Android Auto receiver needs before it starts WPP: our AP on air and its IPv4 address
+/// on the interface (the address goes into `WifiStartRequest`). Started earlier, the car's AA stack
+/// takes the phone's `WifiVersionResponse` and then never sends `WifiStartRequest` (EV6, 2026-12-23:
+/// WPP began 2 s before the AP came up and that boot never connected).
+///
+/// Our DHCP server must be answering too: a phone that joins before it is gets no address, backs
+/// off and retries (EV6, 2026-12-23: WPP done at 26 s, DHCP up at 31 s, the phone's address at
+/// 46 s).
+fn aa_network_ready() -> bool {
+    let Some(c) = CONF.get() else { return false };
+    ap_on_air().is_some()
+        && iface_ipv4(&c.wifi_iface).is_some()
+        && std::fs::read_to_string("/proc/net/udp").is_ok_and(|t| udp_table_has_port(&t, 67))
+}
+
+/// Whether a `/proc/net/udp`-format table has a socket bound to local `port`.
+fn udp_table_has_port(table: &str, port: u16) -> bool {
+    let want = format!("{port:04X}");
+    table.lines().skip(1).any(|l| {
+        l.split_whitespace()
+            .nth(1)
+            .and_then(|local| local.rsplit_once(':'))
+            .is_some_and(|(_, p)| p.eq_ignore_ascii_case(&want))
+    })
 }
 
 fn iface_mac_colon(iface: &str) -> Option<String> {
@@ -1919,6 +1963,10 @@ async fn run(mut c: conf::Conf) {
                                 phone_cache.record(m, proto);
                             }
                             match proto {
+                                aa::SppProto::AndroidAuto if aa::is_stray_connect_status(&rec.data) => {
+                                    log!("late WifiConnectStatus on ch={pch} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", aa::connect_status_text(&rec.data), hex(&rec.data, 32));
+                                    continue;
+                                }
                                 aa::SppProto::AndroidAuto => {
                                     if let Some(mut old) = session.take() {
                                         let _ = old.wr.shutdown().await;
@@ -1947,6 +1995,10 @@ async fn run(mut c: conf::Conf) {
 
                 if !c.mode.has_carplay() {
                     if aa_sess.is_none() && !aa_was_active {
+                        if aa::is_stray_connect_status(&rec.data) {
+                            log!("late WifiConnectStatus on ch={} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", rec.layer_specific, aa::connect_status_text(&rec.data), hex(&rec.data, 32));
+                            continue;
+                        }
                         aid += 1;
                         state("aa_wpp_start");
                         let s = aa::Session::spawn(
@@ -3063,6 +3115,25 @@ async fn main() {
     LazyLock::force(&START);
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("run");
+    if mode == "adapter-check" {
+        // Read-only USB diagnostic. Never register listeners or dump device attributes.
+        let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+            std::process::exit(2);
+        };
+        let check = async {
+            let addr = vbtd::session_address("/tmp/session_appmgr.env")?;
+            let conn = vbtd::connect(&addr).await.ok()?;
+            let objs = vbtd::discover(&conn, pid).await;
+            let has = |method| objs.iter().any(|o| o.has(method));
+            println!("ListenSPP={} ConnectSPP={} SendData={}",
+                     has("ListenSPP"), has("ConnectSPP"), has("SendData"));
+            has("ListenSPP").then_some(())
+        };
+        if !matches!(tokio::time::timeout(Duration::from_secs(12), check).await, Ok(Some(()))) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode == "wlcmd" {
         let iface = args.get(2).map(String::as_str).unwrap_or("wlan0");
         let cmd = args[3.min(args.len())..].join(" ");
@@ -3527,6 +3598,33 @@ mod tests {
             Some(aa::SppProto::CarPlay),
             Some("AA:BB:CC:DD:EE:01"),
         ));
+    }
+
+    #[test]
+    fn dhcp_server_detected_from_proc_net_udp() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+        let dhcp = "  12: 00000000:0043 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 31337 2 0000000000000000 0\n";
+        let other = "  13: 0100007F:1BBC 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 31338 2 0000000000000000 0\n";
+        assert!(super::udp_table_has_port(&format!("{hdr}{other}{dhcp}"), 67));
+        assert!(!super::udp_table_has_port(&format!("{hdr}{other}"), 67));
+        // Port 67 only as a remote port must not count.
+        let remote = "  14: 0A2A0001:1F90 0A2A0064:0043 01 00000000:00000000 00:00000000 00000000     0        0 31339 2 0000000000000000 0\n";
+        assert!(!super::udp_table_has_port(&format!("{hdr}{remote}"), 67));
+        assert!(!super::udp_table_has_port("", 67));
+    }
+
+    #[test]
+    fn guessed_dial_never_labels_the_inbound_channel() {
+        use super::aa::SppProto::{AndroidAuto, CarPlay};
+        use super::conf::WirelessMode::{AndroidAuto as AaMode, Both, CarPlay as CpMode};
+        // Unknown phone in Both mode: whatever was dialled, leave the channel to first bytes/silence.
+        assert_eq!(super::outbound_label(Both, None, CarPlay), None);
+        assert_eq!(super::outbound_label(Both, None, AndroidAuto), None);
+        // Known phone or single-protocol mode: the dial is authoritative.
+        assert_eq!(super::outbound_label(Both, Some(AndroidAuto), AndroidAuto), Some(AndroidAuto));
+        assert_eq!(super::outbound_label(Both, Some(CarPlay), CarPlay), Some(CarPlay));
+        assert_eq!(super::outbound_label(CpMode, None, CarPlay), Some(CarPlay));
+        assert_eq!(super::outbound_label(AaMode, None, AndroidAuto), Some(AndroidAuto));
     }
 
     #[test]

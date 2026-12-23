@@ -774,6 +774,22 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	done
 	mkdir -p /rw_data/om/iap2 || { log "deploy: FAILED creating /rw_data/om/iap2 - aborting"; exit 1; }
 	chsmack -a '_' /rw_data/om /rw_data/om/iap2 2>/dev/null || true
+	uw=/rw_data/om/iap2/usb-wifi
+	if grep -qx 'wifi: USB fallback' "$usb_root/INSTALL.log"; then
+		rm -rf "$uw.new"
+		if ! sh "$usb_root/iap2/usb-wifi/usb-wifi.sh" stage "$uw.new" >> "$usb_root/INSTALL.log" 2>&1; then
+			rm -rf "$uw.new"
+			log "deploy: USB Wi-Fi staging failed"
+			exit 1
+		fi
+		chsmack -a '_' "$uw.new" "$uw.new"/* "$uw.new"/*/* 2>/dev/null || true
+		rm -rf "$uw.old"
+		[ ! -d "$uw" ] || mv "$uw" "$uw.old" || exit 1
+		mv "$uw.new" "$uw" || { mv "$uw.old" "$uw"; exit 1; }
+		rm -rf "$uw.old"
+	elif [ -d "$uw" ]; then
+		rm -rf "$uw"
+	fi
 	rm -f /rw_data/om/iap2/hudshim_on
 	for f in iap2_bridge.sh iap2bt iap2vs libcpaac.so libhudshim.so flight_watch.sh collect_logs.sh; do
 		[ -f "$usb_root/iap2/$f" ] || continue

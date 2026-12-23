@@ -34,6 +34,7 @@ fi
 mkdir -p "$B" "$D/out"
 PATCH_260128_INC="$D/vbtd_patch.inc"
 PATCH_260820_INC="$D/vbtd_patch_260820.inc"
+PATCH_VBTD63_INC="$D/vbtd_patch_vbtd63.inc"
 
 if [ -s "$STOCK" ]; then
   sha=$(sha256_file "$STOCK")
@@ -46,14 +47,18 @@ if [ -s "$STOCK" ]; then
       python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260820.inc" VBTD_260820 | tail -1
       PATCH_260820_INC="$D/out/vbtd_patch_260820.inc"
       ;;
+    c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9)
+      python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-63.patched" "$D/out/vbtd_patch_vbtd63.inc" VBTD_VBTD63 | tail -1
+      PATCH_VBTD63_INC="$D/out/vbtd_patch_vbtd63.inc"
+      ;;
     *)
-      echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07... or 260820 36276845...)" >&2
+      echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07..., 260820 36276845... or vbtd-63 c56b68fd...)" >&2
       exit 1
       ;;
   esac
 else
-  [ -s "$PATCH_260128_INC" ] && [ -s "$PATCH_260820_INC" ] || {
-    echo "missing tracked patch blobs ($PATCH_260128_INC / $PATCH_260820_INC)" >&2
+  [ -s "$PATCH_260128_INC" ] && [ -s "$PATCH_260820_INC" ] && [ -s "$PATCH_VBTD63_INC" ] || {
+    echo "missing tracked patch blobs ($PATCH_260128_INC / $PATCH_260820_INC / $PATCH_VBTD63_INC)" >&2
     exit 1
   }
 fi
@@ -125,7 +130,7 @@ else
 fi
 
 # 4. Generate iap2_bridge.sh
-PATCH_260820_INC="$PATCH_260820_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
+PATCH_260820_INC="$PATCH_260820_INC" PATCH_VBTD63_INC="$PATCH_VBTD63_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
 chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 [ -s "$B/libcpaac.so" ] && chmod 755 "$B/libcpaac.so"
 [ -s "$B/libhudshim.so" ] && chmod 755 "$B/libhudshim.so"
@@ -134,8 +139,10 @@ chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 bash -n "$B/iap2_bridge.sh" || { echo "generated script fails bash -n" >&2; exit 1; }
 psha_260128=$(sed -n 's/^VBTD_PATCHED_SHA=//p' "$PATCH_260128_INC" | head -1 | cut -c1-16)
 psha_260820=$(sed -n 's/^VBTD_260820_PATCHED_SHA=//p' "$PATCH_260820_INC" | head -1 | cut -c1-16)
+psha_vbtd63=$(sed -n 's/^VBTD_VBTD63_PATCHED_SHA=//p' "$PATCH_VBTD63_INC" | head -1 | cut -c1-16)
 grep -q "VBTD_PATCHED_SHA=${psha_260128}" "$B/iap2_bridge.sh" || { echo "missing 260128 patched vbtd sha" >&2; exit 1; }
 grep -q "VBTD_260820_PATCHED_SHA=${psha_260820}" "$B/iap2_bridge.sh" || { echo "missing 260820 patched vbtd sha" >&2; exit 1; }
+grep -q "VBTD_VBTD63_PATCHED_SHA=${psha_vbtd63}" "$B/iap2_bridge.sh" || { echo "missing vbtd-63 patched vbtd sha" >&2; exit 1; }
 grep -qE "ssid=\"$SSID\"|SSID=$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded" >&2; exit 1; }
 
 if [ "${PUBLIC_RELEASE:-0}" = "1" ]; then

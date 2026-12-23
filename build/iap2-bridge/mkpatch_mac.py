@@ -13,6 +13,13 @@ Patches (vbtd-51 .text has VA == file offset, checked below):
     0x490f20  VBTSppReceivedDataCfm -> `ret`, cave at 0x490f21
     0x786540  BrcmSpp_uipc_cback -> `jmp cave; nop`
     0x78254e  BrcmSppRxOpenEvt: `call UIPC_Open_Client` -> `call open_kick`
+  260128 vbtd-63 (c56b68fd…): same 260128 rootfs, the EV6's active Bluetooth daemon. Identical
+  function shapes to vbtd-51 (VBTSppReceivedDataCfm still 853 bytes, uipc_cback prologue
+  `41 57 41 56 41 55`); all addresses resolved from the binary's own dynamic symbol table and
+  cross-checked by disassembly:
+    0x491c90  VBTSppReceivedDataCfm -> `ret`, cave at 0x491c91
+    0x7884f0  BrcmSpp_uipc_cback -> `jmp cave; nop`
+    0x7844fe  BrcmSppRxOpenEvt: `call UIPC_Open_Client` -> `call open_kick`
 """
 import glob
 import hashlib
@@ -93,6 +100,28 @@ PROFILES = {
             "PTHREAD_CREATE": 0x324D10,
             "USLEEP": 0x325A30,
             "RESUME": 0x786546,
+        },
+    },
+    "c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9": {
+        "build": "260128-vbtd63",
+        "text_va": 0x326BD0,
+        "text_off": 0x326BD0,
+        "rdcfm": 0x491C90,
+        "cave": 0x491C91,
+        "cave_room": 853 - 1,
+        "hook": 0x7884F0,
+        "hook_orig": bytes.fromhex("415741564155"),
+        "rdcfm_orig0": 0x41,  # push r13 (first byte of the stub's prologue)
+        "open_call": 0x7844FE,
+        "syms": {
+            "UIPC_OPEN": 0x92DD10,
+            "UIPC_READ": 0x92E520,
+            "UIPC_IOCTL": 0x92E6E0,
+            "SPP_SEND": 0x788D50,
+            "CON_OF_UIPC": 0x780550,
+            "PTHREAD_CREATE": 0x325940,
+            "USLEEP": 0x326660,
+            "RESUME": 0x7884F6,
         },
     },
 }
