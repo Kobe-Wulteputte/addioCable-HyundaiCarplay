@@ -32,10 +32,9 @@ Auto** (see status below).
   restart in 1.5 s.
 - [ ] Audio on the EV6 (not checked in the 2026-12-23 logs).
 - [ ] Clean teardown: `off`/uninstall restores `/tmp/vbtd -> /app/bin/vbtd-63`.
-- [ ] WPP closes the RFCOMM channel 4 s after `WifiInfoResponse` if nothing more
-  arrives. On 2026-12-23 the phone took 8 s to join the AP, so its
-  `WifiConnectStatus` came after the close and it redid WPP (~4 s lost). Wait
-  for `WifiConnectStatus` longer before closing.
+- [x] WPP closed the RFCOMM channel 4 s after `WifiInfoResponse`; on 2026-12-23
+  the phone took 8 s to join the AP and redid WPP (~4 s lost). It now waits up
+  to 15 s for `WifiConnectStatus` (build-verified; car check pending).
 
 ## Remaining work (NDG path and general)
 
