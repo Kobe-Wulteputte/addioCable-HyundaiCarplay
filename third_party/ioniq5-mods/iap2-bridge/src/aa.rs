@@ -364,8 +364,33 @@ pub fn aa_ready(ready_file: &str, sock_path: &str) -> bool {
     Path::new(ready_file).exists() && Path::new(sock_path).exists()
 }
 
+/// The receiver writes `active_file` when a session is ESTABLISHED and removes it on a normal
+/// teardown, but not when AppManager kills AppProjection (EV6, 2026-12-23: AppProjection was
+/// SIGTERMed every ~10 s and the stale file made iap2bt answer the phone's every retry with
+/// "session is still healthy" for the rest of the boot). So also require a live TCP connection on
+/// the receiver's :5288.
 pub fn aa_active(active_file: &str) -> bool {
-    Path::new(active_file).exists()
+    Path::new(active_file).exists() && aa_tcp_established()
+}
+
+const AA_TCP_PORT: u16 = 5288;
+
+fn aa_tcp_established() -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .any(|f| std::fs::read_to_string(f).is_ok_and(|t| tcp_table_has_established(&t, AA_TCP_PORT)))
+}
+
+/// Whether a `/proc/net/tcp`-format table has an ESTABLISHED (state 01) socket on local `port`.
+fn tcp_table_has_established(table: &str, port: u16) -> bool {
+    let want = format!("{port:04X}");
+    table.lines().skip(1).any(|l| {
+        let mut f = l.split_whitespace();
+        let local = f.nth(1);
+        let state = f.nth(1);
+        state == Some("01")
+            && local.and_then(|a| a.rsplit_once(':')).is_some_and(|(_, p)| p.eq_ignore_ascii_case(&want))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -639,6 +664,27 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aa_session_needs_an_established_5288_connection() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        // The receiver listening on :5288 (0A) - no session yet.
+        let listen = "   0: 00000000:14A8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4101 1\n";
+        // The phone's Android Auto connection to 10.42.0.1:5288.
+        let est = "   1: 01002A0A:14A8 64002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4102 1\n";
+        // An established connection where 5288 is only the remote port does not count.
+        let remote = "   2: 01002A0A:B3C2 64002A0A:14A8 01 00000000:00000000 00:00000000 00000000     0        0 4103 1\n";
+        // A dying connection (TIME_WAIT 06) does not count.
+        let tw = "   3: 01002A0A:14A8 64002A0A:B3C3 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n";
+        assert!(tcp_table_has_established(&format!("{hdr}{listen}{est}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{listen}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{remote}"), 5288));
+        assert!(!tcp_table_has_established(&format!("{hdr}{tw}"), 5288));
+        assert!(!tcp_table_has_established("", 5288));
+        // A tcp6 line for the same connection.
+        let est6 = "   0: 0000000000000000FFFF000001002A0A:14A8 0000000000000000FFFF000064002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4104 1\n";
+        assert!(tcp_table_has_established(&format!("{hdr}{est6}"), 5288));
+    }
 
     #[test]
     fn stray_connect_status_is_recognised() {
