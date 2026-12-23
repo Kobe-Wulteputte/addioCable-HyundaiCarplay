@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Preflight accepts an update over a running USB install (`scripts/preflight.sh`, `tests/usb-wifi.sh`):** when the car booted with the adapter plugged in, the fast boot path runs the bridge's patched daemon as a real file at `/tmp/vbtd` instead of the stock symlink, and preflight refused the update with "USB Wi-Fi requires a supported active Bluetooth daemon" (EV6, 2026-12-23; the unit was left untouched). Preflight now accepts a real `/tmp/vbtd` only when it is exactly one of the bridge's patched copies (`vbtd-63` 260128, `vbtd-51` 260128/260820) and treats it as that daemon; any other file there is still refused.
+
 - **USB Wi-Fi: the AP keeper now really evicts the OEM station supplicant (`templates/iap2_bridge.sh.in`, `tests/ap-evict.sh`):** `evict_oem_wifi` returned at once on USB-adapter units, so the keeper logged "station wpa_supplicant back - evicting" every 5 s while the OEM D-Bus supplicant (`wpa_supplicant -u -e /rw_data/wifi/entropy.bin`), which connman hands the new `wlan0`, kept driving the same radio as our AP. On the EV6 after an uninstall and reinstall (2026-12-23) the AP reported itself on air on every boot, but no phone ever saw it or joined it. USB units now get the same runtime-only eviction as built-in Wi-Fi (supplicantmanager masked until reboot, the station supplicant stopped). The keeper also logs `stations on the AP: N` whenever the number of associated devices changes.
 - **Log collection includes the last three boots and the saved AP config (`scripts/collect_logs.sh`):** a collect stick on a single-port car replaces the adapter, so the boot worth reading is usually an earlier one.
 

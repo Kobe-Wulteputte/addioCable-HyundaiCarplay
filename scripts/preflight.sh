@@ -11,6 +11,11 @@ SKIP_WIFI=${SKIP_WIFI:-0}
 VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
 VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
 VBTD63_SHA_260128=c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9
+# The bridge's patched copies (build/iap2-bridge/vbtd_patch*.inc): the fast boot path runs them as a
+# real file at /tmp/vbtd, so an update over a running install finds one there instead of the symlink.
+VBTD_PATCHED_260128=7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc
+VBTD_PATCHED_260820=20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8
+VBTD63_PATCHED_260128=d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818
 FW_SHA_260128=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
 FW_SHA_260820=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793
 say() { printf '%s\n' "$*"; }
@@ -97,6 +102,17 @@ if [ "$SKIP_WIFI" = "0" ]; then
 		esac
 		# Some units ship both binaries but boot the unsupported Bluetooth stack.
 		active=$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)
+		if [ ! -L "$ROOT/tmp/vbtd" ] && [ -f "$ROOT/tmp/vbtd" ]; then
+			# Accept a real file only when it is exactly the bridge's patched copy of a supported daemon.
+			case "$(hash "$ROOT/tmp/vbtd")" in
+				"$VBTD63_PATCHED_260128")
+					active="$ROOT/app/bin/vbtd-63"
+					say "bluetooth: the bridge's patched vbtd-63 is running (update over an existing install)" ;;
+				"$VBTD_PATCHED_260128"|"$VBTD_PATCHED_260820")
+					active="$VBTD"
+					say "bluetooth: the bridge's patched vbtd-51 is running (update over an existing install)" ;;
+			esac
+		fi
 		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
 			[ "$FW_BUILD" = 260128 ] || fail "unknown vbtd-63 firmware pair"
 			v63=$(hash "$ROOT/app/bin/vbtd-63")

@@ -31,6 +31,7 @@ case "$1" in
     */vbtd-51) echo "${BT_HASH:-55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0}" ;;
     */vbtd-63) echo "${BT63_HASH:-c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9}" ;;
     */libCarPlayAppFramework.so) echo e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2 ;;
+    */tmp/vbtd) echo "${TMPVBTD_HASH:-unknown}" ;;
     *) shasum -a 256 "$@" ;;
 esac
 SH
@@ -92,6 +93,19 @@ rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-63" tmp/vbtd
 preflight 'bluetooth: vbtd-63 patch'
 preflight 'USB fallback'
 refuse env BT63_HASH=bad sh scripts/preflight.sh
+# Update over a running install: the fast boot path left the bridge's patched vbtd-63 as a real file
+# at /tmp/vbtd. Accept exactly that copy; refuse any other real file there.
+rm -f tmp/vbtd; : > tmp/vbtd
+export TMPVBTD_HASH=d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818
+preflight "patched vbtd-63 is running"
+preflight 'bluetooth: vbtd-63 patch'
+refuse env BT63_HASH=bad sh scripts/preflight.sh
+export TMPVBTD_HASH=7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc
+preflight "patched vbtd-51 is running"
+export TMPVBTD_HASH=bad
+refuse sh scripts/preflight.sh
+grep -q 'requires a supported active Bluetooth daemon' result
+unset TMPVBTD_HASH
 rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-51" tmp/vbtd
 
 sh payload.sh "$PWD"
