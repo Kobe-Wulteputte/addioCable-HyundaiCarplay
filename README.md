@@ -9,11 +9,12 @@
 [![Audio](https://img.shields.io/badge/audio-glitch--free-2ea44f?style=flat-square)](docs/fixAudio.md)
 [![Uninstall](https://img.shields.io/badge/uninstall-100%25%20reversible-6f42c1?style=flat-square)](#how-to-uninstall-back-to-100-factory)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Development-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/iannedev)
 
 *Get in your car and drive — CarPlay & Android Auto start automatically over 5 GHz Wi-Fi.*
 *No external adapter box. No cable. No permanent firmware changes. 100% reversible in 20 seconds.*
 
-[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [Get Help & Logs](#troubleshooting--reporting-an-issue) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users)
+[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [Get Help & Logs](#troubleshooting--reporting-an-issue) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users) · [Support](#support-the-project)
 
 </div>
 
@@ -51,8 +52,8 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free music, Siri / Google Assistant, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
-| **Apple Maps EV Routing** | **Working (new)** | Automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from SocketCAN (`can0`/`can1`; 77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
-| **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard |
+| **Apple Maps & Google Maps EV Routing** | **Working (new)** | **CarPlay (Apple Maps)** & **Android Auto (Google Maps)**: automatic charging-stop planning, arrival battery %, live SoC / range / charging state straight from SocketCAN (`can0`/`can1`; 77.4 kWh E-GMP & 49 kWh Inster defaults; custom `ev_battery_kwh` / `ev_plugs` supported) |
+| **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard across **CarPlay & Wireless Android Auto** |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
 | **Wired USB CarPlay / Android Auto** | **Working** | Still works normally whenever you plug in a cable |
 | **Bluelink / Kia Connect** | **Untouched** | Uses the car's cellular modem — addioCable never touches Bluelink |
@@ -187,10 +188,29 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
 <details>
 <summary><strong>How do I set up Apple Maps EV Routing (charging stops & arrival battery %)?</strong></summary>
 
-1. If your iPhone was already paired on an older version of addioCable (or if Apple Maps previously added a `(null)` / `0%` vehicle on `v1.1.0`), first remove any old vehicle card in **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle**, then forget the car once in **iPhone Settings -> General -> CarPlay** and pair again so iOS caches your car's EV connectors and charging profile.
-2. Once CarPlay connects, open **Apple Maps** on your iPhone -> tap your **profile picture -> Vehicles -> Connect** and choose your preferred charging networks *(if the `Vehicles` section doesn't appear right away after pairing, restart the car screen once using the tiny pinhole button)*.
-3. Defaults are automatic (`77.4 kWh` + CCS2/Type 2 on IONIQ 6/5; `49.0 kWh` + CCS2/Type 2 on Inster). To customize battery capacity or North American CCS1 plugs, add `ev_battery_kwh=53.0` or `ev_plugs=Combo1:235000,J1772:10900` to `iap2/extra.conf` on the USB stick before installing (or `/rw_data/om/iap2_extra.conf` on the car).
-4. Note on charging indicators: Apple Maps' **Vehicles** list card on iPhone only displays battery `%` and *Last connected* (Apple's `VehicleBatteryView` has no charging bolt icon even on factory EV Routing vehicles); iOS uses the live charging & connector status during active EV charging-stop navigation (target-charge progress) and Siri battery queries.
+1. **Important if your iPhone was already paired before updating:** iOS caches a CarPlay car's EV capability when first paired. If your iPhone auto-connected from an older pairing and **Apple Maps** shows no arrival SoC or `Vehicles` menu, go to **iPhone Settings -> General -> CarPlay -> your car -> Forget This Car**, reconnect CarPlay once, and tap **Connect / Set Up** on the Apple Maps EV Routing prompt *(also remove any old `(null)` / `0%` vehicle card under **Apple Maps -> your profile picture -> Vehicles -> Remove Vehicle** if you tested `v1.1.0`)*.
+2. Once CarPlay is connected, open **Apple Maps** on your iPhone -> tap your **profile picture / initials -> Vehicles -> Connect** and choose your preferred charging networks *(if `Vehicles` doesn't appear right away after re-pairing, restart the car screen once using the tiny pinhole button)*.
+3. **Platform note:** On **iPhone (CarPlay)**, iOS restricts the iAP2 EV Routing protocol (`0xA101`) exclusively to **Apple Maps** (Google Maps and Waze on iOS cannot read CarPlay EV battery telemetry on any car). On **Android (Wireless or Wired Android Auto)**, **Google Maps EV Routing** (live battery %, arrival SoC forecast, and automatic DC fast-charging stop planning) works automatically out of the box!
+4. **Battery capacity & connector presets (Apple Maps + Google Maps):** Defaults are automatic (`77.4 kWh` / `235 kW` CCS2 + Type 2 on E-GMP IONIQ 6/5 & EV6; `49.0 kWh` / `85 kW` CCS2 + Type 2 on Inster). If your car has a different battery pack (e.g. **53 kWh** Standard Range, **58 kWh**, **64 kWh** Kona/Niro EV, **72.6 kWh**, **84 kWh**) or North American **CCS1 / NACS** plugs:
+   - **1-Tap on the car screen (recommended):** If you installed the **All-in-One (`IONIQ-AIO-USB-Install.zip`)** or **IONIQ Tools**, open **IONIQ Control -> CarPlay & SSH** and tap your battery size under **EV Routing Battery (kWh)** and connector under **EV Charging Plugs** — it updates `/rw_data/om/iap2/extra.conf` and reloads live without rebooting.
+   - **Via USB stick (`iap2/extra.conf`):** Or edit/create `iap2/extra.conf` on your addioCable USB stick before installing *(stored at `/rw_data/om/iap2/extra.conf` on the car)* using one of the presets below (setting `ev_battery_kwh` automatically scales the DC fast-charging curve to match):
+
+     | Vehicle / Pack | `iap2/extra.conf` battery line | Auto peak DC curve |
+     | :--- | :--- | :--- |
+     | **Inster Standard Range (42 kWh)** | `ev_battery_kwh=42.0` | `85 kW` |
+     | **Inster Long Range (49 kWh)** | `ev_battery_kwh=49.0` *(auto on Inster)* | `85 kW` |
+     | **IONIQ 6 Standard Range (53 kWh)** | `ev_battery_kwh=53.0` | `180 kW` |
+     | **IONIQ 5 / EV6 Standard Range (58 kWh)** | `ev_battery_kwh=58.0` | `180 kW` |
+     | **Kona Electric / Niro EV (64 kWh)** | `ev_battery_kwh=64.0` | `100 kW` |
+     | **2021–2022 IONIQ 5 Long Range (72.6 kWh)** | `ev_battery_kwh=72.6` | `235 kW` |
+     | **IONIQ 6 / IONIQ 5 / EV6 Long Range (77.4 kWh)** | `ev_battery_kwh=77.4` *(auto on E-GMP)* | `235 kW` |
+     | **2025+ E-GMP Long Range (84 kWh)** | `ev_battery_kwh=84.0` | `235 kW` |
+
+     Optional regional plug override (omit in Europe/UK/AU where CCS2 + Type 2 is default):
+     - **North America (CCS1 + J1772):** `ev_plugs=Combo1:235000,J1772:10900` *(or `180000` on 53/58 kWh)*
+     - **North America (NACS / Supercharger):** `ev_plugs=TeslaSupercharger:235000,J1772:10900` *(alias `NACS` also works)*
+     - **CHAdeMO:** `ev_plugs=Chademo:62500,J1772:7400`
+5. Note on charging indicators: Apple Maps' **Vehicles** list card on iPhone only displays battery `%` and *Last connected* (Apple's `VehicleBatteryView` has no charging bolt icon even on factory EV Routing vehicles); iOS uses the live charging & connector status during active EV charging-stop navigation (target-charge progress) and Siri battery queries.
 </details>
 
 <details>
@@ -288,6 +308,10 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `sniff-on` / `sniff-off` | Yes | Toggle 15-minute UDP pcap capture on `wlan0` at boot (off by default) |
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline (default: on) |
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
+| `ht40-on` / `vht80-on` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on `.EUR.` units to avoid `5795–5815 MHz` DSRC toll interference) or 80 MHz `VHT80` |
+| `vs-on` / `vs-off` | No | Experimental vehicle state (climate in CarPlay): describe the car to iOS, log what the phone sends and answer it with the **car's own climate settings**, heard on CAN (third-generation cars, IONIQ 6); nothing is sent to the car without `cmd-*` (off by default, see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
+| `cmd-temp` / `cmd-all` / `cmd-off` | No | Experimental, off by default, with `vs-on` (IONIQ 6): climate changes made in CarPlay go to the car as the stock screen's own commands. `cmd-temp`: the two set temperatures only; `cmd-all`: also blower, AUTO, A/C, SYNC, vents, seat heating and ventilation; `cmd-off`: nothing is sent any more. **Known issue: CarPlay may disconnect after 1-2 minutes; try it parked.** See `docs/VEHICLE-STATE.md` |
+| `dock-bottom` / `dock-default` | No | Experimental: CarPlay dock at the bottom of the screen, where iOS shows the climate / back to the stock dock |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
 See [usb-control/README.md](usb-control/README.md) for details.
@@ -335,6 +359,50 @@ scripts/make-release.sh
 - [CarPlay Ultra via LIVI](docs/TODO-CARPLAY-ULTRA-LIVI.md)
 
 </details>
+
+### Try the climate in CarPlay (experimental)
+
+Shows the car's climate settings in CarPlay's dock and climate panel, and can change them from there (contributed by `@kelyaenn`). **Off by default**,
+no build option: `vspi.bplist` and `iap2vs` are pre-bundled in `v1.1.17+` release zips and switched on only when you place empty marker files on the USB stick.
+
+> [!WARNING]
+> - **CarPlay may disconnect after 1-2 minutes** (cause not known yet). Try it **parked** only.
+> - Only tested on a **Hyundai IONIQ 6, firmware 260128**, already jailbroken.
+> - With the dock at the bottom, the clock and battery are drawn behind the app icons.
+
+```bash
+git clone https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git
+cd addioCable-HyundaiCarplay
+brew install zig llvm rustup python3 && rustup target add x86_64-unknown-linux-musl   # macOS, once
+./install.sh --carplay /Volumes/USB
+cd /Volumes/USB && touch vs-on dock-bottom cmd-all
+```
+
+Then insert the stick in the car, remove it while the screen reboots, turn the climate on and connect CarPlay.
+
+| File on the stick | What it does |
+|---|---|
+| `vs-on` | CarPlay shows the car's real climate settings |
+| `dock-bottom` | dock at the bottom, where iOS shows the climate |
+| `cmd-temp` | CarPlay can change the two temperatures |
+| `cmd-all` | also on/off, blower, A/C, AUTO, SYNC, recirculation, MAX A/C, defrost, air direction, seat heating and seat ventilation (CarPlay shows ventilation 1 and 2 one level too high) |
+
+Without `cmd-temp` or `cmd-all` nothing is sent to the car. `cmd-all` also has climate on/off, the front and rear window buttons and MAX A/C (17 °C,
+A/C and full blower, then back to your settings). Siri can set the temperature.
+
+**To switch it off:** put empty `vs-off`, `cmd-off` and `dock-default` files on the stick, insert it, then reconnect the phone.
+Details and logs: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
+
+---
+
+## Support the Project
+
+**addioCable** is 100% free and open-source. If it saved you from buying a wireless dongle or made your daily drives better, you can support the project on Ko-fi:
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/iannedev)
+
+- Every € donated goes straight to active development (AI subscriptions, test hardware, and devices).
+- Once the project reaches stable, donations go directly to an **Italian Diabetes Research Lab**.
 
 ---
 

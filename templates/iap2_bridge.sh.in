@@ -381,11 +381,28 @@ conf_24(){
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
 no_vht_wanted(){ [ -f "$OM/iap2/no_vht" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done; return 1; }
+# On European head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
+# CEN DSRC 2W road-toll beacon band (ch 161), causing periodic AMPDU puncturing and 3-5 s Wi-Fi
+# stalls under motorway/city toll gantries. Note: European Gen5W_L rootfs images carry `5W.XXX.`
+# in /etc/version.txt (`5W.XXX.S5W_L.001.001.260128` / `260820`) rather than `.EUR.`, while
+# shipping `/app/bin/AppEURadio` (and `/log_data/backtrace/AppEURadio`). Detect EU units via
+# AppEURadio OR `.EUR.` and default them to 40 MHz HT40 (ch 149+153 = 5735-5775 MHz, 20 MHz clear
+# of DSRC) unless vht80 is explicitly requested.
+ht40_only_wanted(){
+  [ -f "$OM/iap2/vht80" ] && return 1
+  for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
+  [ -f "$OM/iap2/ht40" ] && return 0
+  for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 0; done
+  [ -e /app/bin/AppEURadio ] && return 0
+  [ -d /log_data/backtrace/AppEURadio ] && return 0
+  grep -q '\.EUR\.' /etc/version.txt 2>/dev/null && return 0
+  return 1
+}
 conf_5(){
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
-      echo "p2p_go_vht=1"
+      ht40_only_wanted || echo "p2p_go_vht=1"
     fi
     sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
@@ -407,11 +424,47 @@ AP_COUNTRY=DK
 ap_freq(){ wpa_st | sed -n 's/^freq=//p' | head -1; }
 on_5g(){ f=$(ap_freq); [ -n "$f" ] && [ "$f" -ge 5000 ]; }
 
+# Apply 5 GHz bandwidth cap inside Broadcom bcmdhd firmware BEFORE wpa_supplicant starts the AP.
+# Note: wpa_supplicant v2.5 in mode=2 SoftAP sends `vht_enabled=0, bandwidth=20 MHz` to nl80211,
+# and bcmdhd firmware auto-promotes 5 GHz SoftAP to its internal `bw_cap 5g` / `vhtmode` ceiling
+# (default `0x7` = 80 MHz `149/80` = `0xe09b`, overlapping 5795-5815 MHz CEN DSRC toll beacons).
+# Using `/usr/sbin/wl` (present on Gen5W_L rootfs) + `wlcmd` fallback sets `bw_cap 5g 0x3` (20+40 MHz)
+# and `vhtmode 0` while the radio is down so SoftAP comes up cleanly on 40 MHz HT40 (`149l`, 5735-5775 MHz).
+apply_5g_bw_cap(){
+  _wlc=""; [ -x /usr/sbin/wl ] && _wlc=/usr/sbin/wl
+  [ -z "$_wlc" ] && command -v wl >/dev/null 2>&1 && _wlc=$(command -v wl)
+  if no_vht_wanted; then
+    _bw=0x1; _vm=0; _lbl="20 MHz (no_vht)"
+  elif ht40_only_wanted; then
+    _bw=0x3; _vm=0; _lbl="40 MHz HT40 (ch 149+153, DSRC-safe)"
+  else
+    _bw=0x7; _vm=1; _lbl="80 MHz VHT80"
+  fi
+  if [ -n "$_wlc" ]; then
+    "$_wlc" -i wlan0 down >/dev/null 2>&1 || true
+    _r1=$("$_wlc" -i wlan0 bw_cap 5g "$_bw" 2>&1 || true)
+    _r2=$("$_wlc" -i wlan0 vhtmode "$_vm" 2>&1 || true)
+    if [ "$_bw" = "0x3" ]; then
+      "$_wlc" -i wlan0 mimo_bw_cap 1 >/dev/null 2>&1 || true
+    fi
+    "$_wlc" -i wlan0 up >/dev/null 2>&1 || true
+    _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
+    _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
+    L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1} vhtmode=${_cur_vm:-$_r2})"
+  else
+    wl "bw_cap 5g $_bw" >/dev/null 2>&1 || true
+    wl "vhtmode $_vm" >/dev/null 2>&1 || true
+    L "5 GHz firmware bw_cap -> $_lbl (via wlcmd)"
+  fi
+}
+
 # A 5 GHz attempt in the FOREGROUND with full debug output: -B daemonizes and drops stdout, which
 # is why run 8 showed no reason at all (the driver never even saw a start_ap). Full log -> stick.
 WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done; sleep 1
+  ip link set wlan0 up 2>/dev/null
+  grep -q '^[[:space:]]*frequency=5' "$1" 2>/dev/null && apply_5g_bw_cap
   ip link set wlan0 up 2>/dev/null
   echo "===== probe $2: $1 ($(date '+%H:%M:%S' 2>/dev/null)) =====" >> "$WPA5"
   sed 's/psk=.*/psk=<hidden>/' "$1" >> "$WPA5"
@@ -431,6 +484,8 @@ ap_start(){
     for p in $_old_ap; do kill "$p" 2>/dev/null; done
     sleep 0.5
   fi
+  ip link set wlan0 up 2>/dev/null
+  grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null && apply_5g_bw_cap
   ip link set wlan0 up 2>/dev/null
   /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -2
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
@@ -546,6 +601,10 @@ ap_keeper(){
           L "iap2bt watchdog cap reached (10 restarts) - stopping retries"
         fi
       fi
+    fi
+    if [ "${vs_restarts:-0}" -lt 5 ] && [ ! -f "$R/bootrun.pid" ] && [ -s "$R/vs.pid" ] && ! kill -0 "$(cat "$R/vs.pid" 2>/dev/null)" 2>/dev/null; then
+      vs_restarts=$((${vs_restarts:-0}+1)); L "iap2vs exited - watchdog restart #$vs_restarts"
+      start_vs
     fi
   done
 }
@@ -787,7 +846,52 @@ port_owner(){
   AWK_H="$h" awk 'NR>1 && $4=="0A" && substr($2,length($2)-4)==ENVIRON["AWK_H"] {f=1} END{exit !f}' /proc/net/tcp /proc/net/tcp6 2>/dev/null && echo "?/?"
 }
 
+# iap2vs: answers the phone's vehicle-state requests (climate in CarPlay) with the car's own settings,
+# heard on CAN, over two FIFOs with the shim. It sends nothing to the car unless $OM/iap2/vs_cmd (stick
+# markers cmd-temp / cmd-all) says "temp" or "all": then a tap in CarPlay becomes the stock climate
+# screen's own command, called by a copy of iap2vs named like a program the micom daemon listens to
+# (nothing on the unit is called CANService). vs-cmd in $R is that file for this boot: remove it and
+# nothing leaves any more. vs-climate keeps the last
+# frames for a restart: the car only repeats them when something changes. Only while the vehicle state is on. The shim keeps the FIFOs open for as long as
+# AppProjection runs, so they are made once and never replaced.
+# What the front seats have (heating, ventilation, steps) comes from the car: iap2vs keeps it in $OM/iap2/vs_seats
+# and rewrites cpaac.vspi; vs_info makes the same description at boot, before the car has said anything.
+vs_info(){   # <file>: vspi.bplist, for this car's seats once they are known
+  _vi=$(dirname "$0")/iap2vs; _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
+  if [ -n "$_st" ] && [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
+     { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } && "$B/vs-describe" describe $_st > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then
+    rm -f "$B/vs-describe"; return 0
+  fi
+  rm -f "$B/vs-describe"; cp "$OM/iap2/vspi.bplist" "$1" 2>/dev/null
+}
+start_vs(){
+  [ -f "$R/cpaac.vspi" ] || return 0
+  _vs=$(dirname "$0")/iap2vs
+  if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
+  for p in $(cat "$R/vs.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  for f in cpvs.up cpvs.down; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
+  chmod 666 "$R/cpvs.up" "$R/cpvs.down"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" 2>/dev/null
+  if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
+  chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
+  rm -f "$R/vs-cmd" /tmp/CANService
+  _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
+  if [ -n "$_cmd" ]; then
+    if cp "$_vs" /tmp/CANService && chmod 755 /tmp/CANService; then
+      chsmack -a '_' /tmp/CANService 2>/dev/null; echo "$_cmd" > "$R/vs-cmd"
+    else
+      L "climate commands: cannot stage the sender - read only"; _cmd=
+    fi
+  fi
+  setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" >> "$R/iap2vs.log" 2>&1 < /dev/null &
+  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (the car's climate; commands from CarPlay: ${_cmd:-none})"
+}
+stop_vs(){
+  for p in $(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null); do kill "$p" 2>/dev/null; done
+  rm -f "$R/vs.pid" "$R/vs-cmd" /tmp/CANService
+}
+
 stop_bridge(){
+  stop_vs
   for p in $(cat "$R/pid" 2>/dev/null) $(pidof iap2bt 2>/dev/null); do kill "$p" 2>/dev/null; done
 }
 
@@ -901,12 +1005,30 @@ EOF
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
 # the HU's own Bluetooth MAC (VBTConfig.json, as iap2bt reads it). Stick file iap2_noids skips it.
 write_ids(){
-  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R/cpaac.altopus48" "$R/aa.no_ev" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  if [ -f "$OM/iap2/no_aa_ev" ]; then
+    : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null
+    L "Android Auto EV energy model: off ($OM/iap2/no_aa_ev)"
+  else
+    for m in $(usb_mounts); do [ -f "$m/iap2_no_aa_ev" ] && { : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null; L "Android Auto EV energy model: off ($m/iap2_no_aa_ev)"; }; done
+  fi
   # Opus on the microphone entries at 16/24 kHz only: the car's echo canceller has no 48 kHz tuning
   # (run 32: 48 kHz call, ECNR off, the far end heard itself); stick iap2_opus48 offers 48 kHz too
   for m in $(usb_mounts); do [ -f "$m/iap2_opus48" ] && { : > "$R/cpaac.opus48"; chmod 644 "$R/cpaac.opus48"; chsmack -a '*' "$R/cpaac.opus48" 2>/dev/null; L "Opus 48 kHz offered for calls/Siri ($m/iap2_opus48) - no echo cancelling"; }; done
-  # stick iap2_alertpcm: ringtone, alerts and prompts in the car's own PCM instead of Opus (cpaac.c)
-  for m in $(usb_mounts); do [ -f "$m/iap2_alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "ringtone/alerts/prompts offered as PCM only ($m/iap2_alertpcm)"; }; done
+  # Persistent or stick iap2_alertpcm: ringtone, alerts and AltAudio prompts (101/default) in 48 kHz stereo PCM instead of Opus
+  if [ -f "$OM/iap2/alertpcm" ]; then
+    : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null
+    L "ringtone/alerts/prompts offered as 48 kHz PCM only ($OM/iap2/alertpcm)"
+  else
+    for m in $(usb_mounts); do [ -f "$m/iap2_alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "ringtone/alerts/prompts offered as PCM only ($m/iap2_alertpcm)"; }; done
+  fi
+  # Persistent or stick iap2_altopus48: offer Opus 48 kHz only (no 16/24 kHz) alongside PCM on 100/alert & 101/default
+  if [ -f "$OM/iap2/altopus48" ]; then
+    : > "$R/cpaac.altopus48"; chmod 644 "$R/cpaac.altopus48"; chsmack -a '*' "$R/cpaac.altopus48" 2>/dev/null
+    L "ringtone/alerts/prompts offered with 48 kHz Opus only ($OM/iap2/altopus48)"
+  else
+    for m in $(usb_mounts); do [ -f "$m/iap2_altopus48" ] && { : > "$R/cpaac.altopus48"; chmod 644 "$R/cpaac.altopus48"; chsmack -a '*' "$R/cpaac.altopus48" 2>/dev/null; L "ringtone/alerts/prompts offered with 48 kHz Opus only ($m/iap2_altopus48)"; }; done
+  fi
   for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { rm -f "$R/cpaac.ids"; L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
   dev=$(tr a-f A-F < /sys/class/net/wlan0/address 2>/dev/null)
   bt=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p' | tr a-f A-F)
@@ -918,6 +1040,27 @@ write_ids(){
   # SDK never does. Off with stick iap2_noenabled, or with iap2_notunnel (nothing would carry it).
   ENF=iAPChannel
   for m in $(usb_mounts); do [ -f "$m/iap2_noenabled" ] || [ -f "$m/iap2_notunnel" ] && { ENF=""; L "enabledFeatures: none ($m/iap2_noenabled or iap2_notunnel)"; }; done
+  # CarPlay dock edge (stick marker dock-bottom / dock-default), the shim's DOCK_CONF
+  rm -f "$R/cpaac.dock"
+  if [ -s "$OM/iap2/dock.conf" ] && cp "$OM/iap2/dock.conf" "$R/cpaac.dock" 2>/dev/null; then
+    chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
+    L "CarPlay dock edge: $(head -n 1 "$R/cpaac.dock") (0 auto, 1 bottom, 2 side)"
+  fi
+  # Vehicle state (stick marker vs-on / vs-off): /info describes the car (LIVI's
+  # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
+  # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
+  # car's climate settings, heard on CAN. Nothing goes to the car.
+  rm -f "$R/cpaac.vspi"
+  if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
+    if [ -s "$OM/iap2/vspi.bplist" ] && vs_info "$R/cpaac.vspi.tmp"; then
+      chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
+      mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
+      ENF="$ENF,vehicleStateProtocol"
+      L "vehicle state: ON (vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
+    else
+      L "vehicle state: vs_listen set but $OM/iap2/vspi.bplist missing - off"
+    fi
+  fi
   # /info extendedFeatures as LIVI's; stick iap2_noextfeat = none
   EXF=vocoderInfo,enhancedRequestCarUI
   for m in $(usb_mounts); do [ -f "$m/iap2_noextfeat" ] && { EXF=""; L "extendedFeatures: none ($m/iap2_noextfeat)"; }; done
@@ -1234,6 +1377,7 @@ start_iap2bt(){
   : > "$R/state"
   setsid "$B/iap2bt" run "$CONF" > "$BLOG" 2>&1 < /dev/null &
   echo $! > "$R/pid"; L "iap2bt started, pid $(cat "$R/pid")"
+  start_vs
 }
 
 # ---- start at boot (Owner menu "Start at boot" = $OM/iap2/autostart; unit om-iap2-boot.service) ----
@@ -1276,8 +1420,14 @@ ap_up_saved(){
   [ -s "$BOOTAP" ] || return 1
   if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then c=$R/5g-wpa_ap.conf; else c=$R/wpa_ap.conf; fi
   cp "$BOOTAP" "$c"
-  if [ "$c" = "$R/5g-wpa_ap.conf" ] && ! no_vht_wanted && ! grep -q '^p2p_go_vht=1' "$c"; then
-    { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.vht" && mv -f "$c.vht" "$c"
+  if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
+    if no_vht_wanted; then
+      sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"
+    elif ht40_only_wanted; then
+      { echo "p2p_go_ht40=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
+    elif ! grep -q '^p2p_go_vht=1' "$c"; then
+      { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
+    fi
   fi
   echo "$c" > "$R/ap_conf"
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done
@@ -1397,7 +1547,7 @@ dlt_keeper(){
 }
 
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in usbboot|apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in usbboot|apkeeper|dltkeeper|chanmon|boot|bootrun|uninstall|hudshimearly|hudshimwait|vs-start|vs-stop) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1825,6 +1975,12 @@ on)
   R_ "     then pair again from the iPhone. Accept the CarPlay prompt."
   R_ "  3. Wait ~1 minute. Note what the phone shows (Wi-Fi icon? '$AP_SSID' ticked in Settings > Wi-Fi?"
   R_ "     CarPlay on the car screen?). Then run iap2_bridge_status.sh and export logs."
+  ;;
+vs-start)   # payload.sh vs-on without a deploy: the vehicle state live
+  start_vs; exit 0
+  ;;
+vs-stop)
+  stop_vs; exit 0
   ;;
 status)
   : > "$LOG"

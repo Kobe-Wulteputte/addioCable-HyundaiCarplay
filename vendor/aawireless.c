@@ -18,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,13 +40,39 @@
 #define AAW_SOCK_PATH   CPAAC_RUNDIR "/aa_spp.sock"
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
+#define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
+#define AAW_EV_DISABLED_FILE CPAAC_RUNDIR "/aa.ev_disabled"
+#define AAW_EV_BIN_FILE      CPAAC_RUNDIR "/aa_ev.bin"
+
+#define AA_EV_MAGIC            0x41414556u
+#define AA_EV_VERSION          1u
+#define AA_EV_FLAG_READY       0x01u
+#define AA_EV_FLAG_LOW_BATTERY 0x02u
+#define AA_EV_FLAG_CHARGING    0x04u
+#define AA_EV_MAX_MODEL_LEN    4096u
 
 #define AAW_BUF_SIZE    4096
 
-/* ---- Global state for QTimer / TCP / VideoSink interposers ---- */
+/* liblinux-head-unit.so enum DeviceType (verified from DeviceManager::setDeviceType @ 0x5d9d0) */
+#define AA_DEV_TYPE_USB   0
+#define AA_DEV_TYPE_WIFI  1
+#define AA_DEV_TYPE_NONE  2
+
+/* Stock GAL PeriodicPingChecker uses a 3000 ms wired-USB single-ping timeout with gettimeofday().
+ * Over 5 GHz Wi-Fi (Android background scans + BCM4359 BT/Wi-Fi coexistence), widen to 15000 ms
+ * on CLOCK_MONOTONIC unless /run/iap2bt/aa.stock_ping is present. */
+#define AAW_PING_WIRED_TIMEOUT_MS 3000L
+#define AAW_PING_WIFI_TIMEOUT_MS  15000L
+#define AAW_TCP_RCVTIMEO_SEC      300
+
+/* ---- Global state for QTimer / TCP / VideoSink / EV Sensor interposers ---- */
 static int g_aaw_want_capture = 0;
 static int g_aaw_hooks_active = 0;
+static int g_aa_ev_exe_ok = 0;
+static int g_aa_ev_active_fast = 0;
 static int g_aa_tcp_fd = -1;
+static uint64_t g_aa_tcp_accept_gen = 0;
+static uint64_t g_aa_tcp_accept_ms = 0;
 static void *g_caap_ctrl = NULL;
 static pthread_t g_aaw_tid;
 static int g_aaw_tid_valid = 0;
@@ -99,6 +126,7 @@ typedef unsigned char (*IsAapEstFn)(void *);
 typedef void (*SetWifiSvcFn)(void *, unsigned char);
 typedef void (*CloseTcpConnFn)(void *, unsigned char);
 typedef int (*GetDevTypeFn)(void *);
+typedef void (*SetDevTypeFn)(void *, int);
 typedef void (*ClearDlmFn)(void *, const CxxString *, unsigned char);
 typedef const CxxString *(*GetConnDevIdFn)(void *);
 typedef void (*RemoveDevFn)(void *, const CxxString *);
@@ -116,6 +144,7 @@ typedef struct {
 	SetWifiSvcFn set_wifi_svc;
 	CloseTcpConnFn close_tcp_conn;
 	GetDevTypeFn get_dev_type;
+	SetDevTypeFn set_dev_type;
 	ClearDlmFn clear_dlm;
 	GetConnDevIdFn get_conn_dev_id;
 	RemoveDevFn remove_dev_id;
@@ -447,6 +476,311 @@ static void install_nav_vtable_hooks(void)
 	cpaac_log_ext("aaw-nav: hooked NavigationStatusCallback vtable for Wireless AA Cluster/HUD TBT");
 }
 
+/* ---- Wireless Android Auto Cluster "Now Playing" bridge ----
+ * Stock Gen5W_L AppProjection already implements CAAPCtrlCBBase::callbackMediaMetadata (0x9b540)
+ * and CAAPNotifyFuncBase::sendClusterDataProgress (0x9f700 -> E_CLUSTER_OP_STATE=2 + 0x46F Artist
+ * ISO-TP + 0x4F4 Song Title ISO-TP), plus split-screen metadata and AA-AlbumArt saving.
+ * However, sendClusterDataProgress / sendCanArtistTpMessage / sendCanTpMessage drop all cluster
+ * updates whenever CAAPNotifyFuncBase::mbClusterUpdate (+0x10) is 0, and stock AppProjection:
+ *   1. Only sets mbClusterUpdate = 1 inside AvModeStateAndroidAuto() after AudioManager's async
+ *      onAMReceiveAudioConnect(1, 0x4D), which often arrives AFTER GAL delivers initial Wi-Fi
+ *      MediaPlaybackMetadata (or never fires when media resumes after a call / source switch / A2DP).
+ *   2. Never emits sigClusterTrackInfoUpdate() from callbackMediaPlaybackStatus() when playback
+ *      transitions PAUSED/STOPPED -> PLAYING (2) for already-cached track metadata.
+ *
+ * We hook MediaPlaybackStatusCallback's 2 vtable slots in liblinux-head-unit.so (self-verified
+ * against their dlsym addresses, zero hardcoded AppProjection offsets):
+ *   - While Wireless AA is active and state == PLAYING (2), we queue CAAPCtrlBase::sigSetClusterUpdate(true, false)
+ *     on Qt's FIFO main-thread queue BEFORE forwarding to stock EventMessage::push, guaranteeing
+ *     mbClusterUpdate == 1 before CEventThread's native sigClusterTrackInfoUpdate() executes, while
+ *     leaving cluster display untouched (e.g. FM/DAB radio) whenever AA media is PAUSED/STOPPED.
+ *   - When state transitions != 2 -> PLAYING (2) with already-received track metadata (or metadata
+ *     arrived first at session start), we arm a 220 ms coalesced refresh so aaw_thread emits
+ *     sigClusterTrackInfoUpdate() once if no fresh metadata packet superseded it.
+ * Opt-out marker for A/B testing: /run/iap2bt/aa.no_np. */
+
+#define AA_MEDIA_STATE_STOPPED 1u
+#define AA_MEDIA_STATE_PLAYING 2u
+#define AA_MEDIA_STATE_PAUSED  3u
+
+typedef struct {
+	uint32_t  state;            /* +0x00: 1=STOPPED, 2=PLAYING, 3=PAUSED */
+	uint32_t  _pad0;            /* +0x04 */
+	CxxString media_source;     /* +0x08: e.g. "Spotify", "YouTube Music" */
+	uint32_t  playback_seconds; /* +0x28 */
+	uint8_t   shuffle;          /* +0x2c */
+	uint8_t   repeat;           /* +0x2d */
+	uint8_t   repeat_one;       /* +0x2e */
+	uint8_t   _pad1;            /* +0x2f */
+} AaMediaPlaybackStatus;
+_Static_assert(offsetof(AaMediaPlaybackStatus, media_source) == 0x08, "AaMediaPlaybackStatus media_source offset");
+_Static_assert(offsetof(AaMediaPlaybackStatus, playback_seconds) == 0x28, "AaMediaPlaybackStatus playback_seconds offset");
+
+typedef struct {
+	CxxString song;             /* +0x00 */
+	CxxString album;            /* +0x20 */
+	CxxString artist;           /* +0x40 */
+	CxxString album_art;        /* +0x60: raw PNG/JPEG bytes */
+	CxxString playlist;         /* +0x80 */
+	uint32_t  duration_seconds; /* +0xa0 */
+	int32_t   rating;           /* +0xa4 */
+} AaMediaPlaybackMetadata;
+_Static_assert(offsetof(AaMediaPlaybackMetadata, artist) == 0x40, "AaMediaPlaybackMetadata artist offset");
+_Static_assert(offsetof(AaMediaPlaybackMetadata, duration_seconds) == 0xa0, "AaMediaPlaybackMetadata duration_seconds offset");
+_Static_assert(offsetof(AaMediaPlaybackMetadata, rating) == 0xa4, "AaMediaPlaybackMetadata rating offset");
+
+typedef void (*MediaStatusCbFn)(void *self, const AaMediaPlaybackStatus *st);
+typedef void (*MediaMetaCbFn)(void *self, const AaMediaPlaybackMetadata *md);
+
+static MediaStatusCbFn g_orig_media_status = NULL;
+static MediaMetaCbFn   g_orig_media_meta   = NULL;
+static InvokeMethodFn  g_np_invoke_method  = NULL;
+static pthread_mutex_t g_np_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_np_media_state = 0;
+static int      g_np_have_song = 0;
+static int      g_np_cluster_forced_on = 0;
+static double   g_np_refresh_at_ms = 0.0;
+static double   g_np_reassert_at_ms = 0.0;
+static char     g_np_last_app[64] = "";
+static char     g_np_last_sig[256] = "";
+
+static int aaw_np_wireless_active(void)
+{
+	if (!__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) return 0;
+	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
+	if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) == 0) return 0;
+	if (__atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE) >= 0) return 1;
+	return access(AAW_ACTIVE_FILE, F_OK) == 0;
+}
+
+static InvokeMethodFn aaw_get_invoke_method(void)
+{
+	InvokeMethodFn fn = __atomic_load_n(&g_np_invoke_method, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (InvokeMethodFn)dlsym(RTLD_DEFAULT,
+			"_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
+		if (fn) __atomic_store_n(&g_np_invoke_method, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+static int aaw_invoke_set_cluster_update(int on, int must_clear)
+{
+	void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+	InvokeMethodFn fn = aaw_get_invoke_method();
+	if (!caap || !fn) return 0;
+	unsigned char b_on = on ? 1u : 0u;
+	unsigned char b_clear = must_clear ? 1u : 0u;
+	QGenArg z = { NULL, NULL };
+	QGenArg a0 = { "bool", &b_on };
+	QGenArg a1 = { "bool", &b_clear };
+	return fn(caap, "sigSetClusterUpdate", 2 /* Qt::QueuedConnection */,
+		  z, a0, a1, z, z, z, z, z, z, z, z) != 0;
+}
+
+static int aaw_invoke_cluster_track_update(void)
+{
+	void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+	InvokeMethodFn fn = aaw_get_invoke_method();
+	if (!caap || !fn) return 0;
+	QGenArg z = { NULL, NULL };
+	return fn(caap, "sigClusterTrackInfoUpdate", 2 /* Qt::QueuedConnection */,
+		  z, z, z, z, z, z, z, z, z, z, z) != 0;
+}
+
+static void sanitize_cxx_str(const CxxString *s, char *out, size_t cap)
+{
+	if (!out || cap == 0) return;
+	size_t n = (s && s->ptr && s->len > 0) ? s->len : 0;
+	if (n >= cap) n = cap - 1;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s->ptr[i];
+		out[i] = (c < 0x20u || c == 0x7fu) ? ' ' : (char)c;
+	}
+	out[n] = '\0';
+}
+
+static void aaw_media_status_cb(void *self, const AaMediaPlaybackStatus *st)
+{
+	MediaStatusCbFn orig = __atomic_load_n(&g_orig_media_status, __ATOMIC_ACQUIRE);
+	if (st && aaw_np_wireless_active()) {
+		char app[64];
+		sanitize_cxx_str(&st->media_source, app, sizeof(app));
+		uint32_t state = st->state;
+		int do_arm_cluster = 0;
+		int log_change = 0;
+
+		pthread_mutex_lock(&g_np_mu);
+		uint32_t prev_state = g_np_media_state;
+		if (state != prev_state || strcmp(app, g_np_last_app) != 0) {
+			g_np_media_state = state;
+			snprintf(g_np_last_app, sizeof(g_np_last_app), "%s", app);
+			log_change = 1;
+		}
+		if (state == AA_MEDIA_STATE_PLAYING) {
+			if (prev_state != AA_MEDIA_STATE_PLAYING || !g_np_cluster_forced_on) {
+				do_arm_cluster = 1;
+				g_np_cluster_forced_on = 1;
+				double now_ms = aaw_mono_ms();
+				g_np_reassert_at_ms = now_ms + 1500.0;
+				if (g_np_have_song) {
+					g_np_refresh_at_ms = now_ms + 220.0;
+				}
+			}
+		} else if (prev_state == AA_MEDIA_STATE_PLAYING) {
+			g_np_refresh_at_ms = 0.0;
+			g_np_reassert_at_ms = 0.0;
+		}
+		pthread_mutex_unlock(&g_np_mu);
+
+		if (do_arm_cluster) {
+			(void)aaw_invoke_set_cluster_update(1, 0);
+		}
+		if (log_change) {
+			cpaac_log_ext("aaw-np: status=%u app='%s' pos=%us",
+				      (unsigned)state, app, (unsigned)st->playback_seconds);
+		}
+	}
+	if (orig) orig(self, st);
+}
+
+static void aaw_media_meta_cb(void *self, const AaMediaPlaybackMetadata *md)
+{
+	MediaMetaCbFn orig = __atomic_load_n(&g_orig_media_meta, __ATOMIC_ACQUIRE);
+	if (md && aaw_np_wireless_active()) {
+		char song[96], artist[80], album[80];
+		sanitize_cxx_str(&md->song, song, sizeof(song));
+		sanitize_cxx_str(&md->artist, artist, sizeof(artist));
+		sanitize_cxx_str(&md->album, album, sizeof(album));
+		size_t art_len = (md->album_art.ptr && md->album_art.len > 0) ? md->album_art.len : 0;
+		int have_song = (song[0] != '\0' || artist[0] != '\0' || album[0] != '\0');
+
+		char sig[256];
+		snprintf(sig, sizeof(sig), "%s|%s|%s|%u",
+			 song, artist, album, (unsigned)md->duration_seconds);
+
+		int do_arm_cluster = 0;
+		int log_change = 0;
+		pthread_mutex_lock(&g_np_mu);
+		g_np_have_song = have_song;
+		/* Native callbackMediaMetadata emits sigClusterTrackInfoUpdate after writing AAPSTATE,
+		 * so cancel any pending status-triggered refresh to avoid overlapping MICOM ISO-TP timers. */
+		if (have_song) {
+			g_np_refresh_at_ms = 0.0;
+		}
+		if (strcmp(sig, g_np_last_sig) != 0) {
+			snprintf(g_np_last_sig, sizeof(g_np_last_sig), "%s", sig);
+			log_change = have_song;
+		}
+		if (have_song && g_np_media_state == AA_MEDIA_STATE_PLAYING &&
+		    (log_change || !g_np_cluster_forced_on)) {
+			do_arm_cluster = 1;
+			g_np_cluster_forced_on = 1;
+		}
+		pthread_mutex_unlock(&g_np_mu);
+
+		/* Post sigSetClusterUpdate(true, false) to Qt's FIFO queue BEFORE orig() pushes 0xd0
+		 * to CEventThread so mbClusterUpdate is guaranteed 1 when sendClusterDataProgress runs. */
+		if (do_arm_cluster) {
+			(void)aaw_invoke_set_cluster_update(1, 0);
+		}
+		if (log_change) {
+			cpaac_log_ext("aaw-np: track title='%s' artist='%s' album='%s' dur=%us art=%zuB",
+				      song, artist, album, (unsigned)md->duration_seconds, art_len);
+		}
+	}
+	if (orig) orig(self, md);
+}
+
+static void aaw_np_poll_refresh(double now_ms)
+{
+	int fire_refresh = 0;
+	int fire_reassert = 0;
+	pthread_mutex_lock(&g_np_mu);
+	if (g_np_refresh_at_ms > 0.0 && now_ms >= g_np_refresh_at_ms) {
+		g_np_refresh_at_ms = 0.0;
+		if (g_np_media_state == AA_MEDIA_STATE_PLAYING && g_np_have_song) {
+			g_np_cluster_forced_on = 1;
+			fire_refresh = 1;
+		}
+	}
+	if (g_np_reassert_at_ms > 0.0 && now_ms >= g_np_reassert_at_ms) {
+		g_np_reassert_at_ms = 0.0;
+		if (g_np_media_state == AA_MEDIA_STATE_PLAYING) {
+			g_np_cluster_forced_on = 1;
+			fire_reassert = 1;
+		}
+	}
+	pthread_mutex_unlock(&g_np_mu);
+
+	if (!aaw_np_wireless_active()) return;
+	if (fire_refresh) {
+		(void)aaw_invoke_set_cluster_update(1, 0);
+		int ok = aaw_invoke_cluster_track_update();
+		cpaac_log_ext("aaw-np: refreshed cluster Now Playing on PLAYING transition (queued=%d)", ok);
+	} else if (fire_reassert) {
+		(void)aaw_invoke_set_cluster_update(1, 0);
+	}
+}
+
+static void aaw_np_on_disconnect(void)
+{
+	int need_clear = 0;
+	pthread_mutex_lock(&g_np_mu);
+	need_clear = g_np_cluster_forced_on;
+	g_np_media_state = 0;
+	g_np_have_song = 0;
+	g_np_cluster_forced_on = 0;
+	g_np_refresh_at_ms = 0.0;
+	g_np_reassert_at_ms = 0.0;
+	g_np_last_app[0] = '\0';
+	g_np_last_sig[0] = '\0';
+	pthread_mutex_unlock(&g_np_mu);
+
+	if (need_clear) {
+		(void)aaw_invoke_set_cluster_update(0, 1);
+	}
+}
+
+static void install_media_vtable_hooks(void)
+{
+	static int installed = 0;
+	if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
+
+	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV27MediaPlaybackStatusCallback");
+	void *fn_st = dlsym(RTLD_DEFAULT,
+		"_ZN27MediaPlaybackStatusCallback27mediaPlaybackStatusCallbackERK25MediaPlaybackStatusStruct");
+	void *fn_md = dlsym(RTLD_DEFAULT,
+		"_ZN27MediaPlaybackStatusCallback29mediaPlaybackMetadataCallbackERK27MediaPlaybackMetadataStruct");
+	if (!vtv || !fn_st || !fn_md) {
+		cpaac_log_ext("aaw-np: MediaPlaybackStatusCallback symbols unavailable (vtv=%p st=%p md=%p)",
+			      (void *)vtv, fn_st, fn_md);
+		return;
+	}
+	if (vtv[4] != fn_st || vtv[5] != fn_md) {
+		cpaac_log_ext("aaw-np: vtable layout mismatch ([4]=%p [5]=%p) - left stock",
+			      vtv[4], vtv[5]);
+		return;
+	}
+
+	long psize = sysconf(_SC_PAGESIZE);
+	if (psize <= 0) psize = 4096;
+	uintptr_t mask = ~(uintptr_t)(psize - 1);
+	uintptr_t p0 = (uintptr_t)&vtv[4] & mask;
+	uintptr_t p1 = ((uintptr_t)(&vtv[6]) + (uintptr_t)psize - 1) & mask;
+	if (mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+		cpaac_log_ext("aaw-np: mprotect RW failed (errno=%d)", errno);
+		return;
+	}
+	__atomic_store_n(&g_orig_media_status, (MediaStatusCbFn)fn_st, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_orig_media_meta,   (MediaMetaCbFn)fn_md,   __ATOMIC_RELEASE);
+	vtv[4] = (void *)aaw_media_status_cb;
+	vtv[5] = (void *)aaw_media_meta_cb;
+	(void)mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ);
+	__atomic_store_n(&installed, 1, __ATOMIC_RELEASE);
+	cpaac_log_ext("aaw-np: hooked MediaPlaybackStatusCallback vtable for Wireless AA Cluster Now Playing");
+}
+
 /* Purge any active/stale TCP :5288 client + server and DeviceListManager entries (both by the
  * phone's real mDeviceId and by the /dev/pts/N rfcommSocketPath) so isPossibleWirelessStart()
  * always returns true on the very next reconnect or CP->AA switch-back. */
@@ -478,8 +812,14 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 
 	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
 	if (dm) {
-		if (wait_gal_stop && syms->get_dev_type) {
-			for (int w = 0; w < 12 && syms->get_dev_type(dm) == 1 /* DEVICE_TYPE_WIFI */; w++) {
+		/* Wait up to 2.5 s for GAL's reader thread to notice SHUT_RDWR / ByeBye and run
+		 * DeviceManager::disconnectDevice() BEFORE we clear DeviceListManager; otherwise
+		 * disconnectDevice() sees an empty connectedDeviceId and skips setDeviceType(NONE=2). */
+		if (wait_gal_stop) {
+			for (int w = 0; w < 125; w++) {
+				int est_now = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
+				int dt_now = syms->get_dev_type ? syms->get_dev_type(dm) : AA_DEV_TYPE_NONE;
+				if (!est_now && dt_now != AA_DEV_TYPE_WIFI) break;
 				usleep(20000);
 			}
 		}
@@ -507,12 +847,21 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 		if (dlm && syms->remove_dev_rfcomm && have_path) {
 			syms->remove_dev_rfcomm(dlm, &path_cxx);
 		}
+		/* Guarantee mDeviceType is restored from WIFI(1) to NONE(2) so subsequent Wireless AA
+		 * (:5288 setAcquirementDeviceType(1)) and physical Wired USB AA (setAcquirementDeviceType(0))
+		 * can never wedge on getDeviceType() != DEVICE_TYPE_NONE(2). Never overwrite USB(0). */
+		if (syms->get_dev_type && syms->set_dev_type &&
+		    syms->get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+			cpaac_log_ext("aaw: resetting stale DeviceManager mDeviceType WIFI(1) -> NONE(2)");
+			syms->set_dev_type(dm, AA_DEV_TYPE_NONE);
+		}
 	}
 
 	if (have_path) {
 		cxx_str_destroy(syms, &path_cxx);
 	}
 	aaw_nav_send("S\t0\n", 4);
+	aaw_np_on_disconnect();
 }
 
 static void teardown_pty(const AawSyms *syms, void *aa_main,
@@ -573,9 +922,14 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		     was_established, handover_deadline_ms, pty_to_bt, bt_to_pty);
 
 	if (syms->is_aap_est) {
-		for (int w = 0; w < 20 && syms->is_aap_est(aa_main) != 0; w++) {
+		for (int w = 0; w < 50 && syms->is_aap_est(aa_main) != 0; w++) {
 			usleep(20000);
 		}
+	}
+	if (dm && syms->get_dev_type && syms->set_dev_type &&
+	    (!syms->is_aap_est || !syms->is_aap_est(aa_main)) &&
+	    syms->get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+		syms->set_dev_type(dm, AA_DEV_TYPE_NONE);
 	}
 	unlink(AAW_ACTIVE_FILE);
 	return 1;
@@ -642,6 +996,19 @@ static void apply_aa_tcp_tuning(SetsockoptFn fn, int fd, int family)
 #ifdef TCP_QUICKACK
 	(void)fn(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
+	(void)fn(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+	int keep_idle = 15;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+#endif
+#ifdef TCP_KEEPINTVL
+	int keep_intvl = 5;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+#endif
+#ifdef TCP_KEEPCNT
+	int keep_cnt = 4;
+	(void)fn(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
+#endif
 	int prio = 5;
 	(void)fn(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
 	int tos = 0x88;
@@ -668,9 +1035,26 @@ static void tune_accepted_aa_client(int cfd)
 			: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
 		if (lport == 5288) {
 			SetsockoptFn fn = real_setsockopt_fn();
-			if (fn) apply_aa_tcp_tuning(fn, cfd, local.ss_family);
+			int widened_rcvtimeo = 0;
+			if (fn) {
+				apply_aa_tcp_tuning(fn, cfd, local.ss_family);
+				/* TcpServer::setSocketOption sets SO_RCVTIMEO = 5 s on the listening
+				 * socket BEFORE bind(5288), and accept() inherits sk_rcvtimeo onto cfd.
+				 * Apply SO_RCVTIMEO = 300 s directly on the accepted :5288 client fd. */
+				if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+					struct timeval wide_tv;
+					wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
+					wide_tv.tv_usec = 0;
+					if (fn(cfd, SOL_SOCKET, SO_RCVTIMEO, &wide_tv, sizeof(wide_tv)) == 0) {
+						widened_rcvtimeo = 1;
+					}
+				}
+			}
 			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
-			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
+			__atomic_store_n(&g_aa_tcp_accept_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
+			__atomic_add_fetch(&g_aa_tcp_accept_gen, 1, __ATOMIC_ACQ_REL);
+			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + KEEPALIVE + WMM AC_VI%s)",
+				      cfd, widened_rcvtimeo ? " + SO_RCVTIMEO=300s" : "");
 		}
 	}
 	errno = saved_errno;
@@ -686,33 +1070,69 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	}
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    level == SOL_SOCKET && optname == SO_RCVBUF &&
-	    optval && optlen >= (socklen_t)sizeof(int) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
-		int req = *(const int *)optval;
-		if (req > 0 && req < 262144) {
-			struct sockaddr_storage local;
-			socklen_t llen = sizeof(local);
-			int stype = 0;
-			socklen_t slen = sizeof(stype);
-			if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
-			    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-			    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-			    stype == SOCK_STREAM) {
-				struct sockaddr_storage peer;
-				socklen_t plen = sizeof(peer);
-				int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
-				uint16_t lport = (local.ss_family == AF_INET)
-					? ntohs(((struct sockaddr_in *)&local)->sin_port)
-					: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-				if (is_client && lport == 5288) {
-					__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+	    level == SOL_SOCKET &&
+	    access(AAW_OFF_FLAG, F_OK) != 0) {
+		/* Stock TcpServer::setSocketOption (liblinux-head-unit.so 0x41056) sets
+		 * SO_RCVTIMEO = 5 s on the blocking :5288 client socket, while TcpTransport::readBytes
+		 * (0x5b4c0) treats ANY negative read() return — including EAGAIN/EWOULDBLOCK when the
+		 * phone stops sending video/touch frames while AA is backgrounded on Home/Nav — as a
+		 * fatal TCP error! PeriodicPingChecker already monitors GAL link liveness via PingRequest.
+		 * Widen small (< 30 s) SO_RCVTIMEO on :5288 TCP sockets to 120 s (opt-out: aa.stock_rcvtimeo). */
+		if (optname == SO_RCVTIMEO &&
+		    optval && optlen >= (socklen_t)sizeof(struct timeval) &&
+		    access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+			const struct timeval *tv = (const struct timeval *)optval;
+			if (tv->tv_sec > 0 && tv->tv_sec < 30) {
+				struct sockaddr_storage local;
+				socklen_t llen = sizeof(local);
+				int stype = 0;
+				socklen_t slen = sizeof(stype);
+				if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
+				    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+				    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+				    stype == SOCK_STREAM) {
+					uint16_t lport = (local.ss_family == AF_INET)
+						? ntohs(((struct sockaddr_in *)&local)->sin_port)
+						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+					if (lport == 5288 || lport == 0) {
+						struct timeval wide_tv;
+						wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
+						wide_tv.tv_usec = 0;
+						cpaac_log_ext("aaw: widened TCP SO_RCVTIMEO %lds -> %ds on fd=%d (lport=%u, prevents idle background disconnect)",
+							      (long)tv->tv_sec, AAW_TCP_RCVTIMEO_SEC, fd, (unsigned)lport);
+						return fn(fd, level, optname, &wide_tv, sizeof(wide_tv));
+					}
 				}
-				apply_aa_tcp_tuning(fn, fd, local.ss_family);
-				cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
-					      fd, req, is_client);
-				return 0;
+			}
+		}
+
+		if (optname == SO_RCVBUF &&
+		    optval && optlen >= (socklen_t)sizeof(int) &&
+		    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
+			int req = *(const int *)optval;
+			if (req > 0 && req < 262144) {
+				struct sockaddr_storage local;
+				socklen_t llen = sizeof(local);
+				int stype = 0;
+				socklen_t slen = sizeof(stype);
+				if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
+				    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
+				    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+				    stype == SOCK_STREAM) {
+					struct sockaddr_storage peer;
+					socklen_t plen = sizeof(peer);
+					int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
+					uint16_t lport = (local.ss_family == AF_INET)
+						? ntohs(((struct sockaddr_in *)&local)->sin_port)
+						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+					if (is_client && lport == 5288) {
+						__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+					}
+					apply_aa_tcp_tuning(fn, fd, local.ss_family);
+					cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
+						      fd, req, is_client);
+					return 0;
+				}
 			}
 		}
 	}
@@ -758,6 +1178,161 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 	return cfd;
 }
 
+/* ---- PeriodicPingChecker monotonic clock + Wi-Fi ping timeout interposers ----
+ * Stock PeriodicPingChecker (liblinux-head-unit.so 0x725e0..0x73340) has two fatal bugs over Wi-Fi:
+ *   1. getTimestamp() (0x725e0) calls gettimeofday() (CLOCK_REALTIME). Whenever GPS/DAB/cellular
+ *      steps system wall-clock time forward > 3 s ("systemd[1]: Time has been changed"),
+ *      checkTimeout() (0x728a0) computes now - sent_ts > 3000 ms, logs "Response time is too long",
+ *      and SKIPS Timer::delete_timer(), so the monotonic 3.0 s timer fires handlePingNotResponse()
+ *      -> CAAPCtrl::onCBNoPingUSB() -> CAndroidAutoInterface::deinit(), killing a healthy session!
+ *   2. handlePingRequest() (0x73270) arms a 3000 ms wired-USB single-ping death timer, which trips
+ *      on transient 3-5 s Wi-Fi scans or BCM4359 BT/Wi-Fi coexistence pauses.
+ * Opt-out marker for A/B testing: /run/iap2bt/aa.stock_ping. */
+static int aaw_ping_fix_enabled(void)
+{
+	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	       access(AAW_OFF_FLAG, F_OK) != 0 &&
+	       access(CPAAC_RUNDIR "/aa.stock_ping", F_OK) != 0;
+}
+
+__attribute__((visibility("default")))
+long _ZN19PeriodicPingChecker12getTimestampEv(void *self)
+{
+	typedef long (*GetTsFn)(void *);
+	static GetTsFn real = NULL;
+	if (aaw_ping_fix_enabled()) {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+			/* +1e9 ms offset keeps timestamps strictly positive right after cold boot */
+			return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L) + 1000000000L;
+		}
+	}
+	GetTsFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GetTsFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12getTimestampEv");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn ? fn(self) : 0L;
+}
+
+__attribute__((visibility("default")))
+int _ZN5Timer9set_timerEPilPFviPvES1_(
+	void *self, int *key, long ms, void (*cb)(int, void *), void *arg)
+{
+	typedef int (*SetTimerFn)(void *, int *, long, void (*)(int, void *), void *);
+	static SetTimerFn real = NULL;
+	static void *ping_cb = NULL;
+	static int ping_cb_looked_up = 0;
+
+	SetTimerFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetTimerFn)dlsym(RTLD_NEXT, "_ZN5Timer9set_timerEPilPFviPvES1_");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+
+	if (ms == AAW_PING_WIRED_TIMEOUT_MS && cb != NULL && aaw_ping_fix_enabled()) {
+		void *target_cb = __atomic_load_n(&ping_cb, __ATOMIC_ACQUIRE);
+		if (!target_cb && !__atomic_load_n(&ping_cb_looked_up, __ATOMIC_ACQUIRE)) {
+			target_cb = dlsym(RTLD_DEFAULT, "_Z16pingTimerHandleriPv");
+			__atomic_store_n(&ping_cb, target_cb, __ATOMIC_RELEASE);
+			__atomic_store_n(&ping_cb_looked_up, 1, __ATOMIC_RELEASE);
+		}
+		if (target_cb != NULL && (void *)cb == target_cb) {
+			static int logged = 0;
+			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+				cpaac_log_ext("aaw: widened PeriodicPingChecker timeout %ld -> %ld ms on CLOCK_MONOTONIC",
+					      ms, AAW_PING_WIFI_TIMEOUT_MS);
+			}
+			ms = AAW_PING_WIFI_TIMEOUT_MS;
+		}
+	}
+	return fn(self, key, ms, cb, arg);
+}
+
+__attribute__((visibility("default")))
+long _ZN19PeriodicPingChecker12checkTimeoutEll(void *self, long rtt, long sent_ts)
+{
+	typedef long (*CheckTimeoutFn)(void *, long, long);
+	static CheckTimeoutFn real = NULL;
+	CheckTimeoutFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (CheckTimeoutFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12checkTimeoutEll");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0L;
+
+	if (aaw_ping_fix_enabled()) {
+		if (rtt < 0) {
+			rtt = 0;
+		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS && rtt <= AAW_PING_WIFI_TIMEOUT_MS) {
+			static unsigned int spike_logs = 0;
+			unsigned int n = __atomic_add_fetch(&spike_logs, 1, __ATOMIC_RELAXED);
+			if (n <= 30 || (n % 50) == 0) {
+				cpaac_log_ext("aaw: tolerated Wi-Fi ping spike RTT=%ld ms (> %ld ms wired threshold, #%u)",
+					      rtt, AAW_PING_WIRED_TIMEOUT_MS, n);
+			}
+			rtt = AAW_PING_WIRED_TIMEOUT_MS - 500L;
+		} else if (rtt > AAW_PING_WIFI_TIMEOUT_MS) {
+			cpaac_log_ext("aaw: Wi-Fi ping RTT=%ld ms exceeded %ld ms wireless limit",
+				      rtt, AAW_PING_WIFI_TIMEOUT_MS);
+		}
+	}
+	return fn(self, rtt, sent_ts);
+}
+
+/* ---- GAL disconnect-cause diagnostic passthrough interposers ---- */
+__attribute__((visibility("default")))
+long _ZN13DeviceManager15setByeByeReasonE12ByeByeReason(void *self, int reason)
+{
+	typedef long (*SetByeByeFn)(void *, int);
+	static SetByeByeFn real = NULL;
+	SetByeByeFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetByeByeFn)dlsym(RTLD_NEXT, "_ZN13DeviceManager15setByeByeReasonE12ByeByeReason");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: DeviceManager::setByeByeReason(%d)", reason);
+	}
+	return fn ? fn(self, reason) : 0L;
+}
+
+__attribute__((visibility("default")))
+long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
+{
+	typedef long (*SetIoErrFn)(void *, unsigned char);
+	static SetIoErrFn real = NULL;
+	int saved_errno = errno;
+	SetIoErrFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SetIoErrFn)dlsym(RTLD_NEXT, "_ZN13TransportBase16setIOErrorStatusEb");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (status != 0 && __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: TransportBase::setIOErrorStatus(1) (self=%p errno=%d)",
+			      self, saved_errno);
+	}
+	errno = saved_errno;
+	return fn ? fn(self, status) : 0L;
+}
+
+__attribute__((visibility("default")))
+long _ZN16CAndroidAutoMain6deinitEv(void *self)
+{
+	typedef long (*DeinitFn)(void *);
+	static DeinitFn real = NULL;
+	DeinitFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (DeinitFn)dlsym(RTLD_NEXT, "_ZN16CAndroidAutoMain6deinitEv");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
+		cpaac_log_ext("aaw-diag: CAndroidAutoMain::deinit() called");
+	}
+	return fn ? fn(self) : 0L;
+}
+
 /* ---- LinuxVideoSinkBase::addSupportedConfigurations PLT interposer ---- */
 __attribute__((visibility("default")))
 void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE(
@@ -783,6 +1358,43 @@ void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenIn
 	fn(self, max_unacked, screens);
 }
 
+/* ---- AudioSink::addSupportedConfiguration PLT interposer ----
+ * Stock LinuxAudioSinkBase::init (liblinux-head-unit.so 0x2f406) copies `max_unacked = 1`
+ * (from CAndroidAutoMain::init 0x4fb57) into `AudioSink+0x20` (`MediaSinkBase::max_unacked`)
+ * before calling `AudioSink::addSupportedConfiguration(sample_rate, num_bits, num_channels)`.
+ * Because stock Gen5W_L Android Auto media audio streams uncompressed 48 kHz 16-bit stereo PCM
+ * (~1 packet every 10-21 ms), `max_unacked = 1` forces stop-and-wait application ACKs over Wi-Fi,
+ * causing Spotify/media underruns whenever RF jitter or 5 GHz contention delays a single ACK.
+ * Raise `AudioSink+0x20` (`max_unacked`) from 1 -> 16 (opt-out: /run/iap2bt/aa.stock_audio_unacked). */
+__attribute__((visibility("default")))
+int _ZN9AudioSink25addSupportedConfigurationEjjj(
+	void *audio_sink, unsigned int sample_rate, unsigned int num_bits, unsigned int num_channels)
+{
+	typedef int (*AddAudioCfgFn)(void *, unsigned int, unsigned int, unsigned int);
+	static AddAudioCfgFn real = NULL;
+	AddAudioCfgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (AddAudioCfgFn)dlsym(RTLD_NEXT, "_ZN9AudioSink25addSupportedConfigurationEjjj");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0;
+
+	if (audio_sink != NULL &&
+	    __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_audio_unacked", F_OK) != 0) {
+		int32_t *p_max_unacked = (int32_t *)((unsigned char *)audio_sink + 0x20);
+		int32_t cur = *p_max_unacked;
+		if (cur >= 1 && cur < 16) {
+			*p_max_unacked = 16;
+			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 16 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
+				      (int)cur, sample_rate, num_bits, num_channels);
+		}
+	}
+	return fn(audio_sink, sample_rate, num_bits, num_channels);
+}
+
 /* ---- CAndroidAutoMain::initOptionalServices PLT interposer ---- */
 __attribute__((visibility("default")))
 unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsigned char *next_chan_id)
@@ -798,12 +1410,708 @@ unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsi
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
 	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0 &&
 	    aa_main != NULL) {
-		install_nav_vtable_hooks();
-		enable_nav_status_service(aa_main);
+		if (access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0) {
+			install_nav_vtable_hooks();
+			enable_nav_status_service(aa_main);
+		}
+		if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) != 0) {
+			install_media_vtable_hooks();
+		}
 	}
 	return fn(aa_main, next_chan_id);
+}
+
+/* ---- Clean-room Android Auto Google Maps EV Routing (GAL SensorSource 6 / 23 / 25) ----
+ * Stock libreceiver-lib.so validates SensorType only up to 22 (TOLL_CARD), dropping SensorRequest
+ * (0x8001) for 23 (VEHICLE_ENERGY_MODEL) and 25 (RAW_VEHICLE_ENERGY_MODEL). We interpose:
+ *   1. MessageRouter::queueOutgoing: rewrites ServiceDiscoveryResponse (ch=0, msg=0x0006) to
+ *      advertise Sensor(6), Sensor(23), Sensor(25), supported_fuel_types = ELECTRIC (10), and
+ *      supported_ev_connector_types; piggybacks periodic 0x8003 SensorBatch updates on GAL's own
+ *      thread whenever the phone has subscribed and live SocketCAN EV telemetry is ready.
+ *   2. SensorSource::routeMessage: handles SensorRequest (0x8001) for types 6, 23, and 25,
+ *      answers with SensorStartResponse (0x8002, STATUS_SUCCESS=0), and pushes an immediate
+ *      0x8003 SensorBatch from /run/iap2bt/aa_ev.bin (written atomically by iap2bt). */
+
+typedef struct {
+	uint32_t magic;
+	uint16_t version;
+	uint8_t  flags;
+	uint8_t  soc_pct;
+	uint32_t seq;
+	uint16_t range_km;
+	uint8_t  n_connectors;
+	uint8_t  _reserved;
+	uint8_t  connectors[8];
+	uint32_t model_len;
+	uint32_t _pad;
+} AaEvSnapshotHdr;
+_Static_assert(sizeof(AaEvSnapshotHdr) == 32, "AaEvSnapshotHdr ABI size");
+
+typedef void (*QueueOutgoingFn)(void *router, uint8_t ch, void *buf, size_t len);
+typedef int  (*SensorRouteMsgFn)(void *self, uint8_t ch, uint16_t msg_id, const void *io_sp);
+
+typedef struct {
+	void           *router;
+	void           *sensor_self;
+	uint8_t         sensor_ch;
+	int             active;
+	int             sub_6;
+	int             sub_23;
+	int             sub_25;
+	int64_t         period_ms;
+	double          last_file_check_ms;
+	double          last_push_ms;
+	uint32_t        last_pushed_seq;
+	uint64_t        sent_batches;
+	int             have_hdr;
+	AaEvSnapshotHdr hdr;
+	uint8_t         model[AA_EV_MAX_MODEL_LEN];
+} AaEvState;
+
+static pthread_mutex_t g_aa_ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static AaEvState g_aa_ev;
+static uintptr_t g_ev_reentry_tid = 0;
+
+static QueueOutgoingFn real_queue_outgoing_fn(void)
+{
+	static QueueOutgoingFn real = NULL;
+	QueueOutgoingFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (QueueOutgoingFn)dlsym(RTLD_NEXT, "_ZN13MessageRouter13queueOutgoingEhPvm");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+/* Check AppProjection's own /proc/self/cmdline for AppLauncher's -et:<N> ecoType flag:
+ * -et:8 = pure Battery EV; -et:0 = ICE, -et:16 = PHEV, -et:24 = HEV. */
+static int aa_self_is_non_ev(void)
+{
+	static int cached = 0; /* 0 = unknown, 1 = EV, 2 = non-EV */
+	int st = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (st != 0) return (st == 2);
+
+	int res = 1;
+	int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		char buf[2048];
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			ssize_t i = 0;
+			while (i < n) {
+				const char *arg = buf + i;
+				size_t alen = strlen(arg);
+				if (strncmp(arg, "-et:", 4) == 0 && arg[4] != '\0') {
+					char *endp = NULL;
+					long code = strtol(arg + 4, &endp, 10);
+					if (endp && *endp == '\0') {
+						res = (code == 8) ? 1 : 2;
+						break;
+					}
+				}
+				i += (ssize_t)alen + 1;
+			}
+		}
+	}
+	__atomic_store_n(&cached, res, __ATOMIC_RELEASE);
+	return (res == 2);
+}
+
+static int aa_ev_enabled(void)
+{
+	if (!__atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE)) return 0;
+	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
+	if (access(AAW_NO_EV_FLAG, F_OK) == 0) return 0;
+	if (access(AAW_EV_DISABLED_FILE, F_OK) == 0) return 0;
+	if (access(AAW_EV_BIN_FILE, F_OK) == 0) return 1;
+	return !aa_self_is_non_ev();
+}
+
+/* Refresh cached /run/iap2bt/aa_ev.bin using lseek+pread (never fstat() on glibc 2.25). */
+static void aa_ev_refresh_locked(double now_ms, int force)
+{
+	if (!force && g_aa_ev.last_file_check_ms > 0.0 &&
+	    (now_ms - g_aa_ev.last_file_check_ms) < 1000.0) {
+		return;
+	}
+	g_aa_ev.last_file_check_ms = now_ms;
+
+	int fd = open(AAW_EV_BIN_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;
+
+	off_t fsize = lseek(fd, 0, SEEK_END);
+	if (fsize < (off_t)sizeof(AaEvSnapshotHdr) ||
+	    fsize > (off_t)(sizeof(AaEvSnapshotHdr) + AA_EV_MAX_MODEL_LEN)) {
+		close(fd);
+		return;
+	}
+
+	AaEvSnapshotHdr hdr;
+	if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+	    hdr.magic != AA_EV_MAGIC ||
+	    hdr.version != AA_EV_VERSION ||
+	    hdr.model_len > AA_EV_MAX_MODEL_LEN ||
+	    sizeof(AaEvSnapshotHdr) + (size_t)hdr.model_len > (size_t)fsize) {
+		close(fd);
+		return;
+	}
+
+	if (!g_aa_ev.have_hdr || hdr.seq != g_aa_ev.hdr.seq) {
+		if (hdr.model_len > 0) {
+			ssize_t nr = pread(fd, g_aa_ev.model, hdr.model_len, (off_t)sizeof(AaEvSnapshotHdr));
+			if (nr != (ssize_t)hdr.model_len) {
+				close(fd);
+				return;
+			}
+		}
+		g_aa_ev.hdr = hdr;
+		g_aa_ev.have_hdr = 1;
+	}
+	close(fd);
+}
+
+/* ---- Minimal bounds-checked Protobuf wire reader/writer ---- */
+typedef struct {
+	uint8_t *data;
+	size_t   len;
+	size_t   cap;
+	int      oom;
+} PbBuf;
+
+static void pb_buf_init(PbBuf *b)
+{
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+	b->oom = 0;
+}
+
+static void pb_buf_free(PbBuf *b)
+{
+	free(b->data);
+	b->data = NULL;
+	b->len = b->cap = 0;
+}
+
+static void pb_buf_put(PbBuf *b, const uint8_t *src, size_t n)
+{
+	if (b->oom || n == 0) return;
+	if (b->len + n > b->cap) {
+		size_t ncap = b->cap ? b->cap * 2 : 256;
+		while (ncap < b->len + n) ncap *= 2;
+		uint8_t *p = (uint8_t *)realloc(b->data, ncap);
+		if (!p) {
+			b->oom = 1;
+			return;
+		}
+		b->data = p;
+		b->cap = ncap;
+	}
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void pb_buf_varint(PbBuf *b, uint64_t v)
+{
+	uint8_t tmp[10];
+	size_t n = 0;
+	while (v >= 0x80) {
+		tmp[n++] = (uint8_t)(v | 0x80u);
+		v >>= 7;
+	}
+	tmp[n++] = (uint8_t)v;
+	pb_buf_put(b, tmp, n);
+}
+
+static void pb_buf_tag(PbBuf *b, uint32_t field, uint8_t wt)
+{
+	pb_buf_varint(b, ((uint64_t)field << 3) | (uint64_t)wt);
+}
+
+static void pb_buf_bytes(PbBuf *b, uint32_t field, const uint8_t *payload, size_t plen)
+{
+	pb_buf_tag(b, field, 2);
+	pb_buf_varint(b, (uint64_t)plen);
+	pb_buf_put(b, payload, plen);
+}
+
+static int pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out)
+{
+	uint64_t val = 0;
+	unsigned shift = 0;
+	while (*pos < len && shift <= 63) {
+		uint8_t byte = buf[(*pos)++];
+		if (shift == 63 && byte > 1) return -1;
+		val |= ((uint64_t)(byte & 0x7Fu)) << shift;
+		if ((byte & 0x80u) == 0) {
+			*out = val;
+			return 0;
+		}
+		shift += 7;
+	}
+	return -1;
+}
+
+typedef struct {
+	uint32_t       field;
+	uint8_t        wt;
+	size_t         raw_off;
+	size_t         raw_len;
+	uint64_t       varint;
+	const uint8_t *bytes;
+	size_t         blen;
+} PbField;
+
+static int pb_next(const uint8_t *buf, size_t len, size_t *pos, PbField *f)
+{
+	if (*pos >= len) return 0;
+	size_t start = *pos;
+	uint64_t tag = 0;
+	if (pb_read_varint(buf, len, pos, &tag) != 0) return -1;
+	uint32_t field = (uint32_t)(tag >> 3);
+	uint8_t wt = (uint8_t)(tag & 0x07u);
+	if (field == 0) return -1;
+
+	memset(f, 0, sizeof(*f));
+	f->field = field;
+	f->wt = wt;
+	f->raw_off = start;
+
+	if (wt == 0) {
+		if (pb_read_varint(buf, len, pos, &f->varint) != 0) return -1;
+	} else if (wt == 1) {
+		if (*pos + 8 > len) return -1;
+		*pos += 8;
+	} else if (wt == 2) {
+		uint64_t bl = 0;
+		if (pb_read_varint(buf, len, pos, &bl) != 0 || bl > len - *pos) return -1;
+		f->bytes = buf + *pos;
+		f->blen = (size_t)bl;
+		*pos += (size_t)bl;
+	} else if (wt == 5) {
+		if (*pos + 4 > len) return -1;
+		*pos += 4;
+	} else {
+		return -1;
+	}
+	f->raw_len = *pos - start;
+	return 1;
+}
+
+static int aa_parse_sensor_entry_type(const uint8_t *buf, size_t len, uint32_t *out_type)
+{
+	size_t pos = 0;
+	PbField f;
+	int rc;
+	while ((rc = pb_next(buf, len, &pos, &f)) > 0) {
+		if (f.field == 1 && f.wt == 0) {
+			*out_type = (uint32_t)f.varint;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int aa_ev_rewrite_sdr(const uint8_t *in_proto, size_t in_len,
+			     const uint8_t *conns, size_t n_conns,
+			     int *out_sensor_ch, uint8_t **out_frame, size_t *out_frame_len)
+{
+	*out_sensor_ch = -1;
+	*out_frame = NULL;
+	*out_frame_len = 0;
+
+	PbBuf top;
+	pb_buf_init(&top);
+	static const uint8_t sdr_hdr[2] = { 0x00, 0x06 };
+	pb_buf_put(&top, sdr_hdr, 2);
+
+	size_t pos = 0;
+	PbField f;
+	int rc;
+	int found_sss = 0;
+
+	while ((rc = pb_next(in_proto, in_len, &pos, &f)) > 0) {
+		if (f.field != 1 || f.wt != 2) {
+			pb_buf_put(&top, in_proto + f.raw_off, f.raw_len);
+			continue;
+		}
+
+		/* Inspect Service submessage for field 1 (id) and field 2 (SensorSourceService) */
+		size_t spos = 0;
+		PbField sf;
+		int src;
+		int svc_id = -1;
+		int has_sss = 0;
+		while ((src = pb_next(f.bytes, f.blen, &spos, &sf)) > 0) {
+			if (sf.field == 1 && sf.wt == 0) svc_id = (int)sf.varint;
+			else if (sf.field == 2 && sf.wt == 2) has_sss = 1;
+		}
+		if (src < 0) {
+			pb_buf_free(&top);
+			return -1;
+		}
+		if (!has_sss || svc_id <= 0 || svc_id > 255) {
+			pb_buf_put(&top, in_proto + f.raw_off, f.raw_len);
+			continue;
+		}
+
+		found_sss = 1;
+		*out_sensor_ch = svc_id;
+
+		PbBuf svc_out;
+		pb_buf_init(&svc_out);
+		spos = 0;
+		while ((src = pb_next(f.bytes, f.blen, &spos, &sf)) > 0) {
+			if (sf.field != 2 || sf.wt != 2) {
+				pb_buf_put(&svc_out, f.bytes + sf.raw_off, sf.raw_len);
+				continue;
+			}
+
+			PbBuf sss_out;
+			pb_buf_init(&sss_out);
+			int had_6 = 0, had_23 = 0, had_25 = 0;
+			size_t ppos = 0;
+			PbField pf;
+			int prc;
+			while ((prc = pb_next(sf.bytes, sf.blen, &ppos, &pf)) > 0) {
+				if (pf.field == 3 || pf.field == 4) {
+					/* Replace existing fuel/connector lists cleanly below */
+					continue;
+				}
+				if (pf.field == 1 && pf.wt == 2) {
+					uint32_t st = 0;
+					if (aa_parse_sensor_entry_type(pf.bytes, pf.blen, &st) == 0) {
+						if (st == 6) had_6 = 1;
+						else if (st == 23) had_23 = 1;
+						else if (st == 25) had_25 = 1;
+					}
+				}
+				pb_buf_put(&sss_out, sf.bytes + pf.raw_off, pf.raw_len);
+			}
+			if (prc < 0) {
+				pb_buf_free(&sss_out);
+				pb_buf_free(&svc_out);
+				pb_buf_free(&top);
+				return -1;
+			}
+
+			if (!had_6) {
+				static const uint8_t s6[4] = { 0x0A, 0x02, 0x08, 0x06 };
+				pb_buf_put(&sss_out, s6, sizeof(s6));
+			}
+			if (!had_23) {
+				static const uint8_t s23[4] = { 0x0A, 0x02, 0x08, 0x17 };
+				pb_buf_put(&sss_out, s23, sizeof(s23));
+			}
+			if (!had_25) {
+				static const uint8_t s25[4] = { 0x0A, 0x02, 0x08, 0x19 };
+				pb_buf_put(&sss_out, s25, sizeof(s25));
+			}
+
+			/* Unpacked supported_fuel_types = FUEL_TYPE_ELECTRIC (10) */
+			static const uint8_t fuel_ev[2] = { 0x18, 0x0A };
+			pb_buf_put(&sss_out, fuel_ev, sizeof(fuel_ev));
+
+			/* Unpacked supported_ev_connector_types */
+			for (size_t i = 0; i < n_conns; i++) {
+				if (conns[i] == 0) continue;
+				uint8_t cev[2] = { 0x20, conns[i] };
+				pb_buf_put(&sss_out, cev, sizeof(cev));
+			}
+
+			pb_buf_bytes(&svc_out, 2, sss_out.data, sss_out.len);
+			pb_buf_free(&sss_out);
+		}
+		pb_buf_bytes(&top, 1, svc_out.data, svc_out.len);
+		pb_buf_free(&svc_out);
+	}
+
+	if (rc < 0 || !found_sss || top.oom) {
+		pb_buf_free(&top);
+		return -1;
+	}
+
+	*out_frame = top.data;
+	*out_frame_len = top.len;
+	return 0;
+}
+
+static uint8_t *aa_ev_build_batch_locked(size_t *out_len)
+{
+	*out_len = 0;
+	if (!g_aa_ev.have_hdr ||
+	    !(g_aa_ev.hdr.flags & AA_EV_FLAG_READY) ||
+	    g_aa_ev.hdr.model_len == 0) {
+		return NULL;
+	}
+	if (!g_aa_ev.sub_6 && !g_aa_ev.sub_23 && !g_aa_ev.sub_25) {
+		return NULL;
+	}
+
+	PbBuf batch;
+	pb_buf_init(&batch);
+	static const uint8_t hdr_8003[2] = { 0x80, 0x03 };
+	pb_buf_put(&batch, hdr_8003, 2);
+
+	if (g_aa_ev.sub_6) {
+		PbBuf fl;
+		pb_buf_init(&fl);
+		pb_buf_tag(&fl, 1, 0);
+		pb_buf_varint(&fl, (uint64_t)g_aa_ev.hdr.soc_pct);
+		if (g_aa_ev.hdr.range_km > 0) {
+			pb_buf_tag(&fl, 2, 0);
+			pb_buf_varint(&fl, (uint64_t)g_aa_ev.hdr.range_km);
+		}
+		pb_buf_tag(&fl, 3, 0);
+		pb_buf_varint(&fl, (g_aa_ev.hdr.flags & AA_EV_FLAG_LOW_BATTERY) ? 1u : 0u);
+		pb_buf_bytes(&batch, 6, fl.data, fl.len);
+		pb_buf_free(&fl);
+	}
+	if (g_aa_ev.sub_23) {
+		pb_buf_bytes(&batch, 23, g_aa_ev.model, g_aa_ev.hdr.model_len);
+	}
+	if (g_aa_ev.sub_25) {
+		PbBuf raw;
+		pb_buf_init(&raw);
+		pb_buf_bytes(&raw, 1, g_aa_ev.model, g_aa_ev.hdr.model_len);
+		pb_buf_bytes(&batch, 25, raw.data, raw.len);
+		pb_buf_free(&raw);
+	}
+
+	if (batch.oom || batch.len <= 2) {
+		pb_buf_free(&batch);
+		return NULL;
+	}
+	*out_len = batch.len;
+	return batch.data;
+}
+
+__attribute__((visibility("default")))
+void _ZN13MessageRouter13queueOutgoingEhPvm(void *router, uint8_t ch, void *buf, size_t len)
+{
+	QueueOutgoingFn fn = real_queue_outgoing_fn();
+	if (!fn) return;
+	uintptr_t self_tid = (uintptr_t)pthread_self();
+	if (self_tid != 0 && __atomic_load_n(&g_ev_reentry_tid, __ATOMIC_ACQUIRE) == self_tid) {
+		fn(router, ch, buf, len);
+		return;
+	}
+
+	if (ch == 0 && buf != NULL && len >= 4) {
+		const uint8_t *u8 = (const uint8_t *)buf;
+		if (u8[0] == 0x00 && u8[1] == 0x06) {
+			if (!aa_ev_enabled()) {
+				__atomic_store_n(&g_aa_ev_active_fast, 0, __ATOMIC_RELEASE);
+				fn(router, ch, buf, len);
+				return;
+			}
+
+			double now_ms = aaw_mono_ms();
+			uint8_t conns[8] = { 5, 2, 0, 0, 0, 0, 0, 0 }; /* CCS2 + Type 2 fallback */
+			size_t n_conns = 2;
+			int sensor_ch = -1;
+			uint8_t *rewritten = NULL;
+			size_t rewritten_len = 0;
+
+			pthread_mutex_lock(&g_aa_ev_mu);
+			aa_ev_refresh_locked(now_ms, 1);
+			if (g_aa_ev.have_hdr && g_aa_ev.hdr.n_connectors > 0 && g_aa_ev.hdr.n_connectors <= 8) {
+				n_conns = g_aa_ev.hdr.n_connectors;
+				memcpy(conns, g_aa_ev.hdr.connectors, n_conns);
+			}
+			if (aa_ev_rewrite_sdr(u8 + 2, len - 2, conns, n_conns,
+					      &sensor_ch, &rewritten, &rewritten_len) == 0 &&
+			    rewritten != NULL && sensor_ch > 0) {
+				g_aa_ev.router = router;
+				g_aa_ev.sensor_self = NULL;
+				g_aa_ev.sensor_ch = (uint8_t)sensor_ch;
+				g_aa_ev.active = 1;
+				g_aa_ev.sub_6 = 0;
+				g_aa_ev.sub_23 = 0;
+				g_aa_ev.sub_25 = 0;
+				g_aa_ev.period_ms = 5000;
+				g_aa_ev.last_push_ms = 0.0;
+				g_aa_ev.last_pushed_seq = 0;
+				g_aa_ev.sent_batches = 0;
+				__atomic_store_n(&g_aa_ev_active_fast, 1, __ATOMIC_RELEASE);
+			} else {
+				free(rewritten);
+				rewritten = NULL;
+			}
+			pthread_mutex_unlock(&g_aa_ev_mu);
+
+			if (rewritten != NULL) {
+				cpaac_log_ext("aaw-ev: advertised EV SensorSource in ServiceDiscoveryResponse (ch=%d, fuel=ELECTRIC, connectors=%zu, %zu->%zu B)",
+					      sensor_ch, n_conns, len, rewritten_len);
+				__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+				fn(router, 0, rewritten, rewritten_len);
+				__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+				free(rewritten);
+				return;
+			}
+		}
+	}
+
+	fn(router, ch, buf, len);
+
+	/* Piggyback periodic 0x8003 SensorBatch updates on GAL's own MessageRouter thread */
+	if (ch != 0 && __atomic_load_n(&g_aa_ev_active_fast, __ATOMIC_ACQUIRE) && aa_ev_enabled()) {
+		uint8_t *batch = NULL;
+		size_t batch_len = 0;
+		uint8_t send_ch = 0;
+		uint8_t log_soc = 0;
+		uint16_t log_range = 0;
+		uint64_t log_cnt = 0;
+
+		pthread_mutex_lock(&g_aa_ev_mu);
+		if (g_aa_ev.active && router == g_aa_ev.router && g_aa_ev.sensor_ch > 0 &&
+		    (g_aa_ev.sub_6 || g_aa_ev.sub_23 || g_aa_ev.sub_25)) {
+			int ch_open = 1;
+			if (g_aa_ev.sensor_self != NULL) {
+				ch_open = (*(const uint8_t *)((const char *)g_aa_ev.sensor_self + 0x08) != 0);
+			}
+			if (ch_open) {
+				double now_ms = aaw_mono_ms();
+				aa_ev_refresh_locked(now_ms, 0);
+				if (g_aa_ev.have_hdr && (g_aa_ev.hdr.flags & AA_EV_FLAG_READY) &&
+				    g_aa_ev.hdr.model_len > 0) {
+					double gap = (g_aa_ev.hdr.seq != g_aa_ev.last_pushed_seq)
+						? 1000.0
+						: (double)g_aa_ev.period_ms;
+					if (g_aa_ev.last_push_ms <= 0.0 ||
+					    (now_ms - g_aa_ev.last_push_ms) >= gap) {
+						batch = aa_ev_build_batch_locked(&batch_len);
+						if (batch != NULL) {
+							send_ch = g_aa_ev.sensor_ch;
+							g_aa_ev.last_push_ms = now_ms;
+							g_aa_ev.last_pushed_seq = g_aa_ev.hdr.seq;
+							log_cnt = ++g_aa_ev.sent_batches;
+							log_soc = g_aa_ev.hdr.soc_pct;
+							log_range = g_aa_ev.hdr.range_km;
+						}
+					}
+				}
+			}
+		}
+		pthread_mutex_unlock(&g_aa_ev_mu);
+
+		if (batch != NULL) {
+			__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+			fn(router, send_ch, batch, batch_len);
+			__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+			free(batch);
+			if (log_cnt <= 3 || (log_cnt % 60) == 0) {
+				cpaac_log_ext("aaw-ev: sent SensorBatch #%llu (%zu B, soc=%u%%, range=%u km) on ch=%u",
+					      (unsigned long long)log_cnt, batch_len,
+					      (unsigned)log_soc, (unsigned)log_range, (unsigned)send_ch);
+			}
+		}
+	}
+}
+
+__attribute__((visibility("default")))
+int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
+	void *self, uint8_t ch, uint16_t msg_id, const void *io_sp)
+{
+	static SensorRouteMsgFn real = NULL;
+	SensorRouteMsgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (SensorRouteMsgFn)dlsym(RTLD_NEXT,
+			"_ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+
+	if (msg_id == 0x8001 && self != NULL && io_sp != NULL &&
+	    __atomic_load_n(&g_aa_ev_active_fast, __ATOMIC_ACQUIRE) && aa_ev_enabled()) {
+		const void *iob = *(void * const *)((const char *)io_sp + 0x08);
+		if (iob != NULL) {
+			const uint8_t *base = *(const uint8_t * const *)iob;
+			size_t start = *(const size_t *)((const char *)iob + 0x10);
+			size_t end   = *(const size_t *)((const char *)iob + 0x18);
+			if (base != NULL && end >= start + 2 && (end - start) <= 65536) {
+				const uint8_t *proto = base + start + 2;
+				size_t plen = (end - start) - 2;
+				size_t pos = 0;
+				PbField f;
+				int rc;
+				uint32_t req_type = 0;
+				int64_t req_period = -1;
+				int got_type = 0;
+				while ((rc = pb_next(proto, plen, &pos, &f)) > 0) {
+					if (f.field == 1 && f.wt == 0) {
+						req_type = (uint32_t)f.varint;
+						got_type = 1;
+					} else if (f.field == 2 && f.wt == 0) {
+						req_period = (int64_t)f.varint;
+					}
+				}
+				if (rc >= 0 && got_type &&
+				    (req_type == 6 || req_type == 23 || req_type == 25)) {
+					uint8_t opened  = *(const uint8_t *)((const char *)self + 0x08);
+					uint8_t self_ch = *(const uint8_t *)((const char *)self + 0x09);
+					void   *router  = *(void * const *)((const char *)self + 0x10);
+					uint8_t send_ch = (self_ch != 0) ? self_ch : ch;
+					uint8_t *init_batch = NULL;
+					size_t init_len = 0;
+					uint8_t log_soc = 0;
+					uint16_t log_range = 0;
+
+					pthread_mutex_lock(&g_aa_ev_mu);
+					g_aa_ev.sensor_self = self;
+					if (router != NULL) g_aa_ev.router = router;
+					if (send_ch != 0) g_aa_ev.sensor_ch = send_ch;
+					else send_ch = g_aa_ev.sensor_ch;
+
+					if (req_type == 6) g_aa_ev.sub_6 = 1;
+					else if (req_type == 23) g_aa_ev.sub_23 = 1;
+					else if (req_type == 25) g_aa_ev.sub_25 = 1;
+
+					if (req_period >= 1000 && req_period <= 10000) {
+						g_aa_ev.period_ms = req_period;
+					} else if (req_period > 10000) {
+						g_aa_ev.period_ms = 10000;
+					}
+
+					double now_ms = aaw_mono_ms();
+					aa_ev_refresh_locked(now_ms, 1);
+					if (opened && router != NULL && send_ch != 0) {
+						init_batch = aa_ev_build_batch_locked(&init_len);
+						if (init_batch != NULL) {
+							g_aa_ev.last_push_ms = now_ms;
+							g_aa_ev.last_pushed_seq = g_aa_ev.hdr.seq;
+							g_aa_ev.sent_batches++;
+							log_soc = g_aa_ev.hdr.soc_pct;
+							log_range = g_aa_ev.hdr.range_km;
+						}
+					}
+					pthread_mutex_unlock(&g_aa_ev_mu);
+
+					QueueOutgoingFn qfn = real_queue_outgoing_fn();
+					if (qfn && router != NULL && send_ch != 0) {
+						uint8_t ok_resp[4] = { 0x80, 0x02, 0x08, 0x00 };
+						uintptr_t stid = (uintptr_t)pthread_self();
+						__atomic_store_n(&g_ev_reentry_tid, stid, __ATOMIC_RELEASE);
+						qfn(router, send_ch, ok_resp, sizeof(ok_resp));
+						if (init_batch != NULL) {
+							qfn(router, send_ch, init_batch, init_len);
+						}
+						__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+					}
+					free(init_batch);
+					cpaac_log_ext("aaw-ev: subscribed SensorRequest(type=%u, period=%lld ms) on ch=%u -> STATUS_SUCCESS (init_batch=%zu B, soc=%u%%, range=%u km)",
+						      (unsigned)req_type, (long long)req_period, (unsigned)send_ch,
+						      init_len, (unsigned)log_soc, (unsigned)log_range);
+					return 0;
+				}
+			}
+		}
+	}
+
+	return fn(self, ch, msg_id, io_sp);
 }
 
 /* ---- Qt5 QTimer::QTimer(QObject *parent) interposer ---- */
@@ -859,6 +2167,7 @@ static void *aaw_thread(void *arg)
 	syms.set_wifi_svc    = (SetWifiSvcFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager14setWifiServiceEb");
 	syms.close_tcp_conn  = (CloseTcpConnFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager18closeTcpConnectionEb");
 	syms.get_dev_type    = (GetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13getDeviceTypeEv");
+	syms.set_dev_type    = (SetDevTypeFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager13setDeviceTypeE10DeviceType");
 	syms.clear_dlm       = (ClearDlmFn)dlsym(RTLD_DEFAULT, "_ZN13DeviceManager22clearDeviceListManagerERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
 	syms.get_conn_dev_id   = (GetConnDevIdFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager20getConnectedDeviceIdB5cxx11Ev");
 	syms.remove_dev_id     = (RemoveDevFn)dlsym(RTLD_DEFAULT, "_ZN17DeviceListManager28removeDeviceInfoWithDeviceIdERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
@@ -876,6 +2185,9 @@ static void *aaw_thread(void *arg)
 	}
 
 	install_nav_vtable_hooks();
+	if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) != 0) {
+		install_media_vtable_hooks();
+	}
 
 	/* Wait up to 30 s for CAndroidAutoMain* to be initialized. */
 	void *aa_main = NULL;
@@ -971,6 +2283,8 @@ static void *aaw_thread(void *arg)
 	char pty_path[128] = "";
 	int was_established = 0;
 	double handover_deadline_ms = 0.0;
+	double session_start_ms = 0.0;
+	uint64_t session_accept_gen = 0;
 	FwdBuf pty_to_bt = { {0}, 0, 0 };
 	FwdBuf bt_to_pty = { {0}, 0, 0 };
 
@@ -1079,11 +2393,11 @@ static void *aaw_thread(void *arg)
 					if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
 
 					if (dm && syms.get_dev_type && syms.is_aap_est) {
-						for (int w = 0; w < 50 && syms.get_dev_type(dm) == 1 && !syms.is_aap_est(aa_main); w++) {
+						for (int w = 0; w < 50 && syms.get_dev_type(dm) == AA_DEV_TYPE_WIFI && !syms.is_aap_est(aa_main); w++) {
 							usleep(20000);
 						}
 					}
-					/* Ensure no stale mDeviceId / TCP state lingers in DeviceListManager before setWifiConnectionInfo */
+					/* Ensure no stale mDeviceId / TCP / mDeviceType=WIFI(1) state lingers before setWifiConnectionInfo */
 					if (dm) {
 						void *dlm = *(void **)((char *)dm + 0x40);
 						const CxxString *cid = (dlm && syms.get_conn_dev_id) ? syms.get_conn_dev_id(dlm) : NULL;
@@ -1101,7 +2415,16 @@ static void *aaw_thread(void *arg)
 							if (syms.remove_dev_id) syms.remove_dev_id(dlm, &id_cxx);
 							cxx_str_destroy(&syms, &id_cxx);
 						}
+						if (syms.get_dev_type && syms.set_dev_type &&
+						    (!syms.is_aap_est || !syms.is_aap_est(aa_main)) &&
+						    syms.get_dev_type(dm) == AA_DEV_TYPE_WIFI) {
+							cpaac_log_ext("aaw: clearing stale DeviceManager mDeviceType WIFI(1) -> NONE(2) before WPP start");
+							syms.set_dev_type(dm, AA_DEV_TYPE_NONE);
+						}
 					}
+
+					session_start_ms = aaw_mono_ms();
+					session_accept_gen = __atomic_load_n(&g_aa_tcp_accept_gen, __ATOMIC_ACQUIRE);
 
 					int32_t freq_mhz = env.freq;
 					AaWifiInfo winfo;
@@ -1209,9 +2532,14 @@ static void *aaw_thread(void *arg)
 		}
 
 		/* 5. Periodic session state check */
+		aaw_np_poll_refresh(aaw_mono_ms());
 		if (pty_m >= 0) {
 			int est = syms.is_aap_est ? (syms.is_aap_est(aa_main) != 0) : 0;
-			if (est && !was_established) {
+			double now_ms = aaw_mono_ms();
+			uint64_t cur_accept_gen = __atomic_load_n(&g_aa_tcp_accept_gen, __ATOMIC_ACQUIRE);
+			uint64_t cur_accept_ms = __atomic_load_n(&g_aa_tcp_accept_ms, __ATOMIC_ACQUIRE);
+			if (est && !was_established &&
+			    (cur_accept_gen != session_accept_gen || (now_ms - session_start_ms) >= 1200.0)) {
 				was_established = 1;
 				handover_deadline_ms = 0.0;
 				write_status_file(AAW_ACTIVE_FILE, "1\n");
@@ -1220,8 +2548,13 @@ static void *aaw_thread(void *arg)
 				cpaac_log_ext("aaw: wireless Android Auto session ENDED - resetting PTY");
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+			} else if (!est && !was_established && cur_accept_gen != session_accept_gen &&
+				   cur_accept_ms > 0 && (now_ms - (double)cur_accept_ms) > 8000.0) {
+				cpaac_log_ext("aaw: :5288 client accepted but AAP not established after 8 s - resetting wedged DeviceManager state");
+				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			} else if (!est && rfcomm_fd < 0 && handover_deadline_ms > 0.0 &&
-				   aaw_mono_ms() > handover_deadline_ms) {
+				   now_ms > handover_deadline_ms) {
 				cpaac_log_ext("aaw: TCP :5288 handover timed out (45 s) - resetting PTY");
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
@@ -1273,6 +2606,8 @@ void aaw_init(const char *exe)
 		cpaac_log_ext("aaw: disabled by aa.off");
 		return;
 	}
+
+	__atomic_store_n(&g_aa_ev_exe_ok, 1, __ATOMIC_RELEASE);
 
 	char mode[32] = "";
 	if (read_small_file(AAW_MODE_FILE, mode, sizeof(mode)) != 0) return;

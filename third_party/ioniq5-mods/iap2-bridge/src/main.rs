@@ -462,6 +462,22 @@ fn should_ignore_bg_spp(
     false
 }
 
+/// How long to hold an unsolicited same-phone AA RFCOMM open while `/run/iap2bt/aa.active` is
+/// still true before concluding `:5288` is genuinely healthy and ignoring the duplicate RFCOMM
+/// open (instead of connecting `aa_spp.sock` and force-tearing-down a live AA projection).
+const AA_ACTIVE_VERIFY_WAIT_MS: u64 = 1800;
+
+/// True when an unsolicited inbound Android Auto RFCOMM channel opened while Wireless AA
+/// (`aa_active`) is already established on the same phone and should be deferred briefly to
+/// distinguish a genuine `:5288` TCP drop (~600 ms until `aa.active` clears) from a spurious
+/// duplicate RFCOMM open during live projection.
+fn should_defer_same_peer_aa_spp(
+    aa_active: bool,
+    incoming_proto: Option<aa::SppProto>,
+) -> bool {
+    aa_active && incoming_proto == Some(aa::SppProto::AndroidAuto)
+}
+
 /// True while the user has BluetoothHMI's "Add new" pairing dialog open (`Discoverable == true`).
 async fn adapter_is_discoverable(conn: &Connection, adapters: &[vbtd::Obj]) -> bool {
     for a in adapters {
@@ -472,6 +488,105 @@ async fn adapter_is_discoverable(conn: &Connection, adapters: &[vbtd::Obj]) -> b
         }
     }
     false
+}
+
+const VBTD_PROJ_TYPE_AA: u32 = 2;
+const VBTD_WIRE_TYPE_WIRED: u32 = 1;
+const VBTD_PROJ_STATUS_DISCONNECTED: u32 = 1;
+const VBTD_PROJ_STATUS_CONNECTED: u32 = 3;
+
+/// Notify `vbtd` (`org.bluez.Adapter.Adapter.v2_0::SetProjectionConnectionState`) when Wireless
+/// Android Auto projection starts or ends on a Bluetooth-connected phone.
+///
+/// During Android Auto, the phone keeps Bluetooth HFP (`service:1`) connected for calls while
+/// disconnecting Bluetooth A2DP (`service:2`). Without `SetProjectionConnectionState`, `vbtd`'s
+/// `ConnectionStateManager::HasMaxConnectionByProjection` returns `false`, causing `vbtd` to page
+/// any absent second paired phone for 5.12 s every 5.22 s (98% Bluetooth baseband duty cycle on
+/// the shared Broadcom `BCM4359` Wi-Fi/BT combo chip). Passing `(mac, projType=2 [AA], wireType=1,
+/// status=3 [CONNECTED])` immediately cancels `vbtd`'s auto-connect timer and counts the HFP-only
+/// AA phone as max-connected while keeping HFP calls active. Opt-out: `/run/iap2bt/aa.no_vbtd_proj`.
+async fn set_vbtd_aa_projection_state(
+    conn: &Connection,
+    adapters: &[vbtd::Obj],
+    tracked_mac: &mut Option<String>,
+    active_mac: Option<&str>,
+    connected: bool,
+) {
+    if std::path::Path::new("/run/iap2bt/aa.no_vbtd_proj").exists() {
+        return;
+    }
+    if connected {
+        let Some(raw_mac) = active_mac.and_then(aa::extract_mac) else {
+            return;
+        };
+        if tracked_mac.as_deref() == Some(raw_mac.as_str()) {
+            return;
+        }
+        if let Some(prev) = tracked_mac.take() {
+            for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+                let r = vbtd::call_i32(
+                    conn,
+                    a,
+                    "SetProjectionConnectionState",
+                    &(
+                        prev.as_str(),
+                        VBTD_PROJ_TYPE_AA,
+                        VBTD_WIRE_TYPE_WIRED,
+                        VBTD_PROJ_STATUS_DISCONNECTED,
+                    ),
+                )
+                .await;
+                log!(
+                    "vbtd: SetProjectionConnectionState({prev}, AA, disconnected) on {}: {r:?}",
+                    a.path
+                );
+            }
+        }
+        let mut ok = false;
+        for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+            let r = vbtd::call_i32(
+                conn,
+                a,
+                "SetProjectionConnectionState",
+                &(
+                    raw_mac.as_str(),
+                    VBTD_PROJ_TYPE_AA,
+                    VBTD_WIRE_TYPE_WIRED,
+                    VBTD_PROJ_STATUS_CONNECTED,
+                ),
+            )
+            .await;
+            log!(
+                "vbtd: SetProjectionConnectionState({raw_mac}, AA, connected) on {}: {r:?} (halts background BT paging)",
+                a.path
+            );
+            if r.is_ok() {
+                ok = true;
+            }
+        }
+        if ok {
+            *tracked_mac = Some(raw_mac);
+        }
+    } else if let Some(prev) = tracked_mac.take() {
+        for a in adapters.iter().filter(|o| o.has("SetProjectionConnectionState")) {
+            let r = vbtd::call_i32(
+                conn,
+                a,
+                "SetProjectionConnectionState",
+                &(
+                    prev.as_str(),
+                    VBTD_PROJ_TYPE_AA,
+                    VBTD_WIRE_TYPE_WIRED,
+                    VBTD_PROJ_STATUS_DISCONNECTED,
+                ),
+            )
+            .await;
+            log!(
+                "vbtd: SetProjectionConnectionState({prev}, AA, disconnected) on {}: {r:?}",
+                a.path
+            );
+        }
+    }
 }
 
 /// Returns `Some(true)` only when a `Device` is BOTH bonded (`Paired != false`) and BT-connected,
@@ -1200,6 +1315,13 @@ async fn run(mut c: conf::Conf) {
         if c.ev_soc.or(live).is_some() {
             vehicle.push_status(&st);
         }
+        ev::write_aa_ev_snapshot(
+            ev::AA_EV_BIN_PATH,
+            &ev_profile,
+            &init_tel,
+            c.ev_soc,
+            c.ev_range,
+        );
         tokio::spawn(ev::follow_live(
             vehicle.clone(),
             ev_profile.clone(),
@@ -1209,6 +1331,7 @@ async fn run(mut c: conf::Conf) {
             c.ev_range,
         ));
     } else {
+        ev::clear_aa_ev_snapshot(ev::AA_EV_BIN_PATH);
         log!("ev: EV routing off (ev=0)");
     }
     let feed = |on: bool| if on { vehicle.feed() } else { VehicleFeed::quiet() };
@@ -1288,7 +1411,9 @@ async fn run(mut c: conf::Conf) {
     let mut aa_poll_ticks = 0u8;
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
+    let mut vbtd_aa_proj_mac: Option<String> = None;
     let mut pending_uipc_ch: Option<(u16, Instant)> = None;
+    let mut aa_same_peer_verify: Option<(u16, Instant, Vec<Vec<u8>>)> = None;
     let cleanup_uuids: Vec<&str> = match c.mode {
         conf::WirelessMode::CarPlay => vec![c.phone_uuid.as_str()],
         conf::WirelessMode::AndroidAuto => vec![c.aa_phone_uuid.as_str()],
@@ -1579,12 +1704,29 @@ async fn run(mut c: conf::Conf) {
                             if let Some(m) = incoming_mac {
                                 active_bt_mac = Some(m);
                             }
-                            let _ = chan_tx.send(Some(rec.layer_specific));
                             bt_watch.cancel_pending();
                             pending_uipc_ch = None;
 
+                            let aa_live_now = aa_was_active && aa::aa_active(&c.aa_active_file);
+                            if should_defer_same_peer_aa_spp(aa_live_now, proto) {
+                                log!(
+                                    "AA RFCOMM ch={} opened while Wireless AA is active - verifying for {AA_ACTIVE_VERIFY_WAIT_MS} ms whether :5288 dropped",
+                                    rec.layer_specific
+                                );
+                                aa_same_peer_verify = Some((rec.layer_specific, Instant::now(), Vec::new()));
+                                fresh_conn = false;
+                                resyncs = 0;
+                                dropped_idle = 0;
+                                continue;
+                            }
+
+                            if proto.is_some() || (!tun.is_some() && !aa_live_now) {
+                                let _ = chan_tx.send(Some(rec.layer_specific));
+                            }
+
                             match proto {
                                 Some(aa::SppProto::AndroidAuto) => {
+                                    aa_same_peer_verify = None;
                                     if let Some(old) = aa_sess.take() {
                                         old.close();
                                     }
@@ -1656,11 +1798,40 @@ async fn run(mut c: conf::Conf) {
                     }
                 }
 
+                // Buffer RX bytes if this channel is in the active-AA duplicate-SPP verify window
+                if let Some((vch, _, ref mut vbuf)) = aa_same_peer_verify {
+                    if rec.layer_specific == vch {
+                        if vbuf.len() < 16 {
+                            vbuf.push(rec.data);
+                        }
+                        continue;
+                    }
+                }
+
                 // Resolve deferred Both-mode channel on first RX bytes
                 if let Some((pch, _)) = pending_uipc_ch {
                     if rec.layer_specific == pch {
                         if let Some(proto) = aa::classify_bytes(&rec.data) {
                             pending_uipc_ch = None;
+                            if should_ignore_bg_spp(
+                                tun.is_some(),
+                                aa_was_active,
+                                active_bt_mac.as_deref(),
+                                Some(proto),
+                                None,
+                            ) {
+                                log!("ignoring classified background SPP bytes on ch={pch} (proto={proto:?}) while projection is active");
+                                continue;
+                            }
+                            let aa_live_now = aa_was_active && aa::aa_active(&c.aa_active_file);
+                            if should_defer_same_peer_aa_spp(aa_live_now, Some(proto)) {
+                                log!(
+                                    "AA WPP bytes on ch={pch} while Wireless AA is active - verifying for {AA_ACTIVE_VERIFY_WAIT_MS} ms whether :5288 dropped"
+                                );
+                                aa_same_peer_verify = Some((pch, Instant::now(), vec![rec.data]));
+                                continue;
+                            }
+                            let _ = chan_tx.send(Some(pch));
                             if let Some(m) = active_bt_mac.as_deref() {
                                 phone_cache.record(m, proto);
                             }
@@ -1782,6 +1953,7 @@ async fn run(mut c: conf::Conf) {
                     }
                     np.reset();
                     bt_watch.on_tunnel_start();
+                    set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
                     if active_bt_mac.is_none() {
                         active_bt_mac = infer_active_mac(&conn).await;
                     }
@@ -1963,9 +2135,13 @@ async fn run(mut c: conf::Conf) {
                 if let Some((pch, _)) = pending_uipc_ch.take() {
                     let inspected = inspect_new_serial_port(&conn, &known_ports).await;
                     let mut found = None;
+                    let mut peer_mac = None;
                     for (path, p, mac) in inspected {
                         if !known_ports.contains(&path) {
                             known_ports.push(path);
+                        }
+                        if peer_mac.is_none() {
+                            peer_mac = mac.clone();
                         }
                         if let Some(p) = p {
                             if let Some(m) = mac {
@@ -1981,16 +2157,52 @@ async fn run(mut c: conf::Conf) {
                         None => {
                             let (p, resolved_mac) = resolve_connected_peer_proto(
                                 &conn,
-                                active_bt_mac.as_deref(),
+                                peer_mac.as_deref().or(active_bt_mac.as_deref()),
                                 &mut phone_cache,
                             )
                             .await;
-                            if active_bt_mac.is_none() {
-                                active_bt_mac = resolved_mac;
+                            if peer_mac.is_none() {
+                                peer_mac = resolved_mac;
                             }
                             p.unwrap_or_else(|| fallback_after_inbound_silence(c.mode))
                         }
                     };
+                    let aa_live_now = aa_was_active && aa::aa_active(&c.aa_active_file);
+                    if should_ignore_bg_spp(
+                        tun.is_some(),
+                        aa_live_now,
+                        active_bt_mac.as_deref(),
+                        Some(chosen),
+                        peer_mac.as_deref(),
+                    ) {
+                        log!(
+                            "ignoring deferred background SPP open on ch={pch} (proto={chosen:?}, mac={peer_mac:?}) while wireless projection is active on {active_bt_mac:?}"
+                        );
+                        if let (Some(inc_mac), Some(pid)) = (peer_mac.as_deref(), vbtd::vbtd_pid()) {
+                            if active_bt_mac.as_deref().is_none_or(|act| !mac_eq(act, inc_mac)) {
+                                for d in vbtd::discover(&conn, pid).await.into_iter().filter(|o| o.has("DisconnectSPP")) {
+                                    let dm = aa::extract_mac(&d.path);
+                                    if dm.as_deref().is_some_and(|m| mac_eq(m, inc_mac)) {
+                                        for cu in &cleanup_uuids {
+                                            disconnect_spp_on(&conn, &d, cu).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if active_bt_mac.is_none() {
+                        active_bt_mac = peer_mac;
+                    }
+                    if should_defer_same_peer_aa_spp(aa_live_now, Some(chosen)) {
+                        log!(
+                            "Both mode: {PENDING_PROTO_WAIT_MS} ms silence on ch={pch} while Wireless AA is active - verifying for {AA_ACTIVE_VERIFY_WAIT_MS} ms whether :5288 dropped"
+                        );
+                        aa_same_peer_verify = Some((pch, Instant::now(), Vec::new()));
+                        continue;
+                    }
+                    let _ = chan_tx.send(Some(pch));
                     log!("Both mode: {PENDING_PROTO_WAIT_MS} ms silence on ch={pch} -> starting {chosen:?}");
                     match chosen {
                         aa::SppProto::CarPlay => {
@@ -1998,6 +2210,7 @@ async fn run(mut c: conf::Conf) {
                             session = Some(start(&format!("deferred fallback on channel {pch}"), &cp, sid, false));
                         }
                         aa::SppProto::AndroidAuto => {
+                            aa_same_peer_verify = None;
                             aid += 1;
                             state("aa_wpp_start");
                             aa_sess = Some(aa::Session::spawn(
@@ -2012,6 +2225,7 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             Some(target_addr) = switch_rx.recv() => {
+                aa_same_peer_verify = None;
                 log!("switch: UI requested wireless projection on {target_addr}");
                 if let Some(pid) = vbtd::vbtd_pid() {
                     let all_devs: Vec<vbtd::Obj> = vbtd::discover(&conn, pid)
@@ -2064,6 +2278,7 @@ async fn run(mut c: conf::Conf) {
                         if c.mode.has_aa() {
                             let _ = aa::request_ctrl_disconnect(&c.aa_ctrl_sock, "Android Auto").await;
                             aa_was_active = false;
+                            set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
                         }
                         for other in &all_devs {
                             if other.path != d.path {
@@ -2145,7 +2360,7 @@ async fn run(mut c: conf::Conf) {
                 hud.tick();
                 if c.mode.has_aa() {
                     aa_poll_ticks = aa_poll_ticks.wrapping_add(1);
-                    if aa_poll_ticks % 5 == 0 {
+                    if aa_same_peer_verify.is_some() || aa_poll_ticks % 5 == 0 {
                         let active = aa::aa_active(&c.aa_active_file);
                         if active && !aa_was_active {
                             log!("Android Auto wireless projection active (:5288)");
@@ -2168,13 +2383,68 @@ async fn run(mut c: conf::Conf) {
                                     phone_cache.record(m, aa::SppProto::AndroidAuto);
                                 }
                             }
+                            set_vbtd_aa_projection_state(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_aa_proj_mac,
+                                active_bt_mac.as_deref(),
+                                true,
+                            )
+                            .await;
                         } else if !active && aa_was_active {
                             log!("Android Auto wireless projection ended");
                             state("aa_projection_ended");
                             hud.end("Android Auto session ended");
+                            set_vbtd_aa_projection_state(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_aa_proj_mac,
+                                None,
+                                false,
+                            )
+                            .await;
                             bt_watch.on_tunnel_end(Instant::now());
                         }
                         aa_was_active = active;
+
+                        if !active {
+                            if let Some((vch, _, vbuf)) = aa_same_peer_verify.take() {
+                                log!(
+                                    "Wireless AA :5288 ended during RFCOMM verify window - starting WPP reconnect on ch={vch} (buffered={} frame(s))",
+                                    vbuf.len()
+                                );
+                                bt_watch.cancel_pending();
+                                let _ = chan_tx.send(Some(vch));
+                                if let Some(old) = aa_sess.take() {
+                                    old.close();
+                                }
+                                if let Some(mut old) = session.take() {
+                                    let _ = old.wr.shutdown().await;
+                                }
+                                aid += 1;
+                                state("aa_wpp_start");
+                                let s = aa::Session::spawn(
+                                    aid,
+                                    vch,
+                                    c.aa_sock.clone(),
+                                    c.tx_fifo.clone(),
+                                    aa_end_tx.clone(),
+                                );
+                                for b in vbuf {
+                                    s.send_rx(b);
+                                }
+                                aa_sess = Some(s);
+                            }
+                        } else if aa_same_peer_verify
+                            .as_ref()
+                            .is_some_and(|(_, at, _)| at.elapsed() >= Duration::from_millis(AA_ACTIVE_VERIFY_WAIT_MS))
+                        {
+                            if let Some((vch, _, _)) = aa_same_peer_verify.take() {
+                                log!(
+                                    "ignoring duplicate AA RFCOMM open on ch={vch} - Wireless AA :5288 session is still healthy after {AA_ACTIVE_VERIFY_WAIT_MS} ms"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3166,6 +3436,23 @@ mod tests {
             super::fallback_after_inbound_silence(conf::WirelessMode::CarPlay),
             aa::SppProto::CarPlay
         );
+    }
+
+    #[test]
+    fn same_peer_aa_spp_defers_only_while_wireless_aa_is_active() {
+        assert!(super::should_defer_same_peer_aa_spp(
+            true,
+            Some(aa::SppProto::AndroidAuto),
+        ));
+        assert!(!super::should_defer_same_peer_aa_spp(
+            false,
+            Some(aa::SppProto::AndroidAuto),
+        ));
+        assert!(!super::should_defer_same_peer_aa_spp(
+            true,
+            Some(aa::SppProto::CarPlay),
+        ));
+        assert!(!super::should_defer_same_peer_aa_spp(true, None));
     }
 
     #[tokio::test]

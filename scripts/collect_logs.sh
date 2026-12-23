@@ -10,24 +10,13 @@
 #   - <usb_root>/collected/ & diag/        (redacted copies for backward compatibility)
 #   - <usb_root>/LOGS-READY.txt            (written last after sync)
 
-USB=$1
-if [ -z "$USB" ] || [ ! -d "$USB" ]; then
-	echo "usage: $0 <usb_root>" >&2
-	exit 1
-fi
-
-# Overridable paths (defaults are the real Gen5W_L head-unit paths; overridable for host testing)
+# ---- Secret discovery (RAM only; never printed or saved) -----------------------------------
 RW_OM="${COLLECT_RW_OM:-/rw_data/om}"
 RUN_DIR="${COLLECT_RUN_DIR:-/run/iap2bt}"
 LOG_DATA="${COLLECT_LOG_DATA:-/log_data}"
 ETC_DIR="${COLLECT_ETC_DIR:-/etc}"
 APP_DIR="${COLLECT_APP_DIR:-/app}"
 
-STAGE="/tmp/addiocollect.$$"
-trap 'rm -rf "$STAGE"' EXIT INT TERM
-mkdir -p "$STAGE/logs" || exit 1
-
-# ---- Secret discovery (RAM only; never printed or saved) -----------------------------------
 ADDIO_SECRETS=""
 add_secret() {
 	_s=$(printf '%s' "$1" | tr -d '\r\n')
@@ -59,15 +48,22 @@ if [ -f "$RW_OM/iap2/wpa5.conf" ]; then
 fi
 export ADDIO_SECRETS
 
-# ---- Privacy & secret redaction helper (POSIX/BusyBox awk compatible) ----------------------
+# ---- Privacy & secret redaction helper (POSIX / BusyBox 1.23 awk compatible: no {m,n}) -----
 redact_stream() {
 	awk '
 	BEGIN {
 		n_sec = split(ENVIRON["ADDIO_SECRETS"], sec, "\n")
 		hx = "[0-9A-Fa-f][0-9A-Fa-f]"
 		mac_re = hx ":" hx ":" hx ":" hx ":" hx ":" hx
+		mac_us_re = hx "_" hx "_" hx "_" hx "_" hx "_" hx
+		mac_hy_re = hx "-" hx "-" hx "-" hx "-" hx "-" hx
+		dbyte = "[0-9][0-9]?[0-9]?"
+		cs = ",[[:space:]]*"
+		dec_arr_re = "\\[[[:space:]]*" dbyte cs dbyte cs dbyte cs dbyte cs dbyte cs dbyte "[[:space:]]*\\]"
 		vc = "[A-HJ-NPR-Z0-9]"
 		vin_re = "(KMH|KNA|KNM|KNC|TMA|5NM|5XY|5XX|MAL)" vc vc vc vc vc vc vc vc vc vc vc vc vc vc
+		qstr = "\"([^\"\\\\]|\\\\.)*\""
+		sqstr = "\047[^\047]*\047"
 	}
 	function replace_literal(str, pat, rep,    idx, out, plen) {
 		plen = length(pat)
@@ -79,14 +75,113 @@ redact_stream() {
 		}
 		return out str
 	}
-	function mask_macs(str,    out, m) {
+	function trim_ws(s) {
+		sub(/^[[:space:]]+/, "", s)
+		sub(/[[:space:]]+$/, "", s)
+		return s
+	}
+	function mask_sep_macs(str, re, sep,    out, m, pre, post, ok) {
 		out = ""
-		while (match(str, mac_re)) {
+		while (match(str, re)) {
 			m = substr(str, RSTART, RLENGTH)
-			out = out substr(str, 1, RSTART - 1) substr(m, 1, 8) ":xx:xx:" substr(m, 16, 2)
+			pre = (RSTART > 1) ? substr(str, RSTART - 1, 1) : ""
+			post = substr(str, RSTART + RLENGTH, 1)
+			ok = 1
+			if (pre ~ /[0-9A-Fa-f]/ || post ~ /[0-9A-Fa-f]/) ok = 0
+			if (ok && pre == sep && RSTART >= 3 && substr(str, RSTART - 2, 2) ~ ("^" hx "$")) ok = 0
+			if (ok && post == sep && substr(str, RSTART + RLENGTH + 1, 2) ~ ("^" hx "$")) ok = 0
+			if (ok) {
+				out = out substr(str, 1, RSTART - 1) substr(m, 1, 8) sep "xx" sep "xx" sep substr(m, 16, 2)
+			} else {
+				out = out substr(str, 1, RSTART + RLENGTH - 1)
+			}
 			str = substr(str, RSTART + RLENGTH)
 		}
 		return out str
+	}
+	function mask_dec_macs(str,    out, m, inner, nb, b, j, ok, ctx) {
+		out = ""
+		while (match(str, dec_arr_re)) {
+			m = substr(str, RSTART, RLENGTH)
+			ctx = (RSTART > 8) ? substr(str, RSTART - 8, 8) : substr(str, 1, RSTART - 1)
+			inner = substr(m, 2, length(m) - 2)
+			nb = split(inner, b, ",")
+			ok = (nb == 6 && ctx !~ /angles[[:space:]]*$/)
+			for (j = 1; j <= nb && ok; j++) {
+				b[j] = trim_ws(b[j])
+				if (b[j] == "" || (b[j] + 0) > 255) ok = 0
+			}
+			if (ok) {
+				out = out substr(str, 1, RSTART - 1) "[" b[1] ", " b[2] ", " b[3] ", xx, xx, " b[6] "]"
+			} else {
+				out = out substr(str, 1, RSTART + RLENGTH - 1)
+			}
+			str = substr(str, RSTART + RLENGTH)
+		}
+		return out str
+	}
+	function mask_macs(str) {
+		str = mask_sep_macs(str, mac_re, ":")
+		str = mask_sep_macs(str, mac_us_re, "_")
+		str = mask_sep_macs(str, mac_hy_re, "-")
+		str = mask_dec_macs(str)
+		return str
+	}
+	function mask_key_val(str, key_re, tag,    out, m, eqp, brp, q1, sq1, head) {
+		out = ""
+		while (match(str, key_re)) {
+			m = substr(str, RSTART, RLENGTH)
+			if (index(m, "Some(") > 0) {
+				head = substr(m, 1, index(m, "Some(") + 4)
+				out = out substr(str, 1, RSTART - 1) head "\"<" tag ">\")"
+			} else if ((q1 = index(m, "\"")) > 0) {
+				head = substr(m, 1, q1)
+				out = out substr(str, 1, RSTART - 1) head "<" tag ">\""
+			} else if ((sq1 = index(m, "\047")) > 0) {
+				head = substr(m, 1, sq1)
+				out = out substr(str, 1, RSTART - 1) head "<" tag ">\047"
+			} else if ((brp = index(m, "[")) > 0) {
+				head = substr(m, 1, brp)
+				out = out substr(str, 1, RSTART - 1) head "<" tag ">]"
+			} else if ((eqp = index(m, "=")) > 0 || (eqp = index(m, ":")) > 0) {
+				head = substr(m, 1, eqp)
+				out = out substr(str, 1, RSTART - 1) head " <" tag ">"
+			} else {
+				out = out substr(str, 1, RSTART - 1) "<" tag ">"
+			}
+			str = substr(str, RSTART + RLENGTH)
+		}
+		return out str
+	}
+	function mask_nav(str,    val_re, road_k, dest_k, desc_k) {
+		# 1. Exact iap2bt hud.rs log formats (0x5201, 0x5202, 0x5204)
+		gsub("after Some\\(" qstr "\\)", "after Some(\"<ROAD-REDACTED>\")", str)
+		gsub("road Some\\(" qstr "\\)", "road Some(\"<ROAD-REDACTED>\")", str)
+		gsub("destination Some\\(" qstr "\\)", "destination Some(\"<DEST-REDACTED>\")", str)
+		if (str ~ /hud: lane set #[0-9]+/) {
+			gsub("Some\\(" qstr "\\)$", "Some(\"<DESC-REDACTED>\")", str)
+		}
+		# 2. Structured snake_case & CamelCase road / destination / maneuver description fields
+		val_re = "(Some\\(" qstr "\\)|" qstr "|" sqstr "|\\[[^\\]]*\\])"
+		road_k = "([Cc]urrent_?[Rr]oad_?[Nn]ame|[Aa]fter_?[Mm]aneuver_?[Rr]oad_?[Nn]ame|[Nn]ext_?[Rr]oad_?[Nn]ame|[Tt]urn_?[Rr]oad_?[Nn]ame|[Rr]oad_?[Nn]ame|[Ss]treet_?[Nn]ame|road|street|toward)"
+		dest_k = "([Dd]estination_?[Nn]ame|[Dd]est_?[Nn]ame|destination|dest)"
+		desc_k = "([Mm]aneuver_?[Dd]escription|[Ll]ane_?[Gg]uidance_?[Dd]escription|[Ll]ane_?[Dd]escription|[Tt]urn_?[Dd]escription|[Ss]tep_?[Dd]escription|maneuver_text|instruction|description|desc)"
+		str = mask_key_val(str, road_k "[[:space:]]*[:=][[:space:]]*" val_re, "ROAD-REDACTED")
+		str = mask_key_val(str, road_k "\\[[^\\]]+\\]", "ROAD-REDACTED")
+		str = mask_key_val(str, dest_k "[[:space:]]*[:=][[:space:]]*" val_re, "DEST-REDACTED")
+		str = mask_key_val(str, dest_k "\\[[^\\]]+\\]", "DEST-REDACTED")
+		str = mask_key_val(str, desc_k "[[:space:]]*[:=][[:space:]]*" val_re, "DESC-REDACTED")
+		str = mask_key_val(str, desc_k "\\[[^\\]]+\\]", "DESC-REDACTED")
+		# 3. Unquoted DLT / prose lines for explicit CamelCase / snake_case navigation fields
+		str = mask_key_val(str, "([Cc]urrent_?[Rr]oad_?[Nn]ame|[Aa]fter_?[Mm]aneuver_?[Rr]oad_?[Nn]ame|[Rr]oad_?[Nn]ame|[Ss]treet_?[Nn]ame)[[:space:]]*[:=][[:space:]]*[^[:space:]\"\047\\[,;\\r\\n][^,;\\}\\r\\n]*", "ROAD-REDACTED")
+		str = mask_key_val(str, "([Dd]estination_?[Nn]ame|[Dd]est_?[Nn]ame)[[:space:]]*[:=][[:space:]]*[^[:space:]\"\047\\[,;\\r\\n][^,;\\}\\r\\n]*", "DEST-REDACTED")
+		str = mask_key_val(str, "([Mm]aneuver_?[Dd]escription|[Ll]ane_?[Gg]uidance_?[Dd]escription|[Tt]urn_?[Dd]escription)[[:space:]]*[:=][[:space:]]*[^[:space:]\"\047\\[,;\\r\\n][^\\}\\r\\n]*", "DESC-REDACTED")
+		# 4. CAN-TP UTF-16LE cluster street-name frames in DLT (0x6E7 Gen3, 0x49B Classic 2D)
+		if (str ~ /MMUS.*WRITE Data/ && (str ~ /06 e7/ || str ~ /04 9b/)) {
+			sub(/06 e7.*$/, "06 e7 <CANTP-ROAD-REDACTED>", str)
+			sub(/04 9b.*$/, "04 9b <CANTP-ROAD-REDACTED>", str)
+		}
+		return str
 	}
 	{
 		line = $0
@@ -105,6 +200,7 @@ redact_stream() {
 		gsub(/PSK[[:space:]]*=[[:space:]]*"[^"]*"/, "PSK=\"<PSK-REDACTED>\"", line)
 		gsub(/PSK[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "PSK=<PSK-REDACTED>", line)
 		line = mask_macs(line)
+		line = mask_nav(line)
 		gsub(vin_re, "<VIN-REDACTED>", line)
 		gsub(/ATD[0-9+*#]+/, "ATD<PHONE-REDACTED>", line)
 		gsub(/\+CLIP:[[:space:]]*"[^"]*"/, "+CLIP: \"<PHONE-REDACTED>\"", line)
@@ -112,6 +208,21 @@ redact_stream() {
 	}
 	'
 }
+
+if [ "${1:-}" = "--redact-stdin" ]; then
+	redact_stream
+	exit 0
+fi
+
+USB=$1
+if [ -z "$USB" ] || [ ! -d "$USB" ]; then
+	echo "usage: $0 <usb_root>" >&2
+	exit 1
+fi
+
+STAGE="/tmp/addiocollect.$$"
+trap 'rm -rf "$STAGE"' EXIT INT TERM
+mkdir -p "$STAGE/logs" || exit 1
 
 redact_file() {
 	_src=$1; _dst=$2; _max=${3:-0}
@@ -225,11 +336,13 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
 		wl -i wlan0 chanim_mode 2>&1 || true
+		wl -i wlan0 bw_cap 5g 2>&1 || true
+		wl -i wlan0 vhtmode 2>&1 || true
 		wl -i wlan0 assoclist 2>&1 || true
 	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
 		echo "-- iap2bt wlcmd --"
@@ -303,8 +416,9 @@ if command -v dlt-convert >/dev/null 2>&1; then
 				echo "--- DLT: $_df ---"
 				dlt-convert -a "$_df" 2>/dev/null
 			done
-		} | grep -aE ' APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|AAP|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
-		  | tail -n 400 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
+		} | grep -aE ' PRJA | PRJP | AAP | APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|CAAPCtrl|CCarPlayCtrl|PeriodicPing|TcpTransport|TcpServer|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
+		  | grep -avE 'BluetoothAppEngine|BluetoothMedia::GetDefaultPlayer|getNowPlayingIndex|GetExistNowPlayingList|slotControlPlaybackFromASW|handleSatellitesDataFromLM' \
+		  | tail -n 500 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
 
 		{
 			for _df in $_dlt_files; do
@@ -386,6 +500,18 @@ done
 if [ -f "$USB/collect-pcap" ] && [ -f "$RW_OM/iap2-udp.pcap" ]; then
 	cp "$RW_OM/iap2-udp.pcap" "$USB/collected/iap2-udp.pcap" 2>/dev/null || true
 fi
+# Vehicle state (vs-on): what the phone sent (decode with scripts/vs-decode.py), and the
+# shim's lines about it from the whole cpaac.log (cpaac-run.log above only has its tail). The .bin files
+# are raw, so they stay out of the shareable report and archive.
+for _vf in "$RUN_DIR/vs-0.bin" "$RUN_DIR/vs-1.bin"; do
+	[ -f "$_vf" ] && cp "$_vf" "$USB/collected/${_vf##*/}" 2>/dev/null || true
+done
+if [ -f "$RW_OM/iap2/vs_listen" ] && [ -f "$RUN_DIR/cpaac.log" ]; then
+	grep -a -A 1 -E 'vehicle state|dock:|enabledFeatures|SETUP |/info reply|data stream|pairing:|cpaac loaded|teardown' "$RUN_DIR/cpaac.log" 2>/dev/null \
+		| head -n 1500 | redact_stream > "$USB/collected/vehicle-state.log"
+fi
+# iap2vs: what the phone asked for and set, and the fixed answers
+[ -f "$RUN_DIR/iap2vs.log" ] && head -n 5000 "$RUN_DIR/iap2vs.log" 2>/dev/null | redact_stream > "$USB/collected/iap2vs.log"
 cp "$STAGE/01-summary.txt" "$USB/diag/system.txt" 2>/dev/null || true
 
 sync 2>/dev/null || true
