@@ -72,6 +72,8 @@ pub struct EvProfile {
     pub plugs: String,
     pub wh_per_km: u32,
     pub is_2d: bool,
+    /// Known to be an IONIQ 5 (`NE`), see `is_ioniq5`: gates the frames only checked on that model.
+    pub is_ioniq5: bool,
     pub imperial_dte: bool,
     pub dc_connector: u8,
     pub ac_connector: u8,
@@ -199,9 +201,24 @@ fn detect_default_ccs1_market() -> bool {
     false
 }
 
+/// Whether the car says it is an IONIQ 5: its VBTConfig name, else the model in the AP name.
+/// Not `Conf::name`: that one falls back to "Ioniq 5" for a car it does not know.
+fn is_ioniq5(vbt_name: Option<&str>, ssid: &str) -> bool {
+    let from_ssid = || crate::conf::infer_name_from_ssid(ssid);
+    let Some(name) = vbt_name.map(str::to_string).or_else(from_ssid) else {
+        return false;
+    };
+    name.to_ascii_lowercase()
+        .split_once("ioniq")
+        .is_some_and(|(_, rest)| rest.trim_start_matches([' ', '-', '_']).starts_with('5'))
+}
+
 impl EvProfile {
     pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
-        Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d)
+        Self {
+            is_ioniq5: !is_2d && is_ioniq5(crate::conf::vbt_device_name().as_deref(), &c.ssid),
+            ..Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d)
+        }
     }
 
     pub fn from_params(
@@ -266,6 +283,7 @@ impl EvProfile {
             plugs,
             wh_per_km,
             is_2d,
+            is_ioniq5: false,
             imperial_dte,
             dc_connector: dc_connector.unwrap_or(1),
             ac_connector: ac_connector.unwrap_or(4),
@@ -425,19 +443,17 @@ pub fn encode_aa_energy_model_live(
     // Google Maps drops the model if battery_level_wh == 0; clamp to >= 100 Wh.
     let level_wh = current_wh.max(100).min(cap_wh);
 
-    let outside_c = tel
-        .and_then(|t| t.outside_temp_c)
-        .map(|c| c.clamp(-40.0, 60.0))
-        .unwrap_or(20.0);
-    let battery_c = tel
-        .and_then(|t| t.battery_temp_c.or(t.outside_temp_c))
-        .map(|c| c.clamp(-40.0, 65.0))
-        .unwrap_or(22.0);
-    // GAL HvacStatus enum: 1 = OFF_HVAC_STATUS, 2 = ON_HVAC_STATUS
-    let hvac_status: u64 = if tel.and_then(|t| t.hvac_on) == Some(true) {
-        2
-    } else {
-        1
+    // Only what the car has reported goes out as a measurement (fields 1.5, 1.7, 1.8); the model
+    // curves below still need a number, so they keep neutral defaults when a value is unknown.
+    let outside_seen = tel.and_then(|t| t.outside_temp_c).map(|c| c.clamp(-40.0, 60.0));
+    let battery_seen = tel.and_then(|t| t.battery_temp_c).map(|c| c.clamp(-40.0, 65.0));
+    let outside_c = outside_seen.unwrap_or(20.0);
+    let battery_c = battery_seen.or(outside_seen).unwrap_or(22.0);
+    // GAL HvacStatus enum: 0 = UNKNOWN_HVAC_STATUS, 1 = OFF_HVAC_STATUS, 2 = ON_HVAC_STATUS
+    let hvac_status: u64 = match tel.and_then(|t| t.hvac_on) {
+        Some(true) => 2,
+        Some(false) => 1,
+        None => 0,
     };
     // Dry air density (kg/m^3) at sea level scaled from 20 C (293.15 K -> 1.225) by ideal gas law
     // so winter highway aerodynamic drag accurately reflects denser cold air.
@@ -451,8 +467,12 @@ pub fn encode_aa_energy_model_live(
     pb_wrapped_u64(&mut info, 4, cap_wh as u64);
     pb_u64(&mut info, 5, hvac_status);
     pb_f32(&mut info, 6, air_density);
-    pb_f32(&mut info, 7, outside_c);
-    pb_f32(&mut info, 8, battery_c);
+    if let Some(c) = outside_seen {
+        pb_f32(&mut info, 7, c);
+    }
+    if let Some(c) = battery_seen {
+        pb_f32(&mut info, 8, c);
+    }
     pb_bytes(&mut out, 1, &info);
 
     // Field 2: Coastdown road-load polynomial F(v) = A + B*v + C*v^2 (N, N*s/m, N*s^2/m^2)
@@ -767,7 +787,10 @@ pub struct EvTelemetry {
     pub has_bms_200ms: bool,
     pub has_obc_status: bool,
     pub clu_imperial: Option<bool>,
+    pub is_ioniq5: bool,
     pub outside_temp_c: Option<f32>,
+    /// `outside_temp_c` came from `0x31C` (0.5 C steps), so `0x226` (1 C steps) no longer sets it.
+    pub outside_from_31c: bool,
     pub battery_temp_c: Option<f32>,
     pub bms_energy_wh: Option<u32>,
     pub learned_capacity_wh: Option<u32>,
@@ -809,6 +832,20 @@ impl EvTelemetry {
                 });
             }
         }
+    }
+
+    /// Drop the temperatures and the climate state once the whole bus has gone quiet
+    /// (`BUS_QUIET`). Returns whether anything was known. SoC and energy stay: they hold while parked.
+    fn forget_live_climate(&mut self) -> bool {
+        let known = self.outside_temp_c.is_some() || self.battery_temp_c.is_some() || self.hvac_on.is_some();
+        self.outside_temp_c = None;
+        self.outside_from_31c = false;
+        self.battery_temp_c = None;
+        self.hvac_on = None;
+        self.hvac_run_field = None;
+        self.hvac_blower = None;
+        self.hvac_temp_shown = None;
+        known
     }
 
     fn refresh_hvac(&mut self) {
@@ -938,7 +975,10 @@ impl EvTelemetry {
                     }
                 }
                 0x226 | 0x0882_2501 if data.len() >= 4 => {
-                    if data[3] <= 140 && (data[3] != 0 || self.outside_temp_c.is_some()) {
+                    if !self.outside_from_31c
+                        && data[3] <= 140
+                        && (data[3] != 0 || self.outside_temp_c.is_some())
+                    {
                         self.outside_temp_c = Some((i32::from(data[3]) - 40) as f32);
                     }
                     if data.len() >= 6 {
@@ -958,6 +998,14 @@ impl EvTelemetry {
                             };
                             self.range_km = Some(km);
                         }
+                    }
+                }
+                // IONIQ 5: d0 / 2 - 41 C. Finer than 0x226 and there within seconds of the start,
+                // where 0x226 can take minutes. Other models: not checked, so they keep 0x226.
+                0x31C if self.is_ioniq5 && data.len() >= 8 => {
+                    if (2..=202).contains(&data[0]) {
+                        self.outside_temp_c = Some(f32::from(data[0]) * 0.5 - 41.0);
+                        self.outside_from_31c = true;
                     }
                 }
                 0x2B6 | 0x0AC2_B501 if data.len() >= 5 => {
@@ -1124,6 +1172,12 @@ pub fn parse_raw_can_packet(pkt: &[u8]) -> Option<(u32, &[u8])> {
 }
 
 const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+/// No frame at all for this long = the car is asleep and its last temperatures / climate state no
+/// longer count. This is about the bus, not about one value: the car sends 0x226, 0x31C and
+/// 0x380..0x384 only when they change (0x226 was quiet for 14 min on a drive), so a timeout per value
+/// would throw away good ones. The longest gap over all the ids below was 25 s with the car awake.
+#[cfg(target_os = "linux")]
+const BUS_QUIET: Duration = Duration::from_secs(120);
 
 /// passes every change of the charge in `path` on to the phone's status updates
 #[allow(dead_code)]
@@ -1240,7 +1294,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
     if is_2d {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     } else {
-        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C]);
+        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C]);
     }
     // Exact OEM AppHomeScreen::Initialize_raw_socket filter masks:
     // 0x1FFF_FFFF for 29-bit CAN-FD sub-frame IDs, 0x0000_07FF for 11-bit IDs.
@@ -1325,7 +1379,12 @@ pub async fn follow_live(
         !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
     };
 
-    let mut tel = EvTelemetry::default();
+    let mut tel = EvTelemetry {
+        is_ioniq5: profile.is_ioniq5,
+        ..Default::default()
+    };
+    // Outlives a reopened socket, so a dead interface counts as quiet too.
+    let mut last_frame: Option<Instant> = None;
     let mut last_file_soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
     let mut last_persisted_soc: Option<f64> = read_soc(&soc_file);
     let mut logged_open_err = false;
@@ -1366,6 +1425,8 @@ pub async fn follow_live(
                                     disk_fallback_deadline
                                 };
 
+                                let quiet_deadline = last_frame.map(|t| t + BUS_QUIET);
+
                                 let mut do_push = false;
                                 let mut sock_closed = false;
 
@@ -1397,6 +1458,7 @@ pub async fn follow_live(
                                                         break;
                                                     }
                                                     if let Some((can_id, data)) = parse_raw_can_packet(&buf[..n as usize]) {
+                                                        last_frame = Some(Instant::now());
                                                         let prev_chg = tel.is_charging();
                                                         let prev_dc = tel.dc_charging;
                                                         let prev_ac = tel.ac_charging;
@@ -1448,6 +1510,20 @@ pub async fn follow_live(
                                             }
                                         }
                                         do_push = true;
+                                    }
+                                    _ = async {
+                                        if let Some(dl) = quiet_deadline {
+                                            tokio::time::sleep_until(dl).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        last_frame = None;
+                                        if tel.forget_live_climate() {
+                                            log!("ev: can {} quiet - temperatures and climate state unknown again", can_iface.trim());
+                                            dirty = true;
+                                            do_push = true;
+                                        }
                                     }
                                 }
 
@@ -1520,6 +1596,12 @@ pub async fn follow_live(
         }
 
         tokio::time::sleep(FOLLOW_EVERY).await;
+        if last_frame.is_some_and(|t| t.elapsed() >= BUS_QUIET) {
+            last_frame = None;
+            if tel.forget_live_climate() && fixed_soc.or(tel.soc_pct).is_some() {
+                write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
+            }
+        }
         if fixed_soc.is_none() {
             let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
             if soc.is_some() && soc != last_file_soc {
@@ -1849,6 +1931,7 @@ mod tests {
             plugs: plugs.to_string(),
             wh_per_km: if is_2d { 150 } else { 180 },
             is_2d,
+            is_ioniq5: false,
             imperial_dte,
             dc_connector,
             ac_connector,
@@ -2482,7 +2565,7 @@ mod tests {
             _ => panic!(),
         }
         match get_f1(5) {
-            PbVal::Varint(v) => assert_eq!(v, 1),
+            PbVal::Varint(v) => assert_eq!(v, 0), // no telemetry: UNKNOWN_HVAC_STATUS
             _ => panic!(),
         }
         match get_f1(6) {
@@ -2641,6 +2724,91 @@ mod tests {
         tel_warm.hvac_on = Some(false);
         let snap_warm = build_aa_ev_snapshot_bytes(&p_auto, &tel_warm, None, None, 1);
         assert_ne!(snap_live, snap_warm, "live winter HVAC/temperature alters AA VehicleEnergyModelData");
+    }
+
+    /// Fields 1.5 (HVAC enum), 1.7 (outside C) and 1.8 (battery C) as they go to Google Maps.
+    fn info_climate(model: &[u8]) -> (Option<u64>, Option<f32>, Option<f32>) {
+        let info = match &decode_pb_fields(model)[0] {
+            (1, PbVal::Bytes(b)) => decode_pb_fields(b),
+            _ => panic!("field 1 must be submessage"),
+        };
+        let float = |id: u32| {
+            info.iter().find(|(f, _)| *f == id).map(|(_, v)| match v {
+                PbVal::Fixed32(a) => f32::from_le_bytes(*a),
+                _ => panic!("1.{id} must be a float"),
+            })
+        };
+        let hvac = info.iter().find(|(f, _)| *f == 5).map(|(_, v)| match v {
+            PbVal::Varint(n) => *n,
+            _ => panic!("1.5 must be a varint"),
+        });
+        (hvac, float(7), float(8))
+    }
+
+    #[test]
+    fn unknown_temperatures_and_climate_state_are_not_sent_as_measurements() {
+        let p = EvProfile::from_params(None, None, "metric", false);
+        let send = |tel: &EvTelemetry| info_climate(&encode_aa_energy_model_live(&p, 30_000, 60_000, Some(tel)));
+
+        let mut tel = EvTelemetry::default();
+        assert_eq!(send(&tel), (Some(0), None, None));
+        assert_eq!(info_climate(&encode_aa_energy_model(&p, 30_000)), (Some(0), None, None));
+
+        // The outside temperature is not passed off as the pack's.
+        assert!(tel.apply_can_frame(false, false, 0x226, &[0, 0, 0, 44, 0, 0]));
+        assert_eq!(send(&tel), (Some(0), Some(4.0), None));
+
+        assert!(tel.apply_can_frame(false, false, 0x2FC, &[0, 0, 7, 0, 0, 0, 0, 100]));
+        assert!(tel.apply_can_frame(false, false, 0x383, &[0, 0, 0, 0, 2, 0, 0, 0]));
+        assert_eq!(send(&tel), (Some(1), Some(4.0), Some(7.0)));
+        assert!(tel.apply_can_frame(false, false, 0x384, &[0, 0, 0, 3, 0, 0, 0, 0]));
+        assert_eq!(send(&tel), (Some(2), Some(4.0), Some(7.0)));
+
+        // A quiet bus: unknown again, while the charge stays.
+        assert!(tel.forget_live_climate());
+        assert_eq!(send(&tel), (Some(0), None, None));
+        assert_eq!(tel.soc_pct, Some(50.0));
+        assert!(!tel.forget_live_climate());
+    }
+
+    #[test]
+    fn ioniq5_takes_the_outside_temperature_from_31c_and_others_keep_226() {
+        // From an IONIQ 5 (NE, MY22) recording: 0x31C d0 = 91 -> 4.5 C, 0x226 d3 = 45 -> 5 C
+        let f31c = [0x5B, 0x7F, 0x00, 0x01, 0x01, 0x54, 0x6C, 0xFF];
+        let f226 = [0x13, 0xDB, 0xC5, 0x2D, 0x81, 0x50, 0x38, 0x41];
+
+        let mut ne = EvTelemetry { is_ioniq5: true, ..Default::default() };
+        assert!(ne.apply_can_frame(false, false, 0x226, &f226));
+        assert_eq!(ne.outside_temp_c, Some(5.0));
+        assert!(ne.apply_can_frame(false, false, 0x31C, &f31c));
+        assert_eq!(ne.outside_temp_c, Some(4.5));
+        ne.apply_can_frame(false, false, 0x226, &f226);
+        assert_eq!(ne.outside_temp_c, Some(4.5));
+        assert_eq!(ne.range_km, Some(129), "0x226 still carries the range");
+        for bad in [0x00, 0x01, 0xCB, 0xFF] {
+            assert!(!ne.apply_can_frame(false, false, 0x31C, &[bad, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        // After a quiet bus either frame may be the first one back.
+        assert!(ne.forget_live_climate());
+        assert!(ne.apply_can_frame(false, false, 0x226, &f226));
+        assert_eq!(ne.outside_temp_c, Some(5.0));
+
+        let mut other = EvTelemetry::default();
+        assert!(!other.apply_can_frame(false, false, 0x31C, &f31c));
+        assert!(other.apply_can_frame(false, false, 0x226, &f226));
+        assert_eq!(other.outside_temp_c, Some(5.0));
+
+        for (vbt, ssid, want) in [
+            (Some("IONIQ 5"), "Hyundai-CarPlay", true),
+            (Some("Hyundai Ioniq-5 N"), "x", true),
+            (None, "IONIQ5-CarPlay", true),
+            (None, "Hyundai-CarPlay", false), // unknown car: `Conf::name` would say "Ioniq 5"
+            (Some("EV6"), "IONIQ5-CarPlay", false),
+            (Some("IONIQ 6 (2025)"), "x", false),
+            (None, "IONIQ6-CarPlay", false),
+        ] {
+            assert_eq!(is_ioniq5(vbt, ssid), want, "{vbt:?} {ssid:?}");
+        }
     }
 
     #[test]
