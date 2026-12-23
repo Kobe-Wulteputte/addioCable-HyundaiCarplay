@@ -17,7 +17,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iap2_csm::messages::identification::ChargingConnectorType;
 use iap2_csm::{put_param, split_params};
@@ -426,6 +426,39 @@ pub fn aa_ev_connectors(plugs_str: &str) -> Vec<u8> {
     out
 }
 
+/// Auxiliary + heat-pump HVAC power draw vs ambient temperature (degC -> W).
+const AUX_CURVE: [(f32, u64); 7] = [
+    (-20.0, 2_800),
+    (-10.0, 1_900),
+    (0.0, 1_200),
+    (10.0, 650),
+    (20.0, 400),
+    (30.0, 950),
+    (40.0, 1_800),
+];
+
+fn aux_curve_w(temp_c: f32) -> u32 {
+    let (first, last) = (AUX_CURVE[0], AUX_CURVE[AUX_CURVE.len() - 1]);
+    let t = temp_c.clamp(first.0, last.0);
+    let i = AUX_CURVE.iter().rposition(|p| p.0 <= t).unwrap_or(0).min(AUX_CURVE.len() - 2);
+    let ((t0, w0), (t1, w1)) = (AUX_CURVE[i], AUX_CURVE[i + 1]);
+    (w0 as f32 + (w1 as f32 - w0 as f32) * (t - t0) / (t1 - t0)).round() as u32
+}
+
+/// `(seconds from now, W)` for the drive ahead, from the measured power. Holding the current value
+/// is hardly better than the curve alone: right after the start the climate draws up to 5 kW, but
+/// only for minutes. So it goes back to the curve within 15 min. The battery heater fades over 30 min
+/// (a run took 26-33 min on a MY22 72.6 kWh IONIQ 5). Empty without a measurement.
+fn aux_forecast(aux_w: Option<u32>, heater_w: u32, outside_c: Option<f32>) -> Vec<(u64, u64)> {
+    let Some(now_w) = aux_w else { return Vec::new() };
+    let later_w = outside_c.map_or(now_w, aux_curve_w);
+    let mut points = vec![(0, now_w + heater_w), (900, later_w + heater_w / 2)];
+    if heater_w > 0 {
+        points.push((1_800, later_w));
+    }
+    points.into_iter().map(|(sec, w)| (sec, u64::from(w))).collect()
+}
+
 /// Encode clean-room protobuf `VehicleEnergyModelData` (Android Auto GAL Sensor 23 / 25)
 /// in base SI units (Wh, W, m/s, N, degC, s) for Google Maps EV Routing & arrival battery forecast.
 #[cfg(test)]
@@ -551,16 +584,18 @@ pub fn encode_aa_energy_model_live(
     }
     pb_bytes(&mut out, 5, &pack_losses);
 
+    // Field 6: Measured auxiliary power now and the way back to the curve, {seconds from now, W}.
+    // Maps interpolates between the points and goes over to field 7 15 min after the last one.
+    if let Some(t) = tel {
+        for (sec, aux_w) in aux_forecast(t.aux_w, t.battery_heater_w, outside_seen) {
+            let mut pt = Vec::with_capacity(12);
+            pb_u64(&mut pt, 1, sec);
+            pb_wrapped_u64(&mut pt, 3, aux_w);
+            pb_bytes(&mut out, 6, &pt);
+        }
+    }
+
     // Field 7: Auxiliary + heat-pump HVAC power draw vs ambient temperature (degC -> W)
-    const AUX_CURVE: [(f32, u64); 7] = [
-        (-20.0, 2_800),
-        (-10.0, 1_900),
-        (0.0, 1_200),
-        (10.0, 650),
-        (20.0, 400),
-        (30.0, 950),
-        (40.0, 1_800),
-    ];
     // Unlike fields 3, 5 and 8 there is no wrapper message: each point is its own field 7.
     for &(temp_c, aux_w) in &AUX_CURVE {
         let mut pt = Vec::with_capacity(12);
@@ -797,6 +832,82 @@ pub struct EvTelemetry {
     pub hvac_run_field: Option<u8>,
     pub hvac_blower: Option<u8>,
     pub hvac_temp_shown: Option<bool>,
+    /// Climate + 12 V power, smoothed (see `AuxPower`). Without the battery heater.
+    pub aux_w: Option<u32>,
+    pub battery_heater_w: u32,
+}
+
+/// Smooths the measured auxiliary power of the IONIQ 5 for `EvTelemetry::aux_w`. The raw values change
+/// several times a second, and Google Maps plans a new route once the power moves by 500 W.
+#[derive(Default)]
+struct AuxPower {
+    climate: Option<(u32, Instant)>,
+    dcdc: Option<(u32, Instant)>,
+    mean: Option<(f64, Instant)>,
+}
+
+impl AuxPower {
+    /// 0x092 and 0x257 come several times a second (longest gap with the car awake: 7 s).
+    const STALE: Duration = Duration::from_secs(30);
+    const SMOOTH_S: f64 = 60.0;
+    const STEP_W: f64 = 400.0;
+
+    /// Returns whether `tel` changed.
+    fn apply_can_frame(&mut self, tel: &mut EvTelemetry, raw_can_id: u32, data: &[u8], now: Instant) -> bool {
+        // 11-bit frames, only checked on the IONIQ 5
+        if !tel.is_ioniq5 || raw_can_id & 0x6000_0000 != 0 {
+            return false;
+        }
+        let before = (tel.aux_w, tel.battery_heater_w, tel.hvac_on);
+        match raw_can_id & 0x1FFF_FFFF {
+            // whole climate system (compressor, PTC, blower), 20 W steps
+            0x092 if data.len() >= 8 => {
+                let w = (u32::from(data[4] >> 4) | u32::from(data[5] & 0x3F) << 4) * 20;
+                if w <= 10_000 {
+                    self.climate = Some((w, now));
+                    // 0x380..0x384 only come on a change, so the state can be unknown for a whole drive.
+                    if w >= 150 && tel.hvac_on.is_none() {
+                        tel.hvac_on = Some(true);
+                    }
+                }
+            }
+            // 12 V DC/DC converter
+            0x257 if data.len() >= 8 && data[3] != 0xFF => {
+                self.dcdc = Some((u32::from(data[3]) * 10, now));
+            }
+            // battery heater: only sent while it runs, then once with 0
+            0x25D if data.len() >= 8 && data[2] <= 100 => {
+                tel.battery_heater_w = u32::from(data[2]) * 100;
+            }
+            _ => {}
+        }
+        let fresh = |v: Option<(u32, Instant)>| v.filter(|(_, at)| now.duration_since(*at) < Self::STALE);
+        match (fresh(self.climate), fresh(self.dcdc)) {
+            (Some((climate, _)), Some((dcdc, _))) => {
+                let w = f64::from(climate + dcdc);
+                let mean = match self.mean {
+                    None => w,
+                    Some((_, at)) if now.duration_since(at) < Duration::from_secs(1) => {
+                        return before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on);
+                    }
+                    Some((mean, at)) => {
+                        let dt = now.duration_since(at).as_secs_f64();
+                        mean + (w - mean) * (1.0 - (-dt / Self::SMOOTH_S).exp())
+                    }
+                };
+                self.mean = Some((mean, now));
+                if tel.aux_w.is_none_or(|sent| (mean - f64::from(sent)).abs() >= Self::STEP_W) {
+                    tel.aux_w = Some((mean / 100.0).round() as u32 * 100);
+                }
+            }
+            // One of the two alone would be too low: back to the curve.
+            _ => {
+                self.mean = None;
+                tel.aux_w = None;
+            }
+        }
+        before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on)
+    }
 }
 
 impl EvTelemetry {
@@ -833,10 +944,14 @@ impl EvTelemetry {
         }
     }
 
-    /// Drop the temperatures and the climate state once the whole bus has gone quiet
+    /// Drop the temperatures, the climate state and the auxiliary power once the whole bus has gone quiet
     /// (`BUS_QUIET`). Returns whether anything was known. SoC and energy stay: they hold while parked.
     fn forget_live_climate(&mut self) -> bool {
-        let known = self.outside_temp_c.is_some() || self.battery_temp_c.is_some() || self.hvac_on.is_some();
+        let known = self.outside_temp_c.is_some()
+            || self.battery_temp_c.is_some()
+            || self.hvac_on.is_some()
+            || self.aux_w.is_some()
+            || self.battery_heater_w > 0;
         self.outside_temp_c = None;
         self.outside_from_31c = false;
         self.battery_temp_c = None;
@@ -844,6 +959,8 @@ impl EvTelemetry {
         self.hvac_run_field = None;
         self.hvac_blower = None;
         self.hvac_temp_shown = None;
+        self.aux_w = None;
+        self.battery_heater_w = 0;
         known
     }
 
@@ -1293,7 +1410,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
     if is_2d {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     } else {
-        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C]);
+        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D]);
     }
     // Exact OEM AppHomeScreen::Initialize_raw_socket filter masks:
     // 0x1FFF_FFFF for 29-bit CAN-FD sub-frame IDs, 0x0000_07FF for 11-bit IDs.
@@ -1382,6 +1499,7 @@ pub async fn follow_live(
         is_ioniq5: profile.is_ioniq5,
         ..Default::default()
     };
+    let mut aux = AuxPower::default();
     // Outlives a reopened socket, so a dead interface counts as quiet too.
     let mut last_frame: Option<Instant> = None;
     let mut last_file_soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
@@ -1462,7 +1580,8 @@ pub async fn follow_live(
                                                         let prev_dc = tel.dc_charging;
                                                         let prev_ac = tel.ac_charging;
                                                         let prev_warn = tel.low_soc_warn;
-                                                        if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) {
+                                                        let aux_changed = aux.apply_can_frame(&mut tel, can_id, data, std::time::Instant::now());
+                                                        if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) || aux_changed {
                                                             dirty = true;
                                                             if !had_soc && tel.soc_pct.is_some() {
                                                                 if tel.range_km.is_some() {
@@ -2788,6 +2907,102 @@ mod tests {
         assert_eq!(send(&tel), (Some(0), None, None));
         assert_eq!(tel.soc_pct, Some(50.0));
         assert!(!tel.forget_live_climate());
+    }
+
+    /// Field 6 as Google Maps reads it: (seconds from now, W) per entry.
+    fn aux_by_time(model: &[u8]) -> Vec<(u64, u64)> {
+        decode_pb_fields(model)
+            .into_iter()
+            .filter(|(f, _)| *f == 6)
+            .map(|(_, v)| {
+                let PbVal::Bytes(b) = v else { panic!("field 6 must be a submessage") };
+                match &decode_pb_fields(b)[..] {
+                    [(1, PbVal::Varint(sec)), (3, PbVal::Bytes(w))] => (*sec, unwrap_u64(w)),
+                    _ => panic!("field 6 must hold a time (1) and a power (3)"),
+                }
+            })
+            .collect()
+    }
+
+    // From an IONIQ 5 (NE, MY22) recording: climate 620 W, 12 V 430 W, battery heater 4.7 kW and off
+    const CLIMATE_620W: [u8; 8] = [0x1F, 0, 0, 0, 0xF0, 0x01, 0, 0];
+    const DCDC_430W: [u8; 8] = [0, 0x95, 0x2B, 0x2B, 0x6E, 0x07, 0, 0x95];
+    const HEATER_ON: [u8; 8] = [0, 0xB4, 0x2F, 0, 0, 0x80, 0xB4, 0x70];
+    const HEATER_OFF: [u8; 8] = [0, 0xB4, 0, 0, 0, 0x80, 0xB4, 0x70];
+
+    #[test]
+    fn ioniq5_sends_the_measured_auxiliary_power_and_returns_to_the_curve() {
+        let p = EvProfile::from_params(None, None, "metric", false);
+        let send = |tel: &EvTelemetry| encode_aa_energy_model_live(&p, 30_000, 60_000, Some(tel));
+        let t0 = Instant::now();
+        let mut aux = AuxPower::default();
+        let mut tel = EvTelemetry { is_ioniq5: true, outside_temp_c: Some(5.0), ..Default::default() };
+        assert!(aux_by_time(&send(&tel)).is_empty());
+
+        // Climate power alone: not a total yet, but the climate is on.
+        assert!(aux.apply_can_frame(&mut tel, 0x092, &CLIMATE_620W, t0));
+        assert_eq!((tel.aux_w, tel.hvac_on), (None, Some(true)));
+        assert!(aux.apply_can_frame(&mut tel, 0x257, &DCDC_430W, t0));
+        assert_eq!(tel.aux_w, Some(1_100)); // 1050 W
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 1_100), (900, 925)]);
+        assert_eq!(aux_by_temp(&send(&tel)).len(), 7, "the curve stays as the fallback");
+
+        assert!(aux.apply_can_frame(&mut tel, 0x25D, &HEATER_ON, t0));
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 5_800), (900, 3_275), (1_800, 925)]);
+        assert!(aux.apply_can_frame(&mut tel, 0x25D, &HEATER_OFF, t0));
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 1_100), (900, 925)]);
+
+        // Without an outside temperature there is no point on the curve to return to.
+        tel.outside_temp_c = None;
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 1_100), (900, 1_100)]);
+
+        // A quiet bus: unknown again.
+        assert!(aux.apply_can_frame(&mut tel, 0x25D, &HEATER_ON, t0));
+        assert!(tel.forget_live_climate());
+        assert!(aux_by_time(&send(&tel)).is_empty());
+        assert!(!tel.forget_live_climate());
+
+        // Other models: not checked, so only the curve.
+        let mut other = EvTelemetry::default();
+        for (id, data) in [(0x092, CLIMATE_620W), (0x257, DCDC_430W), (0x25D, HEATER_ON)] {
+            assert!(!AuxPower::default().apply_can_frame(&mut other, id, &data, t0));
+        }
+        assert_eq!(other, EvTelemetry::default());
+    }
+
+    #[test]
+    fn measured_auxiliary_power_is_smoothed_and_expires() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let climate = |w: u32| [0, 0, 0, 0, ((w / 20) << 4) as u8, (w / 20 >> 4) as u8, 0, 0];
+        let mut aux = AuxPower::default();
+        let mut tel = EvTelemetry { is_ioniq5: true, ..Default::default() };
+        let mut step = |tel: &mut EvTelemetry, s: u64, w: u32| {
+            aux.apply_can_frame(tel, 0x257, &DCDC_430W, at(s)) | aux.apply_can_frame(tel, 0x092, &climate(w), at(s))
+        };
+        assert!(step(&mut tel, 0, 620));
+        // A 10 s peak does not get through, a lasting change does, in steps.
+        for s in 1..=10 {
+            assert!(!step(&mut tel, s, 2_620), "{s} s");
+        }
+        let sent = (11..=300).filter(|&s| step(&mut tel, s, 2_620)).count();
+        assert!((3..=5).contains(&sent), "{sent}");
+        assert!((2_600..=3_100).contains(&tel.aux_w.unwrap()));
+        // DC/DC goes on without the climate frame: no total any more.
+        assert!(!aux.apply_can_frame(&mut tel, 0x257, &DCDC_430W, at(329)));
+        assert!(aux.apply_can_frame(&mut tel, 0x257, &DCDC_430W, at(330)));
+        assert_eq!(tel.aux_w, None);
+        // Out of range
+        assert!(!aux.apply_can_frame(&mut tel, 0x092, &[0xFF; 8], at(331)));
+        assert!(!aux.apply_can_frame(&mut tel, 0x25D, &[0xFF; 8], at(331)));
+        assert_eq!((tel.aux_w, tel.battery_heater_w), (None, 0));
+    }
+
+    #[test]
+    fn aux_curve_between_and_beyond_its_points() {
+        for (t, w) in [(-30.0, 2_800), (-20.0, 2_800), (5.0, 925), (20.0, 400), (35.0, 1_375), (40.0, 1_800), (50.0, 1_800)] {
+            assert_eq!(aux_curve_w(t), w, "{t}");
+        }
     }
 
     #[test]
