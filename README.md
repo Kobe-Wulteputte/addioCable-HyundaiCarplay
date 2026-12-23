@@ -9,11 +9,12 @@
 [![Audio](https://img.shields.io/badge/audio-glitch--free-2ea44f?style=flat-square)](docs/fixAudio.md)
 [![Uninstall](https://img.shields.io/badge/uninstall-100%25%20reversible-6f42c1?style=flat-square)](#how-to-uninstall-back-to-100-factory)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Development-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/iannedev)
 
 *Get in your car and drive — CarPlay & Android Auto start automatically over 5 GHz Wi-Fi.*
 *No external adapter box. No cable. No permanent firmware changes. 100% reversible in 20 seconds.*
 
-[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [Get Help & Logs](#troubleshooting--reporting-an-issue) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users)
+[Will It Work on My Car?](#will-it-work-on-my-car) · [Install Guide](#how-to-install) · [How to Update](#how-to-update-later) · [How to Uninstall](#how-to-uninstall-back-to-100-factory) · [Get Help & Logs](#troubleshooting--reporting-an-issue) · [FAQ](#frequently-asked-questions) · [For Developers](#for-developers--advanced-users) · [Support](#support-the-project)
 
 </div>
 
@@ -372,6 +373,17 @@ A/C and full blower, then back to your settings). Siri can set the temperature.
 
 **To switch it off:** put empty `vs-off`, `cmd-off` and `dock-default` files on the stick, insert it, then reconnect the phone.
 Details and logs: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
+
+---
+
+## Support the Project
+
+**addioCable** is 100% free and open-source. If it saved you from buying a wireless dongle or made your daily drives better, you can support the project on Ko-fi:
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/iannedev)
+
+- Every € donated goes straight to active development (AI subscriptions, test hardware, and devices).
+- Once the project reaches stable, donations go directly to an **Italian Diabetes Research Lab**.
 
 ---
 
