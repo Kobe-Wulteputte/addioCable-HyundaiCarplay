@@ -73,6 +73,15 @@ sleep 1
 if [ -n "$USB_MNT" ]; then
 	umount -l "$USB_MNT" 2>/dev/null || "$BB_BIN" umount -l "$USB_MNT" 2>/dev/null || true
 fi
+# Request the native reset before trying the existing reboot fallbacks.
+if dbus-send --system --print-reply --reply-timeout=3000 \
+	--dest=com.lge.car.micom \
+	/Ihu \
+	com.lge.car.micom.ihu.SetHWPeripheralReset \
+	array:byte:0,0 > /tmp/.hu-reboot-dbus.log 2>&1; then
+	# A method reply confirms delivery; allow time for the actual reset.
+	sleep 3
+fi
 /bin/systemctl --no-block reboot 2>/dev/null || systemctl --no-block reboot 2>/dev/null || true
 sleep 3
 "$BB_BIN" sync 2>/dev/null || sync 2>/dev/null || true
