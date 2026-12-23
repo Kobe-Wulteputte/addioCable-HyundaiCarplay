@@ -15,11 +15,43 @@ permissions:
   contents: write
 
 jobs:
+  build-usb-wifi-drivers:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build USB Wi-Fi drivers from pinned upstream sources
+        # Every module is cross-compiled from hash-pinned GPLv2 sources inside a no-network
+        # linux/arm64 Ubuntu 22.04 container (gcc-11-x86-64-linux-gnu) and must match
+        # third_party/usb-wifi/package/etc/SHA256SUMS byte for byte.
+        run: |
+          ./scripts/build-usb-wifi-drivers.sh dist/usb-wifi-drivers
+          mkdir -p dist/zips
+          ./scripts/package-usb-wifi.sh dist/wifi-check dist/zips/usb-wifi-source.tar.gz
+
+      - name: Upload verified USB Wi-Fi build for packaging job
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-wifi-built-internal
+          retention-days: 1
+          path: |
+            dist/usb-wifi-drivers/drivers
+            dist/usb-wifi-drivers/firmware
+            dist/zips/usb-wifi-source.tar.gz
+
   build-usb-packages:
+    needs: build-usb-wifi-drivers
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download verified USB Wi-Fi modules & corresponding source
+        uses: actions/download-artifact@v4
+        with:
+          name: usb-wifi-built-internal
+          path: dist
 
       - name: Install LLVM / binutils & Python
         run: |
@@ -39,20 +71,17 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
 
-      - name: Build USB Wi-Fi drivers from pinned upstream sources
-        # Every module is compiled here from hash-pinned GPLv2 sources and must match
-        # third_party/usb-wifi/package/etc/SHA256SUMS byte for byte.
-        run: ./scripts/build-usb-wifi-drivers.sh dist/usb-wifi-drivers
-
-      - name: Verify USB Wi-Fi selection and prepare corresponding source
+      - name: Verify USB Wi-Fi selection & shell test suites
         run: |
+          test -d dist/usb-wifi-drivers/drivers
+          test -f dist/usb-wifi-drivers/firmware/rt2870.bin
+          test -f dist/zips/usb-wifi-source.tar.gz
+          ./scripts/package-usb-wifi.sh dist/wifi-check
           ./tests/usb-wifi.sh
           ./tests/usb-startup.sh
           ./tests/usb-workers.sh
           ./tests/ap-evict.sh
           ./tests/usb-failed.sh
-          mkdir -p dist/zips
-          ./scripts/package-usb-wifi.sh dist/wifi-check dist/zips/usb-wifi-source.tar.gz
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |
