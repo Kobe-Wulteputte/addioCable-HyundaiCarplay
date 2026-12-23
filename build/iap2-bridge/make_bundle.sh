@@ -121,6 +121,9 @@ fi
 # answers the phone, built from the pinned LIVI source; optional - without them vs-on does nothing
 if bash "$D/gen_vspi.sh" "$B/vspi.bplist.new" "$B/iap2vs.new"; then
   mv -f "$B/vspi.bplist.new" "$B/vspi.bplist"; mv -f "$B/iap2vs.new" "$B/iap2vs"
+elif [ "${PUBLIC_RELEASE:-0}" = "1" ]; then
+  echo "error: PUBLIC_RELEASE=1 requires vspi.bplist and iap2vs from gen_vspi.sh" >&2
+  exit 1
 else
   echo "warn: vspi.bplist / iap2vs not generated (cargo/LIVI checkout?) - vs-on will have no effect" >&2
   rm -f "$B/vspi.bplist.new" "$B/vspi.bplist" "$B/iap2vs.new" "$B/iap2vs"

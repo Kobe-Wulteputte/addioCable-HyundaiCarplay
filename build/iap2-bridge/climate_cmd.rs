@@ -51,6 +51,9 @@ impl Allowed {
             _ => Allowed::Nothing,
         }
     }
+    pub fn allows_all(self) -> bool {
+        self == Allowed::All
+    }
     fn takes(self, key: &str) -> bool {
         match self {
             Allowed::Nothing => false,
@@ -418,6 +421,24 @@ pub fn deliver(program: &str, frame: &Frame) -> Result<(), String> {
     Err(if why.is_empty() { format!("failed ({})", out.status) } else { why })
 }
 
+/// Runs `<program> ask-initial`: asks `com.lge.car.micom` `/Can` for a one-shot emission of the
+/// current DATC climate (`SetDATCInitialRequest`) and USM seat/body (`SetUSMInitialRequest`) CAN
+/// frames (the exact read-only queries `AppHomeScreen` makes at boot) so `iap2vs` immediately sees
+/// live climate state even when CarPlay Ultra is enabled minutes after boot without touching HVAC.
+pub fn request_initial(program: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new(program)
+        .arg("ask-initial")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if why.is_empty() { format!("failed ({})", out.status) } else { why })
+}
+
 /// One D-Bus method call, com.lge.car.micom /Can com.lge.car.micom.can SetCANMicomRecv(ay), and its
 /// answer. Written out because the unit may have no busctl; it can call nothing else.
 #[cfg(unix)]
@@ -510,7 +531,7 @@ pub mod bus {
         Err(io::Error::other("no answer among 100 messages"))
     }
 
-    pub fn call(frame: &Frame) -> io::Result<()> {
+    fn connect_and_hello() -> io::Result<UnixStream> {
         let mut s = UnixStream::connect(SOCKETS[0]).or_else(|_| UnixStream::connect(SOCKETS[1]))?;
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
         s.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -529,6 +550,11 @@ pub mod bus {
         let bus = "org.freedesktop.DBus";
         s.write_all(&message(1, &[(1, "o", "/org/freedesktop/DBus"), (2, "s", bus), (3, "s", "Hello"), (6, "s", bus)], &[]))?;
         wait(&mut s, 1)?;
+        Ok(s)
+    }
+
+    pub fn call(frame: &Frame) -> io::Result<()> {
+        let mut s = connect_and_hello()?;
         let mut body = (frame.len() as u32).to_le_bytes().to_vec();
         body.extend(frame);
         s.write_all(&message(
@@ -538,9 +564,36 @@ pub mod bus {
         ))?;
         wait(&mut s, 2)
     }
+
+    /// Read-only initial state request (`SetDATCInitialRequest` + `SetUSMInitialRequest`, 0 args),
+    /// matching `AppHomeScreen` at boot so MICOM broadcasts current DATC `0x380..0x384` / `0x0E038*`
+    /// and USM seat/defog/wheel `0x496`/`0x475`/`0x414`/`0x418` frames onto SocketCAN immediately.
+    pub fn ask_initial() -> io::Result<()> {
+        let mut s = connect_and_hello()?;
+        for (serial, member) in [(2u32, "SetDATCInitialRequest"), (3u32, "SetUSMInitialRequest")] {
+            s.write_all(&message(
+                serial,
+                &[
+                    (1, "o", "/Can"),
+                    (2, "s", "com.lge.car.micom.can"),
+                    (3, "s", member),
+                    (6, "s", "com.lge.car.micom"),
+                ],
+                &[],
+            ))?;
+            wait(&mut s, serial)?;
+        }
+        Ok(())
+    }
 }
 
-/// `call` refuses anything that is not one of command()'s frames
+/// One press of the steering wheel heating key (0x4CA d6: 0x7F press, then 0x3F release 300 ms later),
+/// matching AppHomeScreen's climate panel.
+pub fn wheel_heat_press() -> Vec<Frame> {
+    vec![set(0x4CA, 6, 0x7F), set(0x4CA, 6, 0x3F)]
+}
+
+/// `call` refuses anything that is not one of command()'s frames (or wheel_heat_press())
 pub fn known(f: &Frame) -> bool {
     let id = u16::from_be_bytes([f[0], f[1]]);
     let set: Vec<(usize, u8)> = f[3..].iter().copied().enumerate().filter(|(_, b)| *b != 0xFF).collect();
@@ -561,6 +614,7 @@ pub fn known(f: &Frame) -> bool {
                 let s = |n: u8| matches!(n, 2..=8);
                 (v & 0x0F == 0x0F && s(v >> 4)) || (v >> 4 == 0x0F && s(v & 0x0F))
             }
+            (0x4CA, [(6, 0x3F | 0x7F)]) => true,
             _ => false,
         }
 }
@@ -618,9 +672,12 @@ mod tests {
 
     #[test]
     fn nothing_else_can_be_called() {
-        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x1F), (0x4A2, 4, 0x9F), (0x4A2, 3, 0x3F), (0x4A2, 5, 0x2F)] {
+        for (id, byte, v) in [(0x4AE, 0, 1), (0x49F, 1, 0x1F), (0x49F, 5, 0xFB), (0x49F, 4, 0xFB), (0x49F, 7, 0xFD), (0x4A1, 0, 0x3F), (0x4A1, 3, 0x3F), (0x4A1, 1, 0xDF), (0x49F, 6, 0xF7), (0x4A0, 0, 5), (0x4A0, 1, 18), (0x4A2, 4, 0x1F), (0x4A2, 4, 0x9F), (0x4A2, 3, 0x3F), (0x4A2, 5, 0x2F), (0x4CA, 5, 0x7F), (0x4CA, 6, 0xFF), (0x4CA, 6, 0xBF)] {
             assert!(!known(&set(id, byte, v)), "{id:X} {byte} {v:X}");
         }
+        let press = wheel_heat_press();
+        assert_eq!(h(&press), vec!["04 CA 08 FF FF FF FF FF FF 7F FF", "04 CA 08 FF FF FF FF FF FF 3F FF"]);
+        assert!(press.iter().all(known));
         let mut two = set(0x4A0, 0, 18);
         two[9] = 18;
         assert!(!known(&two));

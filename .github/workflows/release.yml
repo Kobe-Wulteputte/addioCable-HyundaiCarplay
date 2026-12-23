@@ -72,6 +72,8 @@ jobs:
             test -f "$T/iap2/iap2bt"
             test -f "$T/iap2/libcpaac.so"
             test -f "$T/iap2/libhudshim.so"
+            test -f "$T/iap2/iap2vs"
+            test -f "$T/iap2/vspi.bplist"
             test -f "$T/iap2/iap2_bridge.sh"
             test -f "$T/iap2/payload.sh"
             ( cd "$T/iap2/usb-wifi" && sha256sum -c etc/SHA256SUMS )

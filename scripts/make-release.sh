@@ -26,7 +26,7 @@ done
 [ -s "$SVC" ] || { echo "missing $SVC" >&2; exit 1; }
 
 stale_reasons=()
-for f in iap2vs climate_can climate_cmd; do
+for f in iap2vs climate_can climate_cmd volume; do
   if [ -s "$B/iap2vs" ] && [ "$D/build/iap2-bridge/$f.rs" -nt "$B/iap2vs" ]; then stale_reasons+=("iap2vs is older than $f.rs"); fi
 done
 IAP_SHARE="$D/third_party/ioniq5-mods/iap2-bridge"

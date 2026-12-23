@@ -1,29 +1,43 @@
-// climate_can.rs - the car's real climate settings, read from the CAN frames the head unit receives.
+// climate_can.rs - the car's real climate settings and vehicle telemetry, read from the CAN frames
+// the head unit receives.
 //
-// LISTENS ONLY: the socket is never written to, and the filter lets through the seven frames below.
+// LISTENS ONLY: the socket is never written to, and the kernel filter lets through only the frame IDs
+// listed below.
 //
-// Layout of the third-generation cars (IONIQ 6), from the unit's own AppHomeScreen (AppClimateModel)
-// and TmsRemoteApp. EFF id = message key << 8 | chunk; bytes 0-2 of the 29-bit frames are the
-// CRC/counter (zero on can0). Byte.bit, length:
-//   0E038001 (0x380)  3.0 8 driver C  5.0 8 passenger C   (4 and 6: Fahrenheit)  7.0 2 display state
-//   0E038201 (0x382)  3.0 4 vent mode  5.0 2 unit  5.2 2 AUTO  6.0 2 A/C  6.2 2 intake
-//   0E038301 (0x383)  3.4 2 SYNC
-//   0E038401 (0x384)  3.0 4 blower  4.4 2 driver only
+// Supports both 29-bit CAN-FD sub-frame IDs (IONIQ 6, key << 8 | chunk) and 11-bit standard CAN IDs
+// (IONIQ 5, EV6, Elantra, Inster):
+//   0E038001 / 0x380  3.0 8 driver C  5.0 8 passenger C   (4 and 6: Fahrenheit)  7.0 2 display state
+//   0E038201 / 0x382  3.0 4 vent mode  5.0 2 unit  5.2 2 AUTO  6.0 2 A/C  6.2 2 intake
+//   0E038301 / 0x383  3.4 2 SYNC  4.0 2 climate run state (1 = running, 2 = off)
+//   0E038401 / 0x384  3.0 4 blower  4.4 2 driver only
 //   0x496 driver seat, 0x475 passenger seat:  0.0 3 option  0.3 4 state
 //   0x414  7.0 2 rear defogger relay, 1 = on (from AppVH's IntelIcu05)
-// Temperature: 14 + raw / 2 C, 6..26 = 17..27 C, 1 = LO, 254 = HI, 0 = blank (climate off).
-// Blower: 0 off, else the panel's step + 1. Intake: 1 recirculation, 2 fresh air. Seat: 2 off, 6/7/8 = heating 1/2/3,
-// 3/4/5 = ventilation 1/2/3 (shown as -1/-2/-3, iOS's signed heating/cooling level).
-// Vent mode: 1 face, 2 face + feet, 3 feet, 4 feet + windshield, 0 automatic, 5 front defrost (the car
-// turns the A/C on and the blower up; seen 2026-12-22). 10 is one more stop of the direction button, between 4
-// and 1, without defrost: which outlets it means is not known, so the vents are left alone.
+//   0x418  1.2 1 steering wheel heater, 1 = on
+//   08822501 / 0x226  d3 - 40 outside C; d4..d5 (10 bits) cluster DTE fallback; d5.4 2 distance unit
+//   0BC2FA02 / 0x2FC  d7 / 2 display SoC %; (11-bit 0x2FC: d2 signed i8 battery C)
+//   0C832001          d7 / 2 BMS SoC % fallback; d4.2 1 BMS charging active
+//   09425A02 / 0x25C  (11-bit 0x25C: d4..d5 LE * 2 energy Wh); d0.4 2 DC fast-charging state
+//   0AC2B502 / 0x2B7  d0 | ((d1 & 7) << 8) GOM range km
+//   08822502 / 0x227  d1..d3 LE u24 / 10.0 odometer km
+//   0CC33503 / 0x338  d4 12 V auxiliary battery SoC %
+//   0EC3B501 / 0EC3B502 / 0x326  AC / OBC charging state
+//   2D cluster (Inster, enabled only when set_is_2d(true)): 0x55D SoC, 0x56A range/DC, 0x5AE chg.
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// What each front seat has (driver, passenger): the car's SeatOptSta, numbered as the stock climate screen's
 /// E_REAT_SEAT_OPTION. Not heard yet: heating only, so that no car is offered a ventilation it does not have.
 const UNKNOWN: u8 = 7;
 static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
+static IS_2D: AtomicBool = AtomicBool::new(false);
+
+pub fn set_is_2d(on: bool) {
+    IS_2D.store(on, Ordering::Relaxed);
+}
+
+pub fn is_2d() -> bool {
+    IS_2D.load(Ordering::Relaxed)
+}
 
 /// (heating steps, ventilation steps)
 pub fn seat_steps(option: u8) -> (i64, i64) {
@@ -62,20 +76,89 @@ pub fn seat_highest(iid: i64) -> f64 {
     service_steps(iid).0 as f64
 }
 
-pub const IDS: [u32; 7] = [0x0E03_8001, 0x0E03_8201, 0x0E03_8301, 0x0E03_8401, 0x496, 0x475, 0x414];
+/// Canonical slot IDs used by `dump()` / `dump_kept()`.
+/// Slots 0..=15 cover 3Gen (both 29-bit and 11-bit); slots 16..=18 cover 2D (Inster) EV frames.
+const SLOT_COUNT: usize = 19;
+pub const IDS: [u32; SLOT_COUNT] = [
+    0x0E03_8001, // 0: climate temperatures (also 0x380)
+    0x0E03_8201, // 1: vent mode, AUTO, A/C, intake (also 0x382)
+    0x0E03_8301, // 2: SYNC + run state (also 0x383)
+    0x0E03_8401, // 3: blower (also 0x384)
+    0x496,       // 4: driver seat
+    0x475,       // 5: passenger seat
+    0x414,       // 6: rear window defogger
+    0x418,       // 7: steering wheel heater
+    0x226,       // 8: outside temperature + cluster DTE (also 0x0882_2501)
+    0x2FC,       // 9: display SoC + 11-bit battery temperature (also 0x0BC2_FA02)
+    0x0C83_2001, // 10: 29-bit BMS SoC fallback + BMS charging bit
+    0x25C,       // 11: 11-bit energy Wh + DC charging bit (also 0x0942_5A02)
+    0x2B7,       // 12: GOM range km (also 0x0AC2_B502)
+    0x227,       // 13: odometer km (also 0x0882_2502)
+    0x338,       // 14: 12 V auxiliary battery % (also 0x0CC3_3503)
+    0x326,       // 15: AC / OBC charging status (also 0x0EC3_B501, 0x0EC3_B502, 0x0C83_2501)
+    0x55D,       // 16: 2D (Inster) SoC
+    0x56A,       // 17: 2D (Inster) range + DC charging
+    0x5AE,       // 18: 2D (Inster) charging
+];
+
+/// Every wire CAN ID accepted by the kernel SocketCAN filter.
+pub const FILTER_IDS: [u32; 31] = [
+    0x0E03_8001,
+    0x0E03_8201,
+    0x0E03_8301,
+    0x0E03_8401,
+    0x380,
+    0x382,
+    0x383,
+    0x384,
+    0x496,
+    0x475,
+    0x414,
+    0x418,
+    0x226,
+    0x0882_2501,
+    0x2FC,
+    0x0BC2_FA02,
+    0x0C83_2001,
+    0x25C,
+    0x0942_5A02,
+    0x2B7,
+    0x0AC2_B502,
+    0x227,
+    0x0882_2502,
+    0x338,
+    0x0CC3_3503,
+    0x326,
+    0x0C83_2501,
+    0x0EC3_B501,
+    0x0EC3_B502,
+    0x55D,
+    0x56A,
+];
+pub const FILTER_EXTRA_2D: u32 = 0x5AE;
+
+/// Quiet / event-driven slots persisted across reboots in `/rw_data/om/iap2/vs_kept`
+/// so climate, seat/wheel state, outside temp, range, and odometer are populated immediately on boot.
+const KEPT_SLOTS: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13];
+
 /// the blower's last step on the panel, as the car sends it
 const BLOWER_MAX: u8 = 9;
 const LO: f64 = 16.0;
 const HI: f64 = 28.0;
+const WH_PER_KM: f64 = 180.0;
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Frames {
-    raw: [Option<[u8; 8]>; 7],
+    raw: [Option<[u8; 8]>; SLOT_COUNT],
     /// the set temperatures survive "climate off", which blanks them
     driver: Option<f64>,
     passenger: Option<f64>,
     /// the last temperature frame that was not blank
     shown: Option<[u8; 8]>,
+    /// true when slot 9 came from 11-bit 0x2FC (which carries battery_c in d[2])
+    slot9_has_temp: bool,
+    /// true when slot 11 came from 11-bit 0x25C (which carries energy_wh in d[4..6])
+    slot11_has_wh: bool,
 }
 
 fn temperature(raw: u8) -> Option<f64> {
@@ -91,26 +174,146 @@ fn two_steps(option: Option<u8>) -> bool {
     matches!(option, Some(1 | 3 | 5))
 }
 
+fn map_slot(id: u32) -> Option<(usize, bool)> {
+    match id {
+        0x0E03_8001 | 0x380 => Some((0, id <= 0x7FF)),
+        0x0E03_8201 | 0x382 => Some((1, id <= 0x7FF)),
+        0x0E03_8301 | 0x383 => Some((2, id <= 0x7FF)),
+        0x0E03_8401 | 0x384 => Some((3, id <= 0x7FF)),
+        0x496 => Some((4, true)),
+        0x475 => Some((5, true)),
+        0x414 => Some((6, true)),
+        0x418 => Some((7, true)),
+        0x226 | 0x0882_2501 => Some((8, id <= 0x7FF)),
+        0x2FC | 0x0BC2_FA02 => Some((9, id == 0x2FC)),
+        0x0C83_2001 => Some((10, false)),
+        0x25C | 0x0942_5A02 => Some((11, id == 0x25C)),
+        0x2B7 | 0x0AC2_B502 => Some((12, id <= 0x7FF)),
+        0x227 | 0x0882_2502 => Some((13, id <= 0x7FF)),
+        0x338 | 0x0CC3_3503 => Some((14, id <= 0x7FF)),
+        0x326 | 0x0C83_2501 | 0x0EC3_B501 | 0x0EC3_B502 => Some((15, id <= 0x7FF)),
+        0x55D if is_2d() => Some((16, true)),
+        0x56A if is_2d() => Some((17, true)),
+        0x5AE if is_2d() => Some((18, true)),
+        _ => None,
+    }
+}
+
+fn min_len(slot: usize, id: u32) -> usize {
+    match slot {
+        0..=3 => 8,
+        4 | 5 => 1,
+        6 => 8,
+        7 => 2,
+        8 => 4,
+        9 | 10 => 8,
+        11 => if id == 0x25C { 6 } else { 1 },
+        12 => 2,
+        13 => 4,
+        14 => 5,
+        15 => if matches!(id, 0x0EC3_B501 | 0x0EC3_B502) { 4 } else { 5 },
+        16 => 7,
+        17 => 8,
+        18 => 2,
+        _ => 8,
+    }
+}
+
 impl Frames {
-    /// true when the frame is one of ours and changed
-    pub fn take(&mut self, id: u32, data: &[u8]) -> bool {
-        let Some(n) = IDS.iter().position(|i| *i == id) else {
+    /// true when the frame is one of ours and changed a decoded field
+    pub fn take(&mut self, raw_id: u32, data: &[u8]) -> bool {
+        if raw_id & 0x6000_0000 != 0 {
+            return false;
+        }
+        let id = raw_id & 0x1FFF_FFFF;
+        let Some((n, is_11bit)) = map_slot(id) else {
             return false;
         };
-        let mut d = [0u8; 8];
         let len = data.len().min(8);
-        // a shortened frame would read as zeros
-        if len < if n < 4 || n == 6 { 8 } else { 1 } {
+        if len < min_len(n, id) {
             return false;
         }
+        let mut d = [0u8; 8];
         d[..len].copy_from_slice(&data[..len]);
-        if n < 4 {
-            d[..3].fill(0);
+
+        // Normalize each slot to ONLY the bits we decode so high-rate CAN counters/voltages
+        // in unrelated bytes never cause spurious wakeups or log/tmpfs churn.
+        match n {
+            0..=3 => {
+                d[..3].fill(0);
+            }
+            4 | 5 => {
+                d = [d[0] & 0x7F, 0, 0, 0, 0, 0, 0, 0];
+            }
+            6 => {
+                d = [0, 0, 0, 0, 0, 0, 0, d[7] & 0x03];
+            }
+            7 => {
+                d = [0, d[1] & 0x04, 0, 0, 0, 0, 0, 0];
+            }
+            8 => {
+                let d4 = if len >= 6 { d[4] } else { 0 };
+                let d5 = if len >= 6 { d[5] & 0x33 } else { 0 };
+                d = [0, 0, 0, d[3], d4, d5, 0, 0];
+            }
+            9 => {
+                let temp = if is_11bit { d[2] } else { 0 };
+                d = [u8::from(is_11bit), 0, temp, 0, 0, 0, 0, d[7]];
+            }
+            10 => {
+                d = [0, 0, 0, 0, d[4] & 0x04, 0, 0, d[7]];
+            }
+            11 => {
+                let (e0, e1) = if is_11bit && len >= 6 { (d[4], d[5]) } else { (0, 0) };
+                d = [d[0] & 0x30, u8::from(is_11bit), 0, 0, e0, e1, 0, 0];
+            }
+            12 => {
+                d = [d[0], d[1] & 0x07, 0, 0, 0, 0, 0, 0];
+            }
+            13 => {
+                d = [0, d[1], d[2], d[3], 0, 0, 0, 0];
+            }
+            14 => {
+                d = [0, 0, 0, 0, d[4], 0, 0, 0];
+            }
+            15 => {
+                // Canonicalize AC/charging flag into d[0]: 0 = not charging, 1 = charging
+                let prev = self.raw[15].map(|p| p[0]).unwrap_or(0);
+                let chg = match id {
+                    0x0EC3_B501 => u8::from((d[3] & 0x20) != 0),
+                    0x0EC3_B502 => {
+                        if (1..=0xFD).contains(&d[3]) {
+                            1
+                        } else {
+                            prev
+                        }
+                    }
+                    _ => {
+                        let c = d[4] & 0x03;
+                        let ac = (d[3] >> 2) & 0x03;
+                        if c == 1 || ac == 1 {
+                            1
+                        } else if c == 0 && ac == 0 {
+                            0
+                        } else {
+                            prev
+                        }
+                    }
+                };
+                d = [chg, 0, 0, 0, 0, 0, 0, 0];
+            }
+            16 => {
+                d = [0, 0, 0, 0, 0, 0, d[6], 0];
+            }
+            17 => {
+                d = [0, 0, 0, 0, 0, d[5] & 0x40, d[6] & 0x03, d[7]];
+            }
+            18 => {
+                d = [0, d[1] & 0x20, 0, 0, 0, 0, 0, 0];
+            }
+            _ => {}
         }
-        // the rest of this frame is not ours and may change all the time
-        if n == 6 {
-            d = [0, 0, 0, 0, 0, 0, 0, d[7] & 3];
-        }
+
         if self.raw[n] == Some(d) {
             return false;
         }
@@ -121,6 +324,10 @@ impl Frames {
             if d[3] != 0 {
                 self.shown = Some(d);
             }
+        } else if n == 9 {
+            self.slot9_has_temp = d[0] != 0;
+        } else if n == 11 {
+            self.slot11_has_wh = d[1] != 0;
         }
         true
     }
@@ -133,14 +340,23 @@ impl Frames {
         self.field(1, 3, 0, 4)
     }
 
-    /// the climate is on when it shows a temperature or blows; None: neither frame seen yet
+    /// the climate is on when 0x383/0E038301 says run=1, or (when 0x383 has not said off=2)
+    /// when it shows a temperature or blows; None: no climate frame seen yet
     fn on(&self) -> Option<bool> {
         let shown = self.field(0, 3, 0, 8);
+        let run = self.field(2, 4, 0, 2);
         let blower = self.field(3, 3, 0, 4);
-        if shown.is_none() && blower.is_none() {
+        if shown.is_none() && blower.is_none() && !matches!(run, Some(1 | 2)) {
             return None;
         }
-        Some(shown.is_some_and(|t| t != 0 && t != 255) || blower.is_some_and(|b| b > 0))
+        if blower.is_some_and(|b| b > 0) {
+            return Some(true);
+        }
+        match run {
+            Some(1) => Some(true),
+            Some(2) => Some(false),
+            _ => Some(shown.is_some_and(|t| t != 0 && t != 255)),
+        }
     }
 
     /// SeatOptSta, driver and passenger; None for a seat not heard, and for all as long as the climate frames
@@ -150,6 +366,200 @@ impl Frames {
             return [None, None];
         }
         [4, 5].map(|n| self.field(n, 0, 0, 3).filter(|o| *o != UNKNOWN))
+    }
+
+    pub fn has_climate_frames(&self) -> bool {
+        self.raw[1].is_some() && self.raw[2].is_some()
+    }
+
+    pub fn wheel_heat(&self) -> Option<bool> {
+        if !self.has_climate_frames() {
+            return None;
+        }
+        self.raw[7].map(|d| (d[1] & 0x04) != 0)
+    }
+
+    pub fn outside_c(&self) -> Option<i32> {
+        let raw = self.raw[8]?[3];
+        (raw <= 140).then(|| i32::from(raw) - 40)
+    }
+
+    pub fn soc_pct(&self) -> Option<f64> {
+        if let Some(d) = self.raw[9]
+            && (1..=200).contains(&d[7])
+        {
+            return Some(f64::from(d[7]) * 0.5);
+        }
+        if let Some(d) = self.raw[10]
+            && (1..=200).contains(&d[7])
+        {
+            return Some(f64::from(d[7]) * 0.5);
+        }
+        if let Some(d) = self.raw[16]
+            && (1..=200).contains(&d[6])
+        {
+            return Some(f64::from(d[6]) * 0.5);
+        }
+        None
+    }
+
+    pub fn battery_c(&self) -> Option<i32> {
+        if !self.slot9_has_temp {
+            return None;
+        }
+        let d = self.raw[9]?;
+        if d[7] == 0 || d[7] > 200 {
+            return None;
+        }
+        let c = i32::from(d[2] as i8);
+        (-40..=85).contains(&c).then_some(c)
+    }
+
+    pub fn energy_wh(&self) -> Option<u32> {
+        if !self.slot11_has_wh {
+            return None;
+        }
+        let d = self.raw[11]?;
+        let units = u16::from_le_bytes([d[4], d[5]]);
+        (units != 0 && units != 0xFFFF).then(|| u32::from(units) * 2)
+    }
+
+    fn clu_imperial(&self) -> bool {
+        self.raw[8].is_some_and(|d| ((d[5] >> 4) & 0x03) == 2)
+    }
+
+    pub fn range_km(&self) -> Option<u16> {
+        let imp = self.clu_imperial();
+        let to_km = |raw: u16| -> u16 {
+            if imp {
+                ((u32::from(raw) * 1609 + 500) / 1000) as u16
+            } else {
+                raw
+            }
+        };
+        if let Some(d) = self.raw[12] {
+            let raw = u16::from(d[0]) | (u16::from(d[1] & 0x07) << 8);
+            if (1..=2046).contains(&raw) {
+                return Some(to_km(raw));
+            }
+        }
+        if let Some(d) = self.raw[8] {
+            let clu = u16::from_le_bytes([d[4], d[5] & 0x03]);
+            if (1..=1022).contains(&clu) {
+                return Some(to_km(clu));
+            }
+        }
+        if let Some(d) = self.raw[17] {
+            let raw = (u16::from(d[6] & 0x03) << 8) | u16::from(d[7]);
+            if (1..=1022).contains(&raw) {
+                return Some(raw);
+            }
+        }
+        self.energy_wh().map(|wh| (f64::from(wh) / WH_PER_KM).round() as u16)
+    }
+
+    pub fn odometer_km(&self) -> Option<f64> {
+        let d = self.raw[13]?;
+        let tenths = u32::from_le_bytes([d[1], d[2], d[3], 0]);
+        (tenths != 0 && tenths != 0xFF_FFFF).then(|| f64::from(tenths) / 10.0)
+    }
+
+    pub fn aux_soc(&self) -> Option<u8> {
+        let p = self.raw[14]?[4];
+        (1..=100).contains(&p).then_some(p)
+    }
+
+    pub fn charging(&self) -> Option<bool> {
+        let bms = self.raw[10].map(|d| (d[4] & 0x04) != 0);
+        // On 29-bit CAN-FD (!slot11_has_wh), 0x0942_5A02 bits 5:4 can be 1 while unplugged;
+        // only use slot 11's DC flag on 11-bit 0x25C or when 0x0C83_2001 has not reported idle.
+        let dc = if self.slot11_has_wh || bms != Some(false) {
+            self.raw[11].and_then(|d| {
+                let v = (d[0] >> 4) & 0x03;
+                (v <= 1).then_some(v == 1)
+            })
+        } else {
+            None
+        };
+        let ac = self.raw[15].map(|d| d[0] != 0);
+        let chg_2d = self.raw[18].map(|d| (d[1] & 0x20) != 0);
+        let dc_2d = self.raw[17].map(|d| (d[5] & 0x40) != 0);
+        if bms == Some(true) || dc == Some(true) || ac == Some(true) || chg_2d == Some(true) || dc_2d == Some(true) {
+            Some(true)
+        } else if bms == Some(false) || ac == Some(false) || chg_2d == Some(false) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Values for `VehicleState::set_gauges` (EV SoC stands in for `fuelPct` when `Engines.electric = true`).
+    pub fn gauges(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        if let Some(soc) = self.soc_pct() {
+            m.insert("fuelPct".into(), json!(soc.floor()));
+        }
+        if let Some(km) = self.range_km() {
+            m.insert("rangeKm".into(), json!(km));
+        }
+        if let Some(km) = self.odometer_km() {
+            m.insert("odometerKm".into(), json!(km.floor()));
+        }
+        if let Some(chg) = self.charging() {
+            m.insert("charging".into(), json!(chg));
+        }
+        m
+    }
+
+    /// Formatted text lines `(row_id, value)` for CarPlay's Car Page (`SettingRow` / `RowKind::Line`).
+    pub fn car_lines(&self) -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        if let Some(soc) = self.soc_pct() {
+            let pct = soc.floor() as u32;
+            let text = if self.charging() == Some(true) {
+                format!("{pct} % · charging")
+            } else {
+                format!("{pct} %")
+            };
+            v.push(("battery", text));
+        }
+        if let Some(km) = self.range_km() {
+            v.push(("range", format!("{km} km")));
+        }
+        if let Some(c) = self.battery_c() {
+            v.push(("battery_temp", format!("{c} °C")));
+        }
+        if let Some(c) = self.outside_c() {
+            v.push(("outside", format!("{c} °C")));
+        }
+        if let Some(p) = self.aux_soc() {
+            v.push(("aux", format!("{p} %")));
+        }
+        if let Some(km) = self.odometer_km() {
+            v.push(("odometer", format!("{:.0} km", km.floor())));
+        }
+        if self.has_climate_frames() {
+            let seat_desc = |n: usize| -> Option<String> {
+                let state = self.field(n, 0, 3, 4)?;
+                let two = two_steps(self.field(n, 0, 0, 3));
+                match state {
+                    2 => Some("off".into()),
+                    s @ 6..=8 if two => Some(format!("heating {}", if s == 6 { 1 } else { 2 })),
+                    s @ 3..=5 if two => Some(format!("ventilation {}", if s == 3 { 1 } else { 2 })),
+                    s @ 6..=8 => Some(format!("heating {}", s - 5)),
+                    s @ 3..=5 => Some(format!("ventilation {}", s - 2)),
+                    _ => None,
+                }
+            };
+            match (seat_desc(4), seat_desc(5)) {
+                (None, None) => {}
+                (d, p) => v.push((
+                    "seats",
+                    format!("{} · {}", d.as_deref().unwrap_or("-"), p.as_deref().unwrap_or("-")),
+                )),
+            }
+        }
+        v
     }
 
     /// the values for VehicleState::set_climate; only what the car said
@@ -165,24 +575,32 @@ impl Frames {
         put("on", Some(json!(on.unwrap_or(false))));
         // the car has no MAX A/C of its own: it is the panel's lowest
         // temperature (17 C on the IONIQ 6, no LO), A/C and the last blower step together
-        let max = self.driver.is_some_and(|t| t <= 17.0) && self.field(1, 6, 0, 2) == Some(1) && self.field(3, 3, 0, 4) == Some(BLOWER_MAX);
+        let max = self.driver.is_some_and(|t| t <= 17.0)
+            && self.field(1, 6, 0, 2) == Some(1)
+            && self.field(3, 3, 0, 4) == Some(BLOWER_MAX);
         put("maxAc", Some(json!(max && on == Some(true))));
         put("driverTargetC", self.driver.map(|t| json!(t)));
         put("passengerTargetC", self.passenger.map(|t| json!(t)));
         put("zonesSynced", self.field(2, 3, 4, 2).map(|v| json!(v == 1)));
-        put("fanLevel", self.field(3, 3, 0, 4).map(|b| match b {
-            0 => json!(0),
-            b => json!((b - 1).max(1)),
-        }));
+        put(
+            "fanLevel",
+            self.field(3, 3, 0, 4).map(|b| match b {
+                0 => json!(0),
+                b => json!((b - 1).max(1)),
+            }),
+        );
         let auto = self.field(1, 5, 2, 2).map(|v| v == 1);
         put("auto", auto.map(|v| json!(v)));
         put("fanAuto", auto.map(|v| json!(v)));
         put("ac", self.field(1, 6, 0, 2).map(|v| json!(v == 1)));
-        put("recirculation", match self.field(1, 6, 2, 2) {
-            Some(1) => Some(json!(true)),
-            Some(2) => Some(json!(false)),
-            _ => None,
-        });
+        put(
+            "recirculation",
+            match self.field(1, 6, 2, 2) {
+                Some(1) => Some(json!(true)),
+                Some(2) => Some(json!(false)),
+                _ => None,
+            },
+        );
         if let Some(mode) = self.field(1, 3, 0, 4) {
             // two buttons in CarPlay, one function in the car
             put("maxDefrost", Some(json!(mode == 5)));
@@ -202,34 +620,73 @@ impl Frames {
                 put("ventLower", Some(json!(low)));
             }
         }
-        put("rearWindowHeating", match self.field(6, 7, 0, 2) {
-            Some(s @ 0..=1) => Some(json!(s)),
-            _ => None,
-        });
-        for (n, key) in [(4, "driverSeatHeating"), (5, "passengerSeatHeating")] {
-            put(key, match self.field(n, 0, 3, 4) {
-                Some(2) => Some(json!(0)),
-                // a two-step seat only knows high and low (the stock screen's button goes 8, 6, off)
-                Some(s @ 6..=8) if two_steps(self.field(n, 0, 0, 3)) => Some(json!(if s == 6 { 1 } else { 2 })),
-                Some(s @ 3..=5) if two_steps(self.field(n, 0, 0, 3)) => Some(json!(if s == 3 { -1 } else { -2 })),
-                Some(s @ 6..=8) => Some(json!(s - 5)),
-                Some(s @ 3..=5) => Some(json!(2 - i32::from(s))),
+        put(
+            "rearWindowHeating",
+            match self.field(6, 7, 0, 2) {
+                Some(s @ 0..=1) => Some(json!(s)),
                 _ => None,
-            });
+            },
+        );
+        for (n, key) in [(4, "driverSeatHeating"), (5, "passengerSeatHeating")] {
+            put(
+                key,
+                match self.field(n, 0, 3, 4) {
+                    Some(2) => Some(json!(0)),
+                    // a two-step seat only knows high and low (the stock screen's button goes 8, 6, off)
+                    Some(s @ 6..=8) if two_steps(self.field(n, 0, 0, 3)) => {
+                        Some(json!(if s == 6 { 1 } else { 2 }))
+                    }
+                    Some(s @ 3..=5) if two_steps(self.field(n, 0, 0, 3)) => {
+                        Some(json!(if s == 3 { -1 } else { -2 }))
+                    }
+                    Some(s @ 6..=8) => Some(json!(s - 5)),
+                    Some(s @ 3..=5) => Some(json!(2 - i32::from(s))),
+                    _ => None,
+                },
+            );
         }
         c
+    }
+
+    fn slot_dump_id(&self, n: usize) -> u32 {
+        match n {
+            // Preserve 29-bit vs 11-bit origin for slots 9 and 11 on reload
+            9 if !self.slot9_has_temp => 0x0BC2_FA02,
+            11 if !self.slot11_has_wh => 0x0942_5A02,
+            _ => IDS[n],
+        }
     }
 
     /// one "ID#hex" per frame seen: the log line, and the copy in /run that survives a restart
     pub fn dump(&self) -> String {
         let hex = |d: &[u8; 8]| d.iter().map(|b| format!("{b:02X}")).collect::<String>();
         let blanked = self.shown.filter(|_| self.shown != self.raw[0]);
-        // loaded in this order, the blank frame comes last
-        std::iter::once((&IDS[0], &blanked))
-            .chain(IDS.iter().zip(&self.raw))
-            .filter_map(|(id, d)| Some(format!("{id:X}#{}", hex(d.as_ref()?))))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut parts = Vec::new();
+        if let Some(d) = &blanked {
+            parts.push(format!("{:X}#{}", IDS[0], hex(d)));
+        }
+        for (n, opt) in self.raw.iter().enumerate() {
+            if let Some(d) = opt {
+                parts.push(format!("{:X}#{}", self.slot_dump_id(n), hex(d)));
+            }
+        }
+        parts.join(" ")
+    }
+
+    /// Only the quiet / event-driven frames persisted across reboots (`/rw_data/om/iap2/vs_kept`).
+    pub fn dump_kept(&self) -> String {
+        let hex = |d: &[u8; 8]| d.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        let blanked = self.shown.filter(|_| self.shown != self.raw[0]);
+        let mut parts = Vec::new();
+        if let Some(d) = &blanked {
+            parts.push(format!("{:X}#{}", IDS[0], hex(d)));
+        }
+        for &n in &KEPT_SLOTS {
+            if let Some(d) = &self.raw[n] {
+                parts.push(format!("{:X}#{}", self.slot_dump_id(n), hex(d)));
+            }
+        }
+        parts.join(" ")
     }
 
     pub fn load(&mut self, text: &str) {
@@ -251,7 +708,7 @@ pub fn parse(frame: &str) -> Option<(u32, Vec<u8>)> {
 
 #[cfg(target_os = "linux")]
 pub mod socket {
-    use super::IDS;
+    use super::{FILTER_EXTRA_2D, FILTER_IDS, is_2d};
     use std::io;
 
     const EFF: u32 = 0x8000_0000;
@@ -265,24 +722,50 @@ pub mod socket {
 
     impl Listener {
         pub fn open() -> io::Result<Self> {
-            let check = |rc: libc::c_int| if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) };
+            let check = |rc: libc::c_int| {
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(rc)
+                }
+            };
             unsafe {
                 let s = Listener(check(libc::socket(
                     libc::AF_CAN,
                     libc::SOCK_RAW | libc::SOCK_CLOEXEC,
                     libc::CAN_RAW,
                 ))?);
-                let filters = IDS.map(|id| {
-                    let eff = if id > 0x7FF { EFF } else { 0 };
-                    let mask = if id > 0x7FF { 0x1FFF_FFFF } else { 0x7FF };
-                    libc::can_filter { can_id: id | eff, can_mask: mask | EFF | RTR }
-                });
+                let mut filters: Vec<libc::can_filter> = FILTER_IDS
+                    .iter()
+                    .filter(|&&id| is_2d() || !matches!(id, 0x55D | 0x56A))
+                    .map(|&id| {
+                        // Physical Gen5W_L micom SPI can0 tags some 11-bit frames with CAN_EFF_FLAG:
+                        // mask all 29 ID bits (0x1FFF_FFFF) + RTR, requiring EFF only on >11-bit IDs.
+                        if id > 0x7FF {
+                            libc::can_filter {
+                                can_id: id | EFF,
+                                can_mask: 0x1FFF_FFFF | EFF | RTR,
+                            }
+                        } else {
+                            libc::can_filter {
+                                can_id: id,
+                                can_mask: 0x1FFF_FFFF | RTR,
+                            }
+                        }
+                    })
+                    .collect();
+                if is_2d() {
+                    filters.push(libc::can_filter {
+                        can_id: FILTER_EXTRA_2D,
+                        can_mask: 0x1FFF_FFFF | RTR,
+                    });
+                }
                 check(libc::setsockopt(
                     s.0,
                     libc::SOL_CAN_RAW,
                     libc::CAN_RAW_FILTER,
                     filters.as_ptr().cast(),
-                    size_of_val(&filters) as libc::socklen_t,
+                    (filters.len() * size_of::<libc::can_filter>()) as libc::socklen_t,
                 ))?;
                 let mut a: libc::sockaddr_can = std::mem::zeroed();
                 a.can_family = libc::AF_CAN as _;
@@ -304,7 +787,9 @@ pub mod socket {
                 if n < 0 {
                     let e = io::Error::last_os_error();
                     // an interface going down is no reason to lose the socket
-                    if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(libc::ENETDOWN) {
+                    if e.kind() == io::ErrorKind::Interrupted
+                        || e.raw_os_error() == Some(libc::ENETDOWN)
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         continue;
                     }
@@ -356,6 +841,26 @@ mod tests {
         assert_eq!(c["ventsAuto"], json!(true));
     }
 
+    // IONIQ 5 11-bit climate frames (0x380..0x384), including 0x383 d4=2 explicit climate-off without blanking 0x380
+    #[test]
+    fn standard_11bit_climate_ids_and_383_off_bit() {
+        let mut f = frames("380#0000001010121201 382#0000000200040900 383#0000001001000000 384#0000000300000000");
+        let c = f.climate();
+        assert_eq!(c["on"], json!(true));
+        assert_eq!(c["driverTargetC"], json!(22.0));
+        assert_eq!(c["passengerTargetC"], json!(23.0));
+        assert_eq!(c["fanLevel"], json!(2));
+        assert_eq!(c["ac"], json!(true));
+        assert_eq!(c["recirculation"], json!(false));
+        // Climate turned off on IONIQ 5: 0x383 d4=2 and 0x384 blower=0, 0x380 not repeated
+        assert!(f.take(0x383, &[0, 0, 0, 0x10, 0x02, 0, 0, 0]));
+        assert!(f.take(0x384, &[0, 0, 0, 0x00, 0, 0, 0, 0]));
+        let off = f.climate();
+        assert_eq!(off["on"], json!(false));
+        assert_eq!(off["driverTargetC"], json!(22.0));
+        assert_eq!(off["passengerTargetC"], json!(23.0));
+    }
+
     // the capture of 2026-12-21: climate switched off, frames as received on can1 (CRC included)
     #[test]
     fn switched_off_keeps_the_temperature() {
@@ -396,9 +901,10 @@ mod tests {
     }
 
     #[test]
-    fn dump_loads_back() {
-        let f = frames("E038001#0000001112131401 496#4600000000000000");
+    fn dump_and_kept_load_back() {
+        let f = frames("E038001#0000001112131401 496#4600000000000000 418#0004000100000000");
         assert_eq!(frames(&f.dump()), f);
+        assert_eq!(frames(&f.dump_kept()), f);
         let off = frames("E038001#0000001112131401 E038001#0000000000000001 E038401#0000000000000001");
         assert_eq!(frames(&off.dump()), off);
         assert_eq!(frames(&off.dump()).climate()["driverTargetC"], json!(22.5));
@@ -418,9 +924,59 @@ mod tests {
         assert_eq!(frames(&format!("{climate} 496#16 475#12")).seat_options(), [Some(6), Some(2)]);
         assert_eq!(frames("496#16 475#12").seat_options(), [None, None]);
         assert_eq!(frames(&format!("{climate} 496#17")).seat_options(), [None, None]);
-        for (raw, level) in [("45", 2), ("35", 1), ("15", 0), ("2D", -2), ("1D", -1)] {
-            assert_eq!(frames(&format!("496#{raw}")).climate()["driverSeatHeating"], json!(level), "{raw}");
-        }
-        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(seat_steps), [(0, 0), (2, 0), (3, 0), (0, 2), (0, 3), (2, 2), (3, 3), (3, 0)]);
+        let c = frames(&format!("{climate} 496#45 475#35")).climate();
+        assert_eq!(c["driverSeatHeating"], json!(2));
+        assert_eq!(c["passengerSeatHeating"], json!(1));
+    }
+
+    #[test]
+    fn telemetry_11bit_and_29bit_gauges_and_lines() {
+        // 11-bit IONIQ 5 telemetry
+        let f5 = frames(
+            "382#0000000100040900 383#0000001001000000 418#00040001 496#3E 475#1E \
+             226#0000002E0010 2FC#000015000000009C 2B7#E800 227#001C9D08 338#0000000055",
+        );
+        assert_eq!(f5.wheel_heat(), Some(true));
+        assert_eq!(f5.outside_c(), Some(6));
+        assert_eq!(f5.soc_pct(), Some(78.0));
+        assert_eq!(f5.battery_c(), Some(21));
+        assert_eq!(f5.range_km(), Some(232));
+        assert_eq!(f5.odometer_km(), Some(56450.8));
+        assert_eq!(f5.aux_soc(), Some(85));
+        let g5 = f5.gauges();
+        assert_eq!(g5["fuelPct"], json!(78.0));
+        assert_eq!(g5["rangeKm"], json!(232));
+        assert_eq!(g5["odometerKm"], json!(56450.0));
+        let lines5: Map<String, Value> = f5.car_lines().into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines5["battery"], json!("78 %"));
+        assert_eq!(lines5["range"], json!("232 km"));
+        assert_eq!(lines5["battery_temp"], json!("21 °C"));
+        assert_eq!(lines5["outside"], json!("6 °C"));
+        assert_eq!(lines5["aux"], json!("85 %"));
+        assert_eq!(lines5["odometer"], json!("56450 km"));
+        assert_eq!(lines5["seats"], json!("heating 2 · ventilation 1"));
+
+        // 29-bit IONIQ 6 telemetry (from real 2026-12-21 AC-charging capture)
+        let mut f6 = frames(
+            "E038201#0000000000000800 E038301#0000000002000000 \
+             0C832001#2CDF6D400400011F 0EC3B501#1804882A0000003C \
+             0AC2B502#4100210000040000 08822501#9F5AEE2F41D05241 \
+             08822502#061C9D0800F3FF07 0CC33503#727C010C55641A00",
+        );
+        assert_eq!(f6.soc_pct(), Some(15.5));
+        assert_eq!(f6.charging(), Some(true));
+        assert_eq!(f6.range_km(), Some(65));
+        assert_eq!(f6.outside_c(), Some(7));
+        assert_eq!(f6.odometer_km(), Some(56450.8));
+        assert_eq!(f6.aux_soc(), Some(85));
+        assert_eq!(f6.battery_c(), None); // 29-bit 0C832001 does not carry 0x2FC d2 temp
+        // Unrelated E2E CRC changes on 0C832001 do NOT trigger spurious change notifications
+        assert!(!f6.take(0x0C83_2001, &[0x99, 0x11, 0x22, 0x40, 0x04, 0x00, 0x01, 0x1F]));
+        let lines6: Map<String, Value> = f6.car_lines().into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines6["battery"], json!("15 % · charging"));
+        assert_eq!(lines6["range"], json!("65 km"));
+        assert_eq!(lines6["outside"], json!("7 °C"));
+        assert_eq!(lines6["aux"], json!("85 %"));
+        assert_eq!(lines6["odometer"], json!("56450 km"));
     }
 }

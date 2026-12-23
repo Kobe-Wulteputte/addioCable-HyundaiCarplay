@@ -36,6 +36,9 @@
 #   set-display    install custom iap2_display.conf -> reboot
 #   clear-display  remove display.conf/display_stock (restore panel default) -> reboot
 #   display-stock  opt into framework 243x91 default on 12.3" panels -> reboot
+#   corners-on     live: ask the phone for a square CarPlay picture, no black rounded corners (cornerMasks)
+#   corners-viewarea / corners-mask  live: the same plus a view area / plus the phone's mask feature
+#   corners-off    live: back to the phone's own rounded corners (default)
 #   probe-wifi     read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
 #   reboot         reboot the head unit cleanly (no pinhole)
 
@@ -226,7 +229,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off sniff-on sniff-off vs-on vs-off vs-classic vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -371,6 +374,7 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 			echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
 			echo "-- boot time --"; uptime 2>&1; cat /proc/uptime 2>&1; dmesg 2>/dev/null | grep -iE 'watchdog|soft lockup|oom|killed process|reboot' | tail -10
 			echo "== display override =="; ls -l /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock 2>&1; cat /rw_data/om/iap2/display.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.display 2>&1
+			echo "== display corners =="; cat /rw_data/om/iap2/corners.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.corners 2>&1; grep -a 'corners:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
 			echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
 			echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
 			echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
@@ -443,7 +447,12 @@ VSB=/rw_data/om/iap2/iap2_bridge.sh
 if { [ -f "$usb_root/dock-bottom" ] || [ -f "$usb_root/dock-default" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/dock-default" ]; then
-		rm -f /rw_data/om/iap2/dock.conf /run/iap2bt/cpaac.dock
+		if [ -f /rw_data/om/iap2/vs_listen ] || [ -f "$usb_root/vs-on" ]; then
+			echo stock > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
+		else
+			rm -f /rw_data/om/iap2/dock.conf
+		fi
+		rm -f /run/iap2bt/cpaac.dock
 		log "dock-default: stock CarPlay dock (from the next phone connection + next boots)"
 	else
 		echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
@@ -463,7 +472,7 @@ set_cmd() {
 	[ -n "$_c" ] || return 1
 	mkdir -p /rw_data/om/iap2
 	if [ "$_c" = off ]; then
-		rm -f /rw_data/om/iap2/vs_cmd /run/iap2bt/vs-cmd /tmp/CANService
+		rm -f /rw_data/om/iap2/vs_cmd /run/iap2bt/vs-cmd
 		log "cmd-off: nothing goes to the car any more (at once + next boots)"
 	else
 		echo "$_c" > /rw_data/om/iap2/vs_cmd; open_smack /rw_data/om/iap2/vs_cmd
@@ -474,28 +483,55 @@ set_cmd() {
 }
 if ! has_marker deploy && ! has_marker deploy-all && set_cmd; then
 	[ "$_c" != off ] && [ -f "$VSB" ] && sh "$VSB" vs-start
+	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-ultra" ] || exit 0
+fi
+if { [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-ultra" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
+	mkdir -p /rw_data/om/iap2
+	if [ -f "$usb_root/vs-classic" ]; then
+		: > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic
+		rm -f /run/iap2bt/cpaac.ultra
+		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
+		log "vs-classic: Classic Dock-Only Climate mode set (Ultra theme off)"
+	else
+		rm -f /rw_data/om/iap2/vs_classic
+		if [ -f /rw_data/om/iap2/vs_listen ] && [ -d /run/iap2bt ]; then
+			: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
+		fi
+		log "vs-ultra: Full CarPlay Ultra theme mode restored (Climate & Vehicle apps)"
+	fi
+	for m in vs-classic vs-ultra; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
+	[ -f /rw_data/om/iap2/vs_listen ] && [ -f "$VSB" ] && sh "$VSB" vs-start
 	[ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ] || exit 0
 fi
 if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/vs-off" ]; then
-		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi
-		[ -f /run/iap2bt/cpaac.ids ] && sed -i 's/,vehicleStateProtocol//' /run/iap2bt/cpaac.ids
+		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi /run/iap2bt/cpaac.ultra
+		[ ! -f /rw_data/om/iap2/dock.conf ] && rm -f /run/iap2bt/cpaac.dock
+		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,vehicleStateProtocol//g' -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
 		[ -f "$VSB" ] && sh "$VSB" vs-stop
 		log "vs-off: vehicle state off (live + next boots)"
-	elif [ ! -s /rw_data/om/iap2/vspi.bplist ]; then
+	elif [ ! -s /rw_data/om/iap2/vspi.bplist ] && [ ! -x /rw_data/om/iap2/iap2vs ]; then
 		log "vs-on: /rw_data/om/iap2/vspi.bplist missing (deploy a bundle that has it) - nothing changed"
 	else
 		: > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen
 		if [ -d /run/iap2bt ]; then
-			cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
+			if [ -f /rw_data/om/iap2/vs_classic ]; then
+				rm -f /run/iap2bt/cpaac.ultra
+			else
+				: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
+			fi
+			[ ! -s /run/iap2bt/cpaac.vspi ] && [ -s /rw_data/om/iap2/vspi.bplist ] && cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
+			if [ ! -s /rw_data/om/iap2/dock.conf ]; then
+				echo 1 > /run/iap2bt/cpaac.dock && open_smack /run/iap2bt/cpaac.dock
+			fi
 			if [ -f /run/iap2bt/cpaac.ids ] && grep -q '^enabledFeatures=..*' /run/iap2bt/cpaac.ids && \
 			   ! grep -q 'vehicleStateProtocol' /run/iap2bt/cpaac.ids; then
 				sed -i 's/^\(enabledFeatures=..*\)$/\1,vehicleStateProtocol/' /run/iap2bt/cpaac.ids
 			fi
 		fi
 		[ -f "$VSB" ] && sh "$VSB" vs-start
-		log "vs-on: vehicle state on, the car's climate read only (live from the next phone connection + next boots)"
+		log "vs-on: CarPlay Ultra vehicle state on (Climate & Vehicle apps + volume + notices; bottom dock auto-enabled)"
 	fi
 	for m in vs-on vs-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
@@ -543,6 +579,30 @@ if [ -f "$usb_root/alertpcm-on" ] || [ -f "$usb_root/alertpcm-off" ]; then
 	fi
 	for m in alertpcm-on alertpcm-off; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
+fi
+
+# CarPlay's rounded display corners (docs/CORNERS.md). Live and persistent: the shim reads
+# /run/iap2bt/cpaac.corners at every /info and session SETUP, so it applies at the next CarPlay
+# connection. corners-off wins over the others; corners-mask over corners-viewarea over corners-on.
+if has_marker corners-on || has_marker corners-viewarea || has_marker corners-mask || has_marker corners-off; then
+	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	if has_marker corners-off; then
+		rm -f /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
+		log "corners-off: removed (run + persistent) - the phone draws its own rounded corners again; reconnect CarPlay"
+	else
+		CV="masks=1"
+		has_marker corners-viewarea && CV="masks=1 viewarea=1"
+		has_marker corners-mask && CV="masks=1 viewarea=1 feature=1"
+		# shellcheck disable=SC2086
+		printf '%s\n' $CV > /rw_data/om/iap2/corners.conf
+		cp /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
+		open_smack /rw_data/om/iap2/corners.conf
+		open_smack /run/iap2bt/cpaac.corners
+		log "corners: $CV written live (run + persistent) - reconnect CarPlay to apply"
+	fi
+	for m in corners-on corners-viewarea corners-mask corners-off; do consume_marker "$m"; done
+	# with a deploy on the same stick the setting is in place for the first boot; carry on to it
+	if has_marker deploy || has_marker deploy-all; then log "corners: a deploy is pending - continuing"; else exit 0; fi
 fi
 
 if [ -f "$usb_root/altopus48-on" ] || [ -f "$usb_root/altopus48-off" ]; then
@@ -710,7 +770,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 			log "deployed collect_logs.sh (from scripts/)"
 		fi
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev vspi.bplist; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf corners.conf nohudshim ht40 vht80 no_vht alertpcm altopus48 no_aa_ev vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -729,11 +789,16 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if has_marker ht40-off; then rm -f /rw_data/om/iap2/ht40; consume_marker ht40-off; log "ht40-off with deploy"; fi
 	if has_marker vht80-on; then rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80; consume_marker vht80-on; log "vht80-on with deploy (5 GHz 80 MHz ch 149/80)"; fi
 	if has_marker vht80-off; then rm -f /rw_data/om/iap2/vht80; consume_marker vht80-off; log "vht80-off with deploy"; fi
-	if [ -f "$usb_root/vs-on" ]; then : > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-on" "$usb_root/vs-on.done"; log "vs-on with deploy (vehicle state, read only)"; fi
+	if [ -f "$usb_root/vs-classic" ]; then : > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-classic" "$usb_root/vs-classic.done"; log "vs-classic with deploy (Classic Dock-Only Climate)"; fi
+	if [ -f "$usb_root/vs-ultra" ]; then rm -f /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-ultra" "$usb_root/vs-ultra.done"; log "vs-ultra with deploy (Full CarPlay Ultra theme)"; fi
+	if [ -f "$usb_root/vs-on" ]; then : > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-on" "$usb_root/vs-on.done"; log "vs-on with deploy (CarPlay Ultra vehicle state, read only)"; fi
 	if [ -f "$usb_root/vs-off" ]; then rm -f /rw_data/om/iap2/vs_listen; mv "$usb_root/vs-off" "$usb_root/vs-off.done"; log "vs-off with deploy"; fi
 	set_cmd
 	if [ -f "$usb_root/dock-bottom" ]; then echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-bottom" "$usb_root/dock-bottom.done"; log "dock-bottom with deploy"; fi
-	if [ -f "$usb_root/dock-default" ]; then rm -f /rw_data/om/iap2/dock.conf; mv "$usb_root/dock-default" "$usb_root/dock-default.done"; log "dock-default with deploy"; fi
+	if [ -f "$usb_root/dock-default" ]; then
+		if [ -f /rw_data/om/iap2/vs_listen ]; then echo stock > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf; else rm -f /rw_data/om/iap2/dock.conf; fi
+		mv "$usb_root/dock-default" "$usb_root/dock-default.done"; log "dock-default with deploy"
+	fi
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
 	if [ -f "$usb_root/wireless" ]; then rm -f /rw_data/om/iap2/wiredboot; mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null; log "wiredboot flag removed (deploy)"; fi
 	if [ -f "$usb_root/clear-display" ]; then rm -f /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock; mv "$usb_root/clear-display" "$usb_root/clear-display.done" 2>/dev/null; log "clear-display with deploy: default size again"; fi

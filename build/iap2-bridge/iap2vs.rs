@@ -1,51 +1,323 @@
-// iap2vs - answers the iPhone's vehicle-state requests (CarPlay climate, seats, ...) on the unit.
+// iap2vs - answers the iPhone's vehicle-state requests (CarPlay climate, Car Page telemetry &
+// controls, Car Volume sliders, and Car Notices) on the Gen5W_L head unit.
 //
 // The shim (vendor/cpaac.c) terminates the phone's two vehicle-state data streams and passes each
 // message here over a FIFO; LIVI's VehicleState answers it (configResponse, registerResponse,
 // writeResponse, updateNotify) and the answers go back over a second FIFO.
 //
-// The values are the car's own climate settings, heard on CAN (climate_can.rs). By default nothing is
-// sent to the car: what the phone writes is logged, then the car's value is sent back to it. Until the
-// car has said anything, CarPlay shows the climate as off.
-// Only when the file <allow> says "temp" or "all" (read at every tap, so removing it stops everything at
-// once) a tap becomes one of the stock climate screen's commands: climate_cmd.rs.
+// Read-only by default: climate, seats, battery/range/temperature/odometer telemetry, and the car's
+// audio volumes are shown in CarPlay, while taps/sliders snap back to the car's real values (except
+// screen navigation buttons like "Car home screen" or Installed IONIQ Tools).
+// Only when <allow> says "temp" or "all" (read dynamically, so removing it stops commands at once)
+// do climate / steering-wheel / volume writes reach the car.
 //
 // Built by gen_vspi.sh against LIVI's own source at the pinned revision, as a process of its own so
 // that a fault here cannot take the Bluetooth bridge (iap2bt) down.
 // Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI), GPL-3.0-or-later.
 //
-//   iap2vs describe [<driver> <passenger>]  the /info vehicleStateProtocolInfo entry, as a binary plist on
-//                          stdout, for seats with these options (climate_can.rs; without: heating only)
-//   iap2vs run <up> <down> [<copy> [<allow> <sender> [<info> <seats>]]]  serve (up: shim -> us, down: us -> shim;
-//                          copy: the last CAN frames, on a RAM disk, read back when this program
-//                          restarts; sender: a copy of this program under a name the micom daemon
-//                          listens to; info: the shim's copy of that entry, rewritten when the car says
-//                          what its seats have; seats: where that is kept for the next boot)
-//   iap2vs call <11 bytes> one climate command to the micom daemon (what the sender is run with)
-//   iap2vs decode <ID#hex>...  what those CAN frames mean, as JSON
+//   iap2vs describe [<driver> <passenger>] [<allow>]
+//   iap2vs run <up> <down> [<copy> [<allow> <sender> [<info> <seats> [<kept> [<notice_fifo>]]]]]
+//   iap2vs call <11 bytes>
+//   iap2vs decode <ID#hex>...
 #![allow(dead_code, unused_imports, unused_variables)]
 mod bplist;
 mod climate_can;
 mod climate_cmd;
 mod image_archive;
 mod opack;
+mod ui_sync;
 mod vehicle_state;
+mod volume;
 
+use climate_cmd::{Allowed, Commands, Frame, deliver, hex, request_initial, wheel_heat_press};
+use serde_json::{Map, Value, json};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use climate_cmd::{Allowed, Commands, Frame, deliver, hex};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
-use vehicle_state::{Lane, VehicleState};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vehicle_state::{
+    ClusterContent, Engines, HistoryEntry, Lane, Notice, RowKind, Rpm, SettingRow, VehicleState,
+};
 
 /// ['V' 'S' lane 0][session tag u32 BE][length u32 BE], then the OPACK message (both directions).
 /// The answer repeats the tag: the shim drops answers to a session that is gone.
 const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+const HISTORY_MAX: usize = 10;
 
-/// The description in /info and the one answered here must be the same car.
-fn car() -> VehicleState {
-    VehicleState::new(false, "0.1.0", "2026-12-22 00:00").with_climate(true)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Profile {
+    vehicle_name: String,
+    is_ev: bool,
+    is_2d: bool,
+    ultra: bool,
+    seats: [u8; 2],
+    cmd_all: bool,
+    precond_script: Option<String>,
+    sli_script: Option<String>,
+    tools_script: Option<String>,
+}
+
+fn detect_ultra() -> bool {
+    if Path::new("/rw_data/om/iap2/vs_classic").exists() {
+        return false;
+    }
+    if Path::new("/run/iap2bt").is_dir() && Path::new("/run/iap2bt/cpaac.ids").exists() {
+        return Path::new("/run/iap2bt/cpaac.ultra").exists();
+    }
+    true
+}
+
+fn detect_non_ev_powertrain() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let args: Vec<&str> = raw
+            .split(|&b| b == 0)
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let Some(prog) = args.first() else { continue };
+        if !prog.ends_with("AppMain")
+            && !prog.ends_with("AppHomeScreen")
+            && !prog.ends_with("micommanager")
+            && !prog.ends_with("AppInfo")
+        {
+            continue;
+        }
+        for arg in &args[1..] {
+            if let Some(et_str) = arg.strip_prefix("-et:")
+                && let Ok(et) = et_str.parse::<u32>()
+            {
+                return et != 8;
+            }
+        }
+    }
+    false
+}
+
+fn detect_vehicle_name_and_2d() -> (String, bool) {
+    for conf_path in ["/run/iap2bt/iap2bt.conf", "/rw_data/om/b/iap2bt.conf", "/rw_data/om/iap2/extra.conf"] {
+        let Ok(text) = std::fs::read_to_string(conf_path) else {
+            continue;
+        };
+        let mut ssid = String::new();
+        let mut is_2d = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+                if k == "hud_profile" && v.eq_ignore_ascii_case("2d") {
+                    is_2d = true;
+                } else if k == "ssid" && !v.is_empty() {
+                    ssid = v.to_string();
+                }
+            }
+        }
+        let up = ssid.to_ascii_uppercase();
+        if up.contains("IONIQ6") || up.contains("IONIQ 6") || up.contains("IONIQ-6") {
+            return ("IONIQ 6".into(), is_2d);
+        }
+        if up.contains("IONIQ5") || up.contains("IONIQ 5") || up.contains("IONIQ-5") {
+            return ("IONIQ 5".into(), is_2d);
+        }
+        if up.contains("INSTER") || up.contains("CASPER") {
+            return ("Hyundai Inster".into(), true);
+        }
+        if up.contains("EV6") {
+            return ("Kia EV6".into(), is_2d);
+        }
+        if up.contains("ELANTRA") || up.contains("CN7") || up.contains("AVANTE") {
+            return ("Hyundai Elantra".into(), is_2d);
+        }
+        if up.contains("KONA") {
+            return ("Hyundai Kona".into(), is_2d);
+        }
+        if up.contains("NIRO") {
+            return ("Kia Niro".into(), is_2d);
+        }
+    }
+    if let Ok(vbt) = std::fs::read_to_string("/app/data/vbt/VBTConfig.json") {
+        let up = vbt.to_ascii_uppercase();
+        if up.contains("IONIQ 6") || up.contains("CE_E") {
+            return ("IONIQ 6".into(), false);
+        }
+        if up.contains("IONIQ 5") || up.contains("NE_E") {
+            return ("IONIQ 5".into(), false);
+        }
+        if up.contains("INSTER") || up.contains("AX1") {
+            return ("Hyundai Inster".into(), true);
+        }
+        if up.contains("EV6") || up.contains("CV_E") {
+            return ("Kia EV6".into(), false);
+        }
+    }
+    ("Vehicle".into(), false)
+}
+
+fn find_existing(paths: &[&str]) -> Option<String> {
+    paths
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .map(|p| (*p).to_string())
+}
+
+fn precond_running() -> bool {
+    for pid_path in ["/run/ioniqapp/precond.pid", "/rw_data/ioniqapp/run/precond.pid", "/run/om_precond.pid"] {
+        if let Ok(raw) = std::fs::read_to_string(pid_path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 1
+            && Path::new(&format!("/proc/{pid}")).exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+impl Profile {
+    fn detect(allow_path: Option<&str>) -> Self {
+        let (vehicle_name, is_2d) = detect_vehicle_name_and_2d();
+        let is_ev = !detect_non_ev_powertrain();
+        let allowed = allow_path
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map_or(Allowed::Nothing, |s| Allowed::parse(&s));
+        let precond_script = if is_ev {
+            find_existing(&["/rw_data/ioniqapp/bin/ioniq-precond.sh", "/rw_data/om/om_precond.sh"])
+        } else {
+            None
+        };
+        let sli_script = find_existing(&["/rw_data/ioniqapp/bin/ioniq-sli.sh"]);
+        let tools_script = find_existing(&["/rw_data/ioniqapp/bin/ioniq-starkey.sh"]);
+        Self {
+            vehicle_name,
+            is_ev,
+            is_2d,
+            ultra: detect_ultra(),
+            seats: climate_can::seats(),
+            cmd_all: allowed.allows_all(),
+            precond_script,
+            sli_script,
+            tools_script,
+        }
+    }
+}
+
+fn car_rows(p: &Profile) -> Vec<SettingRow> {
+    let row = |id: &str, label: &str, symbol: &str, section: &str, kind: RowKind| SettingRow {
+        id: id.into(),
+        label: label.into(),
+        symbol: symbol.into(),
+        section: section.into(),
+        kind,
+    };
+    let sec = p.vehicle_name.as_str();
+    let mut rows = vec![row("home", "Car home screen", "house", sec, RowKind::Button)];
+    if p.tools_script.is_some() {
+        rows.push(row(
+            "ioniq_tools",
+            "Open IONIQ Tools",
+            "wrench.and.screwdriver",
+            sec,
+            RowKind::Button,
+        ));
+    }
+    if p.is_ev {
+        rows.push(row("battery", "Battery", "battery.100", sec, RowKind::Line("-".into())));
+    }
+    rows.push(row("range", "Range", "gauge", sec, RowKind::Line("-".into())));
+    if p.is_ev {
+        rows.push(row(
+            "battery_temp",
+            "Battery temperature",
+            "thermometer.medium",
+            sec,
+            RowKind::Line("-".into()),
+        ));
+    }
+    rows.push(row("outside", "Outside", "thermometer.medium", sec, RowKind::Line("-".into())));
+    rows.push(row("aux", "12 V battery", "bolt", sec, RowKind::Line("-".into())));
+    rows.push(row("odometer", "Odometer", "road.lanes", sec, RowKind::Line("-".into())));
+    rows.push(row(
+        "seats",
+        "Seats (driver · passenger)",
+        "carseat.left",
+        sec,
+        RowKind::Line("-".into()),
+    ));
+
+    if p.cmd_all {
+        rows.push(row(
+            "wheel",
+            "Heated steering wheel",
+            "steeringwheel",
+            "Controls",
+            RowKind::Switch(false),
+        ));
+    }
+    if p.precond_script.is_some() {
+        rows.push(row(
+            "precond",
+            "Battery pre-conditioning",
+            "bolt.car",
+            "Controls",
+            RowKind::Switch(false),
+        ));
+    }
+    if p.sli_script.is_some() {
+        rows.push(row(
+            "sli",
+            "Mute speed-limit warning",
+            "speedometer",
+            "Controls",
+            RowKind::Button,
+        ));
+    }
+    rows
+}
+
+/// The description in `/info` (`cpaac.vspi`) and the `configResponse` answered here must describe the exact same car.
+fn build_car(p: &Profile) -> VehicleState {
+    let engines = if p.is_ev {
+        Engines {
+            combustion: None,
+            electric: true,
+        }
+    } else {
+        Engines {
+            combustion: Some(Rpm {
+                max: 8000,
+                redline: 6750,
+            }),
+            electric: false,
+        }
+    };
+    let cluster = p.ultra.then(|| ClusterContent {
+        panel: "Cluster_Display".into(),
+        zones: [String::new(), String::new()],
+    });
+    VehicleState::new(false, "0.2.2", "2026-12-23 00:00")
+        .with_variant(if p.ultra { "DBX" } else { "" })
+        .with_climate(true)
+        .with_cluster_content(cluster.as_ref())
+        .with_engines(engines)
+        .with_settings(&car_rows(p))
 }
 
 fn uptime() -> String {
@@ -61,7 +333,7 @@ fn next_message(up: &mut File) -> io::Result<(u8, u32, Vec<u8>)> {
     let mut skipped = 0u64;
     loop {
         let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize;
-        if head[0] == b'V' && head[1] == b'S' && head[2] <= 1 && head[3] == 0 && len <= MAX_MESSAGE {
+        if head[0] == b'V' && head[1] == b'S' && head[2] <= 2 && head[3] == 0 && len <= MAX_MESSAGE {
             if skipped > 0 {
                 println!("[iap2vs] {skipped} stray bytes skipped");
             }
@@ -76,16 +348,24 @@ fn next_message(up: &mut File) -> io::Result<(u8, u32, Vec<u8>)> {
     }
 }
 
-/// The phone reads the description when it connects, often before the car has said a word after a boot: what the
-/// seats have is kept, and the entry is written again as soon as it is known.
-fn seats_known(info: &str, saved: &str) {
-    let [d, p] = climate_can::seats();
+fn write_info_plist(info: &str, profile: &Profile) -> io::Result<()> {
+    replace(info, &bplist::encode(&build_car(profile).info_entry().1))
+}
+
+fn save_seats_and_info(info: &str, saved: &str, profile: &Profile) {
+    let [d, p] = profile.seats;
     let text = format!("{d} {p}\n");
-    let kept = std::fs::read_to_string(saved).is_ok_and(|s| s == text) || std::fs::write(saved, &text).is_ok();
-    let result = replace(info, &bplist::encode(&car().info_entry().1));
+    let kept =
+        std::fs::read_to_string(saved).is_ok_and(|s| s == text) || std::fs::write(saved, &text).is_ok();
+    let result = write_info_plist(info, profile);
     println!(
-        "[iap2vs] {} seats (heating, ventilation steps): driver {:?}, passenger {:?}; description {}, {}",
+        "[iap2vs] {} profile {} (ev={}, 2d={}, ultra={}, cmd_all={}), seats driver {:?}, passenger {:?}; description {}, {}",
         uptime(),
+        profile.vehicle_name,
+        profile.is_ev,
+        profile.is_2d,
+        profile.ultra,
+        profile.cmd_all,
         climate_can::seat_steps(d),
         climate_can::seat_steps(p),
         result.map_or_else(|e| format!("not written: {e}"), |()| "written".into()),
@@ -93,7 +373,7 @@ fn seats_known(info: &str, saved: &str) {
     );
 }
 
-/// The shim may be reading it: a new file moved over the old one, with the old one's Smack label.
+/// Atomic file replacement preserving permissions and SMACK64 extended attribute.
 fn replace(path: &str, data: &[u8]) -> io::Result<()> {
     let new = format!("{path}.new");
     std::fs::write(&new, data)?;
@@ -106,7 +386,8 @@ fn replace(path: &str, data: &[u8]) -> io::Result<()> {
         let mut label = [0u8; 256];
         unsafe {
             let n = libc::getxattr(old.as_ptr(), name.as_ptr(), label.as_mut_ptr().cast(), label.len());
-            if n > 0 && libc::setxattr(to.as_ptr(), name.as_ptr(), label.as_ptr().cast(), n as usize, 0) != 0 {
+            if n > 0 && libc::setxattr(to.as_ptr(), name.as_ptr(), label.as_ptr().cast(), n as usize, 0) != 0
+            {
                 let e = io::Error::last_os_error();
                 let _ = std::fs::remove_file(&new);
                 return Err(e);
@@ -121,20 +402,77 @@ fn parse_seats(text: &str) -> Option<[u8; 2]> {
     <[u8; 2]>::try_from(v).ok().filter(|o| o.iter().all(|o| *o <= 7))
 }
 
+fn parse_notice(line: &str, default_title: &str) -> Option<Notice> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.splitn(3, '|').map(str::trim).collect();
+    let (symbol, title, text) = match parts[..] {
+        [s, t, x] => (s, t, x),
+        [t, x] => ("car", t, x),
+        [x] => ("car", default_title, x),
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(Notice {
+        title: if title.is_empty() {
+            default_title.to_string()
+        } else {
+            title.to_string()
+        },
+        text: text.to_string(),
+        symbol: if symbol.is_empty() {
+            "car".into()
+        } else {
+            symbol.to_string()
+        },
+    })
+}
+
+fn read_volume_cap() -> u8 {
+    std::fs::read_to_string("/rw_data/om/iap2/vs_vol_cap")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|&c| (1..=volume::STEPS).contains(&c))
+        .unwrap_or(volume::DEFAULT_CAP)
+}
+
 enum Event {
     Phone(u8, u32, Vec<u8>),
     Car(u32, Vec<u8>),
+    Volumes(Vec<u8>),
+    Notice(String),
     Stopped(io::Error),
+}
+
+fn spawn_initial_can_query(program: Option<String>, why: &'static str) {
+    let Some(prog) = program.filter(|p| Path::new(p).exists()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let res = request_initial(&prog);
+        println!(
+            "[iap2vs] {} initial CAN request ({why}, DATC + USM via {}): {}",
+            uptime(),
+            prog,
+            res.err().unwrap_or_else(|| "ok".into())
+        );
+    });
 }
 
 /// The CAN listener: a thread of its own that only reads. Without CAN the phone is still answered.
 #[cfg(target_os = "linux")]
-fn listen_to_car(to: Sender<Event>) {
+fn listen_to_car(to: Sender<Event>, initial_prog: Option<String>) {
     let mut last = String::new();
     loop {
         let e = match climate_can::socket::Listener::open() {
             Ok(can) => {
                 println!("[iap2vs] {} listening on every CAN interface (read only)", uptime());
+                spawn_initial_can_query(initial_prog.clone(), "socket open");
                 loop {
                     match can.read() {
                         Ok((id, data)) => {
@@ -152,15 +490,52 @@ fn listen_to_car(to: Sender<Event>) {
             last = e.to_string();
             println!("[iap2vs] {} CAN: {last} - trying again every 2 s", uptime());
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn listen_to_car(_: Sender<Event>) {}
+fn listen_to_car(_: Sender<Event>, _: Option<String>) {}
 
-fn send(down: &mut File, tag: u32, answers: Vec<(Lane, Vec<u8>)>) -> io::Result<()> {
-    for (to, answer) in answers {
-        let mut frame = vec![b'V', b'S', u8::from(matches!(to, Lane::High)), 0];
+fn listen_notices(path: String, to: Sender<Event>) {
+    std::thread::spawn(move || {
+        loop {
+            match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => {
+                    let mut reader = BufReader::new(file);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => {
+                                std::thread::sleep(Duration::from_millis(500));
+                                break;
+                            }
+                            Ok(_) => {
+                                let t = line.trim();
+                                if !t.is_empty() && to.send(Event::Notice(t.to_string())).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_secs(1));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            }
+        }
+    });
+}
+
+fn lane_byte(to: Lane) -> u8 {
+    u8::from(matches!(to, Lane::High))
+}
+
+fn send_raw(down: &mut File, tag: u32, answers: Vec<(u8, Vec<u8>)>) -> io::Result<()> {
+    for (lane, answer) in answers {
+        let mut frame = vec![b'V', b'S', lane, 0];
         frame.extend(tag.to_be_bytes());
         frame.extend((answer.len() as u32).to_be_bytes());
         frame.extend(answer);
@@ -169,7 +544,15 @@ fn send(down: &mut File, tag: u32, answers: Vec<(Lane, Vec<u8>)>) -> io::Result<
     Ok(())
 }
 
-/// the climate values a phone message writes
+fn send(down: &mut File, tag: u32, answers: Vec<(Lane, Vec<u8>)>) -> io::Result<()> {
+    send_raw(
+        down,
+        tag,
+        answers.into_iter().map(|(l, a)| (lane_byte(l), a)).collect(),
+    )
+}
+
+/// Climate characteristic keys written by a phone OPACK `writeRequest`.
 fn written(message: &[u8]) -> Vec<&'static str> {
     use opack::Value;
     let request = opack::decode(message)
@@ -183,13 +566,48 @@ fn written(message: &[u8]) -> Vec<&'static str> {
         .filter_map(|(k, _)| k.as_int())
         // a seat's on/off button: LIVI's rules have already moved the level that goes with it
         .map(|iid| if matches!(iid, 1027 | 1031) { iid - 1 } else { iid })
-        .filter_map(|iid| vehicle_state::CLIMATE_KEYS.iter().find(|(_, i)| *i == iid).map(|(k, _)| *k))
+        .filter_map(|iid| {
+            vehicle_state::CLIMATE_KEYS
+                .iter()
+                .find(|(_, i)| *i == iid)
+                .map(|(k, _)| *k)
+        })
         .collect()
+}
+
+enum VolWrite {
+    Level(&'static str, f64),
+    Mute(bool),
+}
+
+/// Volume / mute writes in a phone OPACK `writeRequest`.
+fn volumes_written(message: &[u8]) -> Vec<VolWrite> {
+    use opack::Value;
+    let request = opack::decode(message)
+        .and_then(|o| o.get("pluginData").and_then(Value::as_data).and_then(opack::decode));
+    let Some(r) = request.filter(|r| r.get("command").and_then(Value::as_str) == Some("writeRequest")) else {
+        return Vec::new();
+    };
+    let values = r.get("values").and_then(Value::as_dict).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for (k, v) in values {
+        let Some(iid) = k.as_int() else { continue };
+        if iid == vehicle_state::MUTE {
+            if let Value::Bool(m) = v {
+                out.push(VolWrite::Mute(*m));
+            }
+        } else if let Some((name, _)) = vehicle_state::VOLUMES.iter().find(|(_, i)| *i == iid)
+            && let Some(pct) = v.as_int()
+        {
+            out.push(VolWrite::Level(*name, (pct.clamp(0, 100) as f64) / 100.0));
+        }
+    }
+    out
 }
 
 /// The commands leave from a thread of their own: a slow D-Bus must not hold the phone's answers up.
 /// The second frame of a pair is the release, as late as the stock programs send it:
-/// 120 ms (seats, climate screen), 300 ms (off, defrost, rear window: voice control).
+/// 120 ms (seats, climate screen), 300 ms (off, defrost, rear window, steering wheel heater).
 fn sender(program: String) -> Sender<Vec<Frame>> {
     let (to, frames) = channel::<Vec<Frame>>();
     std::thread::spawn(move || {
@@ -200,39 +618,139 @@ fn sender(program: String) -> Sender<Vec<Frame>> {
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 let result = deliver(&program, f);
-                println!("[iap2vs] {} to the car: {} {}", uptime(), hex(f), result.err().unwrap_or_else(|| "handed over".into()));
+                println!(
+                    "[iap2vs] {} to the car: {} {}",
+                    uptime(),
+                    hex(f),
+                    result.err().unwrap_or_else(|| "handed over".into())
+                );
             }
         }
     });
     to
 }
 
-fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>, info: Option<(&str, &str)>) -> io::Result<()> {
+fn spawn_script(script: String, arg: &'static str, label: &'static str) {
+    std::thread::spawn(move || {
+        let res = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        println!(
+            "[iap2vs] {} car page: {} ({} {}) -> {}",
+            uptime(),
+            label,
+            script,
+            arg,
+            res.map_or_else(|e| format!("error: {e}"), |s| format!("{s}"))
+        );
+    });
+}
+
+fn push_notice(
+    history: &mut Vec<HistoryEntry>,
+    state: &mut VehicleState,
+    notice: Notice,
+    hide_at: &mut Option<Instant>,
+) -> Vec<(Lane, Vec<u8>)> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let id = (since.as_millis() as u64).max(history.first().map_or(1, |e| e.id + 1));
+    history.insert(
+        0,
+        HistoryEntry {
+            id,
+            notice: notice.clone(),
+            at_secs: since.as_secs(),
+            hidden: false,
+        },
+    );
+    history.truncate(HISTORY_MAX);
+    let mut out = state.set_history(history.clone());
+    let shown = state.show_notice(&notice);
+    if !shown.is_empty() {
+        *hide_at = Some(Instant::now() + Duration::from_secs(6));
+        out.extend(shown);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    up: &str,
+    down: &str,
+    copy: Option<&str>,
+    commands: Option<(&str, &str)>,
+    info: Option<(&str, &str)>,
+    kept_file: Option<&str>,
+    notice_fifo: Option<&str>,
+) -> io::Result<()> {
+    let allow_path = commands.map(|(a, _)| a);
+    let sender_prog = commands.map(|(_, p)| p.to_string());
     let allowed = || {
-        commands
-            .and_then(|(allow, _)| std::fs::read_to_string(allow).ok())
+        allow_path
+            .and_then(|allow| std::fs::read_to_string(allow).ok())
             .map_or(Allowed::Nothing, |s| Allowed::parse(&s))
     };
-    let out = commands.map(|(_, program)| sender(program.to_string()));
+    let out = sender_prog.clone().map(sender);
     let mut goals = Commands::default();
+
+    if let Some((_, saved)) = info
+        && let Some(options) = std::fs::read_to_string(saved).ok().as_deref().and_then(parse_seats)
+    {
+        climate_can::set_seats(options);
+    }
+    let mut advertised_profile = Profile::detect(allow_path);
+    climate_can::set_is_2d(advertised_profile.is_2d);
+    if let Some((info_path, saved_path)) = info {
+        save_seats_and_info(info_path, saved_path, &advertised_profile);
+    }
+
     // read + write: the FIFOs never report an end while the shim is not there
     let open = |p: &str| OpenOptions::new().read(true).write(true).open(p);
     let (mut up, mut down) = (open(up)?, open(down)?);
-    println!("[iap2vs] {} ready (the car's values; commands to the car: {:?})", uptime(), allowed());
+    println!(
+        "[iap2vs] {} ready (profile: {}, ev: {}, commands: {:?})",
+        uptime(),
+        advertised_profile.vehicle_name,
+        advertised_profile.is_ev,
+        allowed()
+    );
+
     let mut frames = climate_can::Frames::default();
+    let mut last_kept_written = String::new();
+    let mut last_kept_at: Option<Instant> = None;
+    if let Some(text) = kept_file.and_then(|k| std::fs::read_to_string(k).ok()) {
+        frames.load(&text);
+        last_kept_written = frames.dump_kept();
+        println!("[iap2vs] {} from persistent cache: {}", uptime(), last_kept_written);
+    }
     if let Some(text) = copy.and_then(|c| std::fs::read_to_string(c).ok()) {
         frames.load(&text);
         println!("[iap2vs] {} from before the restart: {}", uptime(), frames.dump());
     }
-    if let Some((info, saved)) = info {
-        if let Some(options) = std::fs::read_to_string(saved).ok().as_deref().and_then(parse_seats) {
-            climate_can::set_seats(options);
-            seats_known(info, saved);
-        }
-    }
+
     let (to, events) = channel();
     let car_events = to.clone();
-    std::thread::spawn(move || listen_to_car(car_events));
+    let car_initial_prog = sender_prog.clone();
+    std::thread::spawn(move || listen_to_car(car_events, car_initial_prog));
+
+    let (vol_set_tx, vol_set_rx) = channel::<(u16, u8)>();
+    let vol_events = to.clone();
+    volume::watch(
+        move |list| {
+            let _ = vol_events.send(Event::Volumes(list));
+        },
+        vol_set_rx,
+    );
+
+    if let Some(nf) = notice_fifo {
+        listen_notices(nf.to_string(), to.clone());
+    }
+
+    let phone_events = to.clone();
     std::thread::spawn(move || {
         loop {
             let event = match next_message(&mut up) {
@@ -240,87 +758,403 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
                 Err(e) => Event::Stopped(e),
             };
             let stop = matches!(event, Event::Stopped(_));
-            if to.send(event).is_err() || stop {
+            if phone_events.send(event).is_err() || stop {
                 return;
             }
         }
     });
-    let mut session = None;
-    let mut state = car();
+
+    let mut session: Option<u32> = None;
+    let mut session_started_at: Option<Instant> = None;
+    let mut active_profile = advertised_profile.clone();
+    let mut state = build_car(&active_profile);
+    let mut ui_sync = ui_sync::UiSync::default();
     let mut logged = 0u32;
+
+    let mut vol_list: Vec<u8> = Vec::new();
+    let mut last_non_muted_media: u8 = 10;
+    let mut vol_hold_until: Option<Instant> = None;
+
+    let mut lines_told: Vec<(&'static str, String)> = Vec::new();
+    let mut gauges_told = Map::new();
+    let mut wheel_told: Option<bool> = None;
+    let mut wheel_asked: Option<(bool, Instant)> = None;
+    let mut precond_told: Option<bool> = None;
+    let mut precond_asked_at: Option<Instant> = None;
+    let mut next_housekeeping = Instant::now() + Duration::from_secs(2);
+
+    let mut notice_history: Vec<HistoryEntry> = Vec::new();
+    let mut notice_hide_at: Option<Instant> = None;
+
     // Hold off pushing stale pre-command CAN values back over updateNotify while a finger drag / tap settles,
     // avoiding same-turn contradicting updateNotify bursts (e.g. auto:false -> auto:true) that drop iOS CAF.
     const DRAG_HOLDOFF: Duration = Duration::from_millis(450);
     let mut drag_quiet_until: Option<Instant> = None;
+
     loop {
         let now_wait = Instant::now();
-        let wait = if !goals.is_empty() {
-            Duration::from_millis(50)
-        } else if let Some(until) = drag_quiet_until {
-            until.saturating_duration_since(now_wait).max(Duration::from_millis(20))
-        } else {
-            Duration::from_secs(3600)
-        };
+        let mut wait = Duration::from_secs(2);
+        if !goals.is_empty() {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        for deadline in [drag_quiet_until, vol_hold_until, notice_hide_at, Some(next_housekeeping)]
+            .into_iter()
+            .flatten()
+        {
+            wait = wait.min(
+                deadline
+                    .saturating_duration_since(now_wait)
+                    .max(Duration::from_millis(20)),
+            );
+        }
+
         let event = match events.recv_timeout(wait) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let mut answers = Vec::new();
+        let mut raw_answers: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut is_phone_write = false;
-        match event {
-            None => {}
-            Some(event) => match event {
-            Event::Stopped(e) => return Err(e),
-            Event::Car(id, data) => {
-                if frames.take(id, &data) {
-                if logged < 3000 {
-                    logged += 1;
-                    let values = serde_json::Value::Object(frames.climate());
-                    println!("[iap2vs] {} car {id:X} | {} | {values}", uptime(), frames.dump());
-                }
-                if let Some(c) = copy {
-                    let _ = std::fs::write(c, frames.dump());
-                }
-                // both seats in one go; a running session keeps what the phone was told, the next one is right
-                if let ([Some(d), Some(p)], Some((info, saved))) = (frames.seat_options(), info)
-                    && climate_can::set_seats([d, p])
-                {
-                    seats_known(info, saved);
-                }
-                }
-            }
-            Event::Phone(lane, tag, message) => {
-                if session != Some(tag) {
-                    session = Some(tag);
-                    state = car();
-                    goals.clear();
-                    drag_quiet_until = None;
-                    state.set_climate(&frames.climate());
-                    println!("[iap2vs] {} new phone session {tag:08x}", uptime());
-                }
-                let from = if lane == 1 { Lane::High } else { Lane::Normal };
-                answers = state.handle(from, &message);
-                let keys = written(&message);
-                if !keys.is_empty() {
-                    is_phone_write = true;
-                    let now = Instant::now();
-                    drag_quiet_until = Some(now + DRAG_HOLDOFF);
-                    let phone = state.climate().unwrap_or_default();
-                    for line in goals.ask(allowed(), &keys, &phone, &frames, now) {
-                        println!("[iap2vs] {} {line}", uptime());
+
+        if let Some(event) = event {
+            match event {
+                Event::Stopped(e) => return Err(e),
+                Event::Car(id, data) => {
+                    if frames.take(id, &data) {
+                        if logged < 3000 {
+                            logged += 1;
+                            let values = Value::Object(frames.climate());
+                            println!("[iap2vs] {} car {id:X} | {} | {values}", uptime(), frames.dump());
+                        }
+                        if let Some(c) = copy {
+                            let _ = std::fs::write(c, frames.dump());
+                        }
+                        // Persist quiet/event-driven frames across reboots only when changed (throttled to <= 1/5s)
+                        if let Some(kpath) = kept_file {
+                            let kept = frames.dump_kept();
+                            if !kept.is_empty()
+                                && kept != last_kept_written
+                                && last_kept_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                && replace(kpath, format!("{kept}\n").as_bytes()).is_ok()
+                            {
+                                last_kept_written = kept;
+                                last_kept_at = Some(Instant::now());
+                            }
+                        }
+                        if let ([Some(d), Some(p)], Some((info_path, saved_path))) =
+                            (frames.seat_options(), info)
+                            && climate_can::set_seats([d, p])
+                        {
+                            advertised_profile = Profile::detect(allow_path);
+                            save_seats_and_info(info_path, saved_path, &advertised_profile);
+                        }
                     }
                 }
-                println!(
-                    "[iap2vs] {} lane {lane}: {} B in, {} answer(s), {} B out",
-                    uptime(),
-                    message.len(),
-                    answers.len(),
-                    answers.iter().map(|(_, m)| m.len()).sum::<usize>()
-                );
+                Event::Volumes(list) => {
+                    let step = |at: usize| list.get(at).copied().unwrap_or(255);
+                    if let Some(&m) = list.get(28)
+                        && m > 0
+                        && m <= volume::STEPS
+                    {
+                        last_non_muted_media = m;
+                    }
+                    println!(
+                        "[iap2vs] {} volume: media {}, nav {}, phone {}, Siri {} (of {})",
+                        uptime(),
+                        step(28),
+                        step(11),
+                        step(8),
+                        step(10),
+                        volume::STEPS
+                    );
+                    vol_list = list;
+                    if session.is_some() && vol_hold_until.is_none() {
+                        answers.extend(state.set_gauges(&volume::levels(&vol_list)));
+                    }
+                }
+                Event::Notice(line) => {
+                    if let Some(notice) = parse_notice(&line, &active_profile.vehicle_name) {
+                        println!(
+                            "[iap2vs] {} notice: {} | {} ({})",
+                            uptime(),
+                            notice.title,
+                            notice.text,
+                            notice.symbol
+                        );
+                        let updates =
+                            push_notice(&mut notice_history, &mut state, notice, &mut notice_hide_at);
+                        if session.is_some() {
+                            answers.extend(updates);
+                        }
+                    }
+                }
+                Event::Phone(lane, tag, message) => {
+                    if session != Some(tag) {
+                        // Refresh advertised profile if vs_cmd or IONIQ Tools changed before this new connection
+                        let detected = Profile::detect(allow_path);
+                        if detected != advertised_profile {
+                            advertised_profile = detected;
+                            if let Some((info_path, _)) = info {
+                                let _ = write_info_plist(info_path, &advertised_profile);
+                            }
+                        }
+                        session = Some(tag);
+                        session_started_at = Some(Instant::now());
+                        active_profile = advertised_profile.clone();
+                        state = build_car(&active_profile);
+                        ui_sync.reopen();
+                        goals.clear();
+                        if !frames.has_climate_frames() {
+                            spawn_initial_can_query(sender_prog.clone(), "new phone session without climate frames");
+                        }
+                        drag_quiet_until = None;
+                        vol_hold_until = None;
+                        lines_told.clear();
+                        gauges_told.clear();
+                        wheel_told = None;
+                        wheel_asked = None;
+                        precond_told = None;
+                        precond_asked_at = None;
+
+                        // Prime initial state before handling configRequest/registerRequest
+                        let _ = state.set_climate(&frames.climate());
+                        for (row, text) in frames.car_lines() {
+                            let _ = state.set_setting(row, &json!(text));
+                            lines_told.push((row, text));
+                        }
+                        let g = frames.gauges();
+                        if !g.is_empty() {
+                            let _ = state.set_gauges(&g);
+                            gauges_told = g;
+                        }
+                        if !vol_list.is_empty() {
+                            let _ = state.set_gauges(&volume::levels(&vol_list));
+                        }
+                        if let Some(w) = frames.wheel_heat() {
+                            let _ = state.set_setting("wheel", &json!(w));
+                            wheel_told = Some(w);
+                        }
+                        if active_profile.precond_script.is_some() {
+                            let pr = precond_running();
+                            let _ = state.set_setting("precond", &json!(pr));
+                            precond_told = Some(pr);
+                        }
+                        if !notice_history.is_empty() {
+                            let _ = state.set_history(notice_history.clone());
+                        }
+                        println!(
+                            "[iap2vs] {} new phone session {tag:08x} ({}, ultra={})",
+                            uptime(),
+                            active_profile.vehicle_name,
+                            active_profile.ultra
+                        );
+                    }
+
+                    if lane == 2 {
+                        let replies = ui_sync.handle(&message);
+                        let bytes_out: usize = replies.iter().map(Vec::len).sum();
+                        for r in replies {
+                            raw_answers.push((2, r));
+                        }
+                        println!(
+                            "[iap2vs] {} lane 2 (uiSync): {} B in, {} answer(s), {} B out",
+                            uptime(),
+                            message.len(),
+                            raw_answers.len(),
+                            bytes_out
+                        );
+                    } else {
+                        let vol_writes = volumes_written(&message);
+                        let from = if lane == 1 { Lane::High } else { Lane::Normal };
+                        answers = state.handle(from, &message);
+
+                        // Sync dismissed notification history items
+                        for hidden_id in state.take_hidden_by_phone() {
+                            if let Some(entry) = notice_history.iter_mut().find(|e| e.id == hidden_id) {
+                                entry.hidden = true;
+                            }
+                        }
+
+                        // 1. Handle Car Page buttons and switches
+                        for (row_id, on) in state.take_settings_written() {
+                            match row_id.as_str() {
+                                "home" => {
+                                    std::thread::spawn(|| {
+                                        let res = volume::request_home_screen();
+                                        println!(
+                                            "[iap2vs] {} car page: Car home screen -> {}",
+                                            uptime(),
+                                            res.err().unwrap_or_else(|| "ok".into())
+                                        );
+                                    });
+                                }
+                                "ioniq_tools" => {
+                                    if let Some(script) = active_profile.tools_script.clone() {
+                                        std::thread::spawn(move || {
+                                            let _ = std::process::Command::new("/bin/sh")
+                                                .arg(&script)
+                                                .arg("control")
+                                                .stdin(std::process::Stdio::null())
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .status();
+                                            let res = volume::request_home_screen();
+                                            println!(
+                                                "[iap2vs] {} car page: Open IONIQ Tools -> {}",
+                                                uptime(),
+                                                res.err().unwrap_or_else(|| "ok".into())
+                                            );
+                                        });
+                                    }
+                                }
+                                "sli" => {
+                                    if let Some(script) = active_profile.sli_script.clone() {
+                                        spawn_script(script, "trigger", "Mute speed-limit warning");
+                                        let notice = Notice {
+                                            symbol: "speedometer".into(),
+                                            title: "Speed-limit warning".into(),
+                                            text: "Mute sent to vehicle settings.".into(),
+                                        };
+                                        answers.extend(push_notice(
+                                            &mut notice_history,
+                                            &mut state,
+                                            notice,
+                                            &mut notice_hide_at,
+                                        ));
+                                    }
+                                }
+                                "precond" => {
+                                    if let Some(script) = active_profile.precond_script.clone() {
+                                        if precond_running() != on {
+                                            spawn_script(
+                                                script,
+                                                if on { "start" } else { "stop" },
+                                                "Battery pre-conditioning",
+                                            );
+                                            precond_told = Some(on);
+                                            precond_asked_at = Some(Instant::now());
+                                            let notice = Notice {
+                                                symbol: "bolt.car".into(),
+                                                title: "Battery pre-conditioning".into(),
+                                                text: if on {
+                                                    "Requested — heating starts within ~1 min if pack is cold."
+                                                        .into()
+                                                } else {
+                                                    "Stopped.".into()
+                                                },
+                                            };
+                                            answers.extend(push_notice(
+                                                &mut notice_history,
+                                                &mut state,
+                                                notice,
+                                                &mut notice_hide_at,
+                                            ));
+                                        }
+                                    }
+                                }
+                                "wheel" => {
+                                    if allowed().allows_all() && frames.has_climate_frames() {
+                                        if frames.wheel_heat() != Some(on) {
+                                            println!(
+                                                "[iap2vs] {} car page: wheel_heat -> {on} (car={:?})",
+                                                uptime(),
+                                                frames.wheel_heat()
+                                            );
+                                            if let Some(out) = &out {
+                                                let _ = out.send(wheel_heat_press());
+                                            }
+                                            wheel_asked = Some((on, Instant::now()));
+                                            wheel_told = Some(on);
+                                        }
+                                    } else {
+                                        let actual = frames.wheel_heat().unwrap_or(false);
+                                        println!(
+                                            "[iap2vs] {} car page: wheel_heat -> {on} refused (read-only or no climate frames), reverting to {actual}",
+                                            uptime()
+                                        );
+                                        answers.extend(state.set_setting("wheel", &json!(actual)));
+                                        wheel_told = Some(actual);
+                                    }
+                                }
+                                other => {
+                                    println!("[iap2vs] {} car page: unknown row '{other}' -> {on}", uptime());
+                                }
+                            }
+                        }
+
+                        // 2. Handle Car Volume writes
+                        if !vol_writes.is_empty() && !vol_list.is_empty() {
+                            let settled = session_started_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+                            if allowed().allows_all() && settled {
+                                let cap = read_volume_cap();
+                                for vw in vol_writes {
+                                    match vw {
+                                        VolWrite::Level(name, level) => {
+                                            if let Some((kind, step)) =
+                                                volume::wanted(name, level, &vol_list, cap)
+                                            {
+                                                println!(
+                                                    "[iap2vs] {} volume: phone set {name}={level:.2} -> source {kind} step {step} (cap {cap})",
+                                                    uptime()
+                                                );
+                                                let _ = vol_set_tx.send((kind, step));
+                                                vol_hold_until =
+                                                    Some(Instant::now() + Duration::from_millis(900));
+                                            }
+                                        }
+                                        VolWrite::Mute(mute) => {
+                                            let target = if mute {
+                                                0
+                                            } else {
+                                                last_non_muted_media.min(cap)
+                                            };
+                                            if vol_list.get(28).copied() != Some(target) {
+                                                println!(
+                                                    "[iap2vs] {} volume: phone mute={mute} -> media step {target}",
+                                                    uptime()
+                                                );
+                                                let _ = vol_set_tx.send((144, target));
+                                                vol_hold_until =
+                                                    Some(Instant::now() + Duration::from_millis(900));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                println!(
+                                    "[iap2vs] {} volume: phone moved volume slider ({}) - snapping back to car's volume",
+                                    uptime(),
+                                    if !settled { "within 2 s of connect" } else { "read-only" }
+                                );
+                                answers.extend(state.set_gauges(&volume::levels(&vol_list)));
+                            }
+                        }
+
+                        // 3. Handle Climate writes
+                        let keys = written(&message);
+                        if !keys.is_empty() {
+                            is_phone_write = true;
+                            let now = Instant::now();
+                            drag_quiet_until = Some(now + DRAG_HOLDOFF);
+                            let phone = state.climate().unwrap_or_default();
+                            for line in goals.ask(allowed(), &keys, &phone, &frames, now) {
+                                println!("[iap2vs] {} {line}", uptime());
+                            }
+                        }
+                        println!(
+                            "[iap2vs] {} lane {lane}: {} B in, {} answer(s), {} B out",
+                            uptime(),
+                            message.len(),
+                            answers.len(),
+                            answers.iter().map(|(_, m)| m.len()).sum::<usize>()
+                        );
+                    }
+                }
             }
-            },
         }
+
         if !goals.is_empty() {
             if allowed() == Allowed::Nothing {
                 goals.clear();
@@ -333,18 +1167,99 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
                 let _ = out.send(list);
             }
         }
+
+        let now = Instant::now();
+        if now >= next_housekeeping {
+            next_housekeeping = now + Duration::from_secs(2);
+            // Keep cpaac.vspi synced while no session is active if vs_cmd or scripts changed
+            if session.is_none() {
+                let detected = Profile::detect(allow_path);
+                if detected != advertised_profile {
+                    advertised_profile = detected;
+                    if let Some((info_path, _)) = info {
+                        let _ = write_info_plist(info_path, &advertised_profile);
+                    }
+                }
+            }
+            // Flush delayed persistent quiet-frame cache if pending
+            if let Some(kpath) = kept_file {
+                let kept = frames.dump_kept();
+                if !kept.is_empty()
+                    && kept != last_kept_written
+                    && replace(kpath, format!("{kept}\n").as_bytes()).is_ok()
+                {
+                    last_kept_written = kept;
+                    last_kept_at = Some(now);
+                }
+            }
+        }
+
         if let Some(tag) = session {
-            let now = Instant::now();
             if drag_quiet_until.is_some_and(|until| now >= until) {
                 drag_quiet_until = None;
             }
-            // Never fight an incoming writeRequest in the same packet or during the 450 ms drag holdoff:
-            // let writeResponse + LIVI's settled updateNotify leave cleanly, then reconcile with CAN
-            // once the gesture settles (or immediately on non-pending CAN updates outside a drag).
+            if vol_hold_until.is_some_and(|until| now >= until) {
+                vol_hold_until = None;
+                if !vol_list.is_empty() {
+                    answers.extend(state.set_gauges(&volume::levels(&vol_list)));
+                }
+            }
+            if notice_hide_at.is_some_and(|until| now >= until) {
+                notice_hide_at = None;
+                answers.extend(state.hide_notice());
+            }
+
+            // Reconcile Car Page telemetry lines and gauges
+            for (row, text) in frames.car_lines() {
+                if !lines_told.iter().any(|(r, t)| *r == row && *t == text) {
+                    answers.extend(state.set_setting(row, &json!(text)));
+                    lines_told.retain(|(r, _)| *r != row);
+                    lines_told.push((row, text));
+                }
+            }
+            let g = frames.gauges();
+            if !g.is_empty() && g != gauges_told {
+                answers.extend(state.set_gauges(&g));
+                gauges_told = g;
+            }
+
+            // Reconcile heated steering wheel switch (with 4 s command timeout)
+            if let Some((want, asked_at)) = wheel_asked {
+                if frames.wheel_heat() == Some(want) {
+                    wheel_asked = None;
+                } else if now.duration_since(asked_at) >= Duration::from_secs(4) {
+                    wheel_asked = None;
+                    let actual = frames.wheel_heat().unwrap_or(false);
+                    println!(
+                        "[iap2vs] {} car page: wheel_heat did not confirm {want}, reverting switch to {actual}",
+                        uptime()
+                    );
+                    answers.extend(state.set_setting("wheel", &json!(actual)));
+                    wheel_told = Some(actual);
+                }
+            } else if let Some(actual) = frames.wheel_heat()
+                && wheel_told != Some(actual)
+            {
+                answers.extend(state.set_setting("wheel", &json!(actual)));
+                wheel_told = Some(actual);
+            }
+
+            // Reconcile battery pre-conditioning switch (follows external Star-button / UI toggles too)
+            if active_profile.precond_script.is_some()
+                && precond_asked_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3))
+            {
+                precond_asked_at = None;
+                let runs = precond_running();
+                if precond_told != Some(runs) {
+                    answers.extend(state.set_setting("precond", &json!(runs)));
+                    precond_told = Some(runs);
+                }
+            }
+
+            // Reconcile climate characteristics once any active drag gesture settles
             if !is_phone_write && drag_quiet_until.is_none() {
                 let mut values = frames.climate();
                 values.retain(|k, _| !goals.pending(k));
-                // LIVI's own rules may change a neighbour (a new blower level switches AUTO off): until it settles
                 for _ in 0..4 {
                     let updates = state.set_climate(&values);
                     if updates.is_empty() {
@@ -352,6 +1267,9 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
                     }
                     answers.extend(updates);
                 }
+            }
+            if !raw_answers.is_empty() {
+                send_raw(&mut down, tag, raw_answers)?;
             }
             if !answers.is_empty() {
                 send(&mut down, tag, answers)?;
@@ -364,41 +1282,141 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["describe", ref seats @ ..] if matches!(seats.len(), 0 | 2) => {
-            if let Some(options) = parse_seats(&seats.join(" ")) {
+        ["describe", ref rest @ ..] if matches!(rest.len(), 0 | 1 | 2 | 3) => {
+            let (seat_slice, allow_opt) = match rest.len() {
+                0 => (&[][..], None),
+                1 => (&[][..], Some(rest[0])),
+                2 => (rest, None),
+                3 => (&rest[..2], Some(rest[2])),
+                _ => unreachable!(),
+            };
+            if !seat_slice.is_empty()
+                && let Some(options) = parse_seats(&seat_slice.join(" "))
+            {
                 climate_can::set_seats(options);
             }
-            let (key, value) = car().info_entry();
+            let profile = Profile::detect(allow_opt);
+            let (key, value) = build_car(&profile).info_entry();
             eprintln!("key {key}");
             io::stdout().write_all(&bplist::encode(&value)).unwrap();
         }
         ["decode", ref list @ ..] => {
             let mut frames = climate_can::Frames::default();
             frames.load(&list.join(" "));
-            println!("{}", serde_json::Value::Object(frames.climate()));
+            let mut out = Map::new();
+            out.insert("climate".into(), Value::Object(frames.climate()));
+            out.insert("gauges".into(), Value::Object(frames.gauges()));
+            let lines: Map<String, Value> = frames
+                .car_lines()
+                .into_iter()
+                .map(|(k, v)| (k.into(), json!(v)))
+                .collect();
+            out.insert("car_page".into(), Value::Object(lines));
+            println!("{}", Value::Object(out));
         }
-        ["run", up, down, ref rest @ ..] if matches!(rest.len(), 0 | 1 | 3 | 5) => {
+        ["run", up, down, ref rest @ ..] if matches!(rest.len(), 0 | 1 | 3 | 5 | 6 | 7) => {
+            let copy = rest.first().copied();
             let commands = rest.get(1).copied().zip(rest.get(2).copied());
-            if let Err(e) = run(up, down, rest.first().copied(), commands, rest.get(3).copied().zip(rest.get(4).copied())) {
-                println!("[iap2vs] {} stopped: {e}", uptime());
+            let info = rest.get(3).copied().zip(rest.get(4).copied());
+            let kept = rest.get(5).copied();
+            let notice_fifo = rest.get(6).copied();
+            if let Err(e) = run(up, down, copy, commands, info, kept, notice_fifo) {
+                eprintln!("iap2vs: {e}");
                 std::process::exit(1);
             }
         }
-        #[cfg(unix)]
-        ["call", ref bytes @ ..] => {
-            let bytes: Vec<u8> = bytes.iter().filter_map(|b| b.parse().ok()).collect();
-            let Some(frame) = Frame::try_from(bytes).ok().filter(climate_cmd::known) else {
-                eprintln!("not one of the climate commands");
+        ["call", ref bytes @ ..] if bytes.len() == 11 => {
+            let parsed: Option<Vec<u8>> = bytes.iter().map(|b| b.parse().ok()).collect();
+            let Some(frame) = parsed.and_then(|v| Frame::try_from(v).ok()).filter(climate_cmd::known) else {
+                eprintln!("iap2vs: not a known climate command");
                 std::process::exit(2);
             };
+            #[cfg(unix)]
             if let Err(e) = climate_cmd::bus::call(&frame) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
         }
+        ["ask-initial"] => {
+            #[cfg(unix)]
+            if let Err(e) = climate_cmd::bus::ask_initial() {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("usage: iap2vs describe [<driver> <passenger>] | run <up fifo> <down fifo> [<copy> [<allow> <sender> [<info> <seats>]]] | decode <ID#hex>...");
+            eprintln!(
+                "usage: iap2vs describe [<driver> <passenger>] [<allow>]\n       \
+                 iap2vs decode <ID#hex>...\n       \
+                 iap2vs call <11 bytes>\n       \
+                 iap2vs ask-initial\n       \
+                 iap2vs run <up> <down> [<copy> [<allow> <sender> [<info> <seats> [<kept> [<notice_fifo>]]]]]"
+            );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn car_page_schema_and_notice_parsing() {
+        let p = Profile {
+            vehicle_name: "IONIQ 6".into(),
+            is_ev: true,
+            is_2d: false,
+            ultra: true,
+            seats: [6, 6],
+            cmd_all: true,
+            precond_script: Some("/rw_data/ioniqapp/bin/ioniq-precond.sh".into()),
+            sli_script: Some("/rw_data/ioniqapp/bin/ioniq-sli.sh".into()),
+            tools_script: Some("/rw_data/ioniqapp/bin/ioniq-starkey.sh".into()),
+        };
+        let rows = car_rows(&p);
+        assert!(rows.iter().any(|r| r.id == "home" && r.kind == RowKind::Button));
+        assert!(rows.iter().any(|r| r.id == "ioniq_tools" && r.kind == RowKind::Button));
+        assert!(rows.iter().any(|r| r.id == "battery"));
+        assert!(rows.iter().any(|r| r.id == "wheel" && matches!(r.kind, RowKind::Switch(false))));
+        assert!(rows.iter().any(|r| r.id == "precond" && matches!(r.kind, RowKind::Switch(false))));
+        assert!(rows.iter().any(|r| r.id == "sli" && r.kind == RowKind::Button));
+
+        let mut car = build_car(&p);
+        let (key, val) = car.info_entry();
+        assert_eq!(key, "vehicleStateProtocolInfo");
+        let encoded = bplist::encode(&val);
+        assert!(encoded.starts_with(b"bplist00"));
+        assert!(encoded.len() > 10_000);
+        assert!(
+            encoded.windows(3).any(|w| w == b"DBX"),
+            "Ultra description must carry DBX theme variant"
+        );
+        assert!(
+            encoded.windows(15).any(|w| w == b"Cluster_Display"),
+            "Ultra description must carry Cluster_Display content accessory"
+        );
+
+        let mut p_classic = p.clone();
+        p_classic.ultra = false;
+        let classic_encoded = bplist::encode(&build_car(&p_classic).info_entry().1);
+        assert!(!classic_encoded.windows(15).any(|w| w == b"Cluster_Display"));
+
+        let mut ui = ui_sync::UiSync::default();
+        ui.reopen();
+        assert!(ui.handle(b"").is_empty());
+
+        // set_setting updates line & switch cleanly
+        let _ = car.set_setting("battery", &json!("78 %"));
+        let _ = car.set_setting("wheel", &json!(true));
+
+        let n1 = parse_notice("bolt.car|Battery|Heating started", "IONIQ 6").unwrap();
+        assert_eq!(
+            (n1.symbol.as_str(), n1.title.as_str(), n1.text.as_str()),
+            ("bolt.car", "Battery", "Heating started")
+        );
+        let n2 = parse_notice("Door open", "IONIQ 6").unwrap();
+        assert_eq!((n2.symbol.as_str(), n2.title.as_str(), n2.text.as_str()), ("car", "IONIQ 6", "Door open"));
+        assert!(parse_notice("   ", "IONIQ 6").is_none());
     }
 }

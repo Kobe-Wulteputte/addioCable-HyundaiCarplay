@@ -22,6 +22,9 @@
  *   - In-session iAP2: bridges iAPSendMessage and the encrypted type-130 data stream to iap2bt.
  *   - Playout fix (2026-12-06): exact-frame timeline (frames=1) + per-handle smoothed snd_pcm_delay
  *     EMA (ema_ms=500) to eliminate 1 ms quantisation and 18 ms burst swings.
+ *   - Display corners (opt-in, cpaac.corners): tells the phone the car handles CarPlay's rounded
+ *     corners ("cornerMasks" in the /info display entry), so the picture arrives square with no
+ *     black corner triangles.
  *
  * Kill switch: /run/iap2bt/cpaac.off disables all hooks cleanly.
  * Diagnostics: /run/iap2bt/cpaac.diag enables optional PCM spectral checks and WAV capture.
@@ -93,6 +96,8 @@
 #define ALERTPCM_FLAG CPAAC_RUNDIR "/cpaac.alertpcm"
 #define ALTOPUS48_FLAG CPAAC_RUNDIR "/cpaac.altopus48"
 #define DISPLAY_CONF CPAAC_RUNDIR "/cpaac.display"
+#define CORNERS_CONF CPAAC_RUNDIR "/cpaac.corners"
+#define DOCK_CONF CPAAC_RUNDIR "/cpaac.dock"
 #define MARGIN_CONF CPAAC_RUNDIR "/cpaac.margin"
 #define SMOOTH_CONF CPAAC_RUNDIR "/cpaac.smooth"
 #define DELAY_CONF CPAAC_RUNDIR "/cpaac.delay"
@@ -330,6 +335,143 @@ EXPORT int32_t AirPlayInfoArrayAddAudioLatency(void **arr, uint32_t type, const 
 	return st;
 }
 
+static int dock_edge(void)
+{
+	char b[8] = {0};
+	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	return n > 0 && b[0] >= '0' && b[0] <= '2' ? b[0] - '0' : -1;
+}
+
+/* ---- CarPlay's rounded display corners ----
+ * iOS rounds the corners of the CarPlay picture and fills what is outside them with black; on a
+ * rectangular panel that shows as four black triangles (plain to see with a light UI or bezel).
+ * Apple's answer (WWDC23 session 10150, "corner clipping masks") is for the car to say it handles
+ * the corners itself: the display entry in /info carries "cornerMasks" = true and the phone then
+ * sends the picture unclipped, edge to edge, with a mask the car MAY blend over each corner. On a
+ * rectangular screen nothing is blended: the square picture is the result wanted. The CarPlay
+ * plug-in in this unit (320.17) predates the key, so AirPlayInfoArrayAddScreenDisplay never sets
+ * it; we add it to the entry the SDK has just appended.
+ *
+ * Opt-in, CORNERS_CONF (read at every /info and session SETUP, so a change applies at the next
+ * CarPlay connection, without a reboot):
+ *   masks=1     "cornerMasks" = true on the display entry (the fix itself)
+ *   viewarea=1  also describe the whole display as one view area with no safe area ("viewAreas",
+ *               "initialViewArea") and accept the phone's "viewAreas" feature in the SETUP reply;
+ *               receivers known to get square corners this way declare both. Only with masks=1.
+ *               (When DOCK_CONF is active, dock_info adds the dock-aware view area instead while
+ *               preserving cornerMasks = true.)
+ *   feature=1   also accept the phone's "cornerMasks" feature in the SETUP reply (the phone then
+ *               sends its mask PNG, which nothing here draws). Only with masks=1.
+ * Not verified in a car yet: see docs/CORNERS.md. */
+static void corners_cfg(long *masks, long *viewarea, long *feature)
+{
+	long m = 0, v = 0, f = 0;
+	if (!disabled() && conf_get(CORNERS_CONF, "masks", &m) && m == 1) {
+		if (!conf_get(CORNERS_CONF, "viewarea", &v) || v != 1) v = 0;
+		if (!conf_get(CORNERS_CONF, "feature", &f) || f != 1) f = 0;
+	} else {
+		m = 0;
+	}
+	if (masks) *masks = m;
+	if (viewarea) *viewarea = v;
+	if (feature) *feature = f;
+}
+
+/* [{widthPixels, heightPixels, originXPixels: 0, originYPixels: 0}]: the whole display, no safeArea */
+static void *corners_view_areas(uint32_t w, uint32_t h)
+{
+	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	void *(*mdict)(void *, long, const void *, const void *) = (void *(*)(void *, long, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutable");
+	void *(*marr)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFArrayCreateMutable");
+	void (*add)(void *, const void *) = (void (*)(void *, const void *))dlsym(RTLD_DEFAULT, "CFArrayAppendValue");
+	void *(*mnum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	const void *kcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryKeyCallBacksCFLTypes"),
+		   *vcb = dlsym(RTLD_DEFAULT, "kCFLDictionaryValueCallBacksCFLTypes"),
+		   *acb = dlsym(RTLD_DEFAULT, "kCFLArrayCallBacksCFLTypes");
+	if (!str || !mdict || !marr || !add || !mnum || !set || !rel || !kcb || !vcb || !acb) return NULL;
+	void *arr = marr(NULL, 0, acb), *area = mdict(NULL, 0, kcb, vcb);
+	const char *keys[4] = {"widthPixels", "heightPixels", "originXPixels", "originYPixels"};
+	int64_t vals[4] = {w, h, 0, 0};
+	int ok = arr && area;
+	for (int i = 0; ok && i < 4; i++) {
+		void *k = str(NULL, keys[i], 0x08000100), *n = mnum(NULL, 4 /* kCFNumberSInt64Type */, &vals[i]);
+		if (k && n) set(area, k, n);
+		else ok = 0;
+		if (k) rel(k);
+		if (n) rel(n);
+	}
+	if (ok) add(arr, area);
+	if (area) rel(area);
+	if (!ok && arr) rel(arr), arr = NULL;
+	return arr;
+}
+
+/* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to */
+static void corners_apply(const void *displays, uint32_t w, uint32_t h)
+{
+	long masks, viewarea;
+	static int said = -1;
+	corners_cfg(&masks, &viewarea, NULL);
+	if (!masks) {
+		if (said > 0) L("corners: off - the display entry is the SDK's again"), said = 0;
+		return;
+	}
+	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+	long (*count)(const void *) = (long (*)(const void *))dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	const void *(*at)(const void *, long) = (const void *(*)(const void *, long))dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	unsigned long (*tid)(const void *) = (unsigned long (*)(const void *))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+	unsigned long (*atid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
+	unsigned long (*dtid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFDictionaryGetTypeID");
+	unsigned long (*btid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFBooleanGetTypeID");
+	void *(*mnum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	/* CF-lite's true: a global that HOLDS the object (CFLBooleanRef kCFLBooleanTrue), so one more
+	 * dereference than the callback structs above */
+	const void **ptrue = (const void **)dlsym(RTLD_DEFAULT, "kCFLBooleanTrue");
+	if (!ptrue) ptrue = (const void **)dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+	const void *yes = ptrue ? *ptrue : NULL;
+	if (!str || !set || !count || !at || !tid || !atid || !dtid || !btid || !rel || !yes) {
+		if (said != -2) L("corners: CoreUtils functions missing - the display entry is left as is"), said = -2;
+		return;
+	}
+	/* nothing is written unless every object is what the SDK source says it is */
+	long n = tid(displays) == atid() ? count(displays) : 0;
+	const void *entry = n > 0 ? at(displays, n - 1) : NULL;
+	if (!entry || tid(entry) != dtid() || tid(yes) != btid()) {
+		if (said != -2) L("corners: unexpected display entry or boolean type - left as is"), said = -2;
+		return;
+	}
+	void *k = str(NULL, "cornerMasks", 0x08000100);
+	if (!k) return;
+	set((void *)entry, k, yes);
+	rel(k);
+	int va = 0, has_dock = dock_edge() >= 0;
+	if (viewarea && !has_dock && mnum) {
+		int64_t zero = 0;
+		void *areas = corners_view_areas(w, h), *ka = str(NULL, "viewAreas", 0x08000100),
+		     *ki = str(NULL, "initialViewArea", 0x08000100), *first = mnum(NULL, 4, &zero);
+		if (areas && ka && ki && first) set((void *)entry, ka, areas), set((void *)entry, ki, first), va = 1;
+		if (areas) rel(areas);
+		if (ka) rel(ka);
+		if (ki) rel(ki);
+		if (first) rel(first);
+	}
+	int state = 1 + va + (has_dock ? 2 : 0) + (int)(w & 0xfff) * 8;	/* log once per setting and per display width */
+	if (said != state) {
+		L("corners: cornerMasks=true on the %ux%u display entry%s%s", w, h,
+		  va ? " + one full-display view area (no safe area)" :
+		  (viewarea && has_dock) ? " (view area delegated to dock_info)" : "",
+		  (viewarea && !has_dock && !va) ? " (view area could not be built)" : "");
+		said = state;
+	}
+}
+
 /* Diagnostics only: the framework's /info screen entry. The call site in
  * libCarPlayAppFramework (getScreenDisplays) fills 9 arguments: the info array, a display id
  * (CFString built from a UUID), a flags word assembled from CarPlayAppFrameworkPrivate fields
@@ -375,7 +517,9 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 	}
 	L("screenDisplay: id='%s' flags=0x%x n1=%u n2=%u n3=%u n4=%u n5=%u n6=%u%s",
 	  s ? s : "?", a, b, c, d, e, f, g, ov ? " (cpaac.display)" : "");
-	return real(arr, id, a, b, c, d, e, f, g);
+	int32_t st = real(arr, id, a, b, c, d, e, f, g);
+	if (st == 0 && arr && *arr) corners_apply(*arr, d, e);
+	return st;
 }
 
 /* ---- diagnostics: what the phone is actually told ----
@@ -636,13 +780,18 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
  * bridge script has put VS_INFO in place (stick marker vs-on, docs); the bridge also adds
  * vehicleStateProtocol to enabledFeatures then. Removing VS_INFO turns it off live. */
 #define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
+#define ULTRA_FLAG CPAAC_RUNDIR "/cpaac.ultra"
 #define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
 #define VS_DUMP_MAX (1u << 20)
 #define VS_LOG_PKGS 80
 #define VS_UUID_NORMAL "3E2F3C61-AAD0-42CB-A8AA-BF22186DA62E"
 #define VS_UUID_HIGH "FF4A6720-F2BE-4F56-A3E1-DB3B4E37D634"
+#define UISYNC_UUID "07D9F906-8D64-4B54-A808-A20BCA2C51C2"
+#define LIVI_ALL_FEATURES 0x2052510e22ULL
+#define STREAM_TYPE_ALT_SCREEN 111
 #define VS_INFO_MAX (512 * 1024)
 static int vs_on(void) { return access(VS_INFO, R_OK) == 0; }
+static int ultra_on(void) { return !disabled() && vs_on() && access(ULTRA_FLAG, R_OK) == 0; }
 
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one) */
 static void vs_info(void *info)
@@ -757,17 +906,6 @@ static const void *cfl_displays(const struct cfl *c, const void *info)
  * iOS shows the temperatures in the dock only when it is at the bottom, and this SDK sends no viewAreas at
  * all (side dock). The main display gets one view area, the whole screen (LIVI info.rs area(), as
  * CarPlay Ultra-Lite sends it). Works without the vehicle state; without the file /info is as before. */
-#define DOCK_CONF CPAAC_RUNDIR "/cpaac.dock"
-static int dock_edge(void)
-{
-	char b[8] = {0};
-	int fd = open(DOCK_CONF, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) return -1;
-	ssize_t n = read(fd, b, sizeof b - 1);
-	close(fd);
-	return n > 0 && b[0] >= '0' && b[0] <= '2' ? b[0] - '0' : -1;
-}
-
 static void dock_info(void *info, int edge)
 {
 	static int said;
@@ -787,7 +925,7 @@ static void dock_info(void *info, int edge)
 			cfl_int(&c, boxes[i], "widthPixels", w), cfl_int(&c, boxes[i], "heightPixels", h);
 			cfl_int(&c, boxes[i], "originXPixels", 0), cfl_int(&c, boxes[i], "originYPixels", 0);
 		}
-		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.yes);
+		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.no);
 		cfl_set(&c, area, "safeArea", safe);
 		cfl_int(&c, area, "viewAreaStatusBarEdge", edge);
 		cfl_set(&c, area, "viewAreaTransitionControl", *c.no);
@@ -825,10 +963,94 @@ static const char *cfstr_read(const void *cf, char *buf, size_t cap)
 	return NULL;
 }
 
-/* The displayPanels LIVI sends along with the vehicle description (info.rs add_display_panels, no theme):
- * a panel per display showing its video stream, and an instrument panel without one. */
+/* CarPlay Ultra theme /info rewrite (LIVI info.rs build() + add_display_panels(Some(&ThemeDisplays))):
+ *   - features |= LIVI_ALL_FEATURES, uiSyncInfo = {}
+ *   - displays[0].uuid -> "Center_Display", hidDevices[*].displayUUID -> "Center_Display"
+ *   - displays[1] -> virtual "Cluster_Display" (type 111, 30 fps, drained by alt_screen_listen)
+ *   - displayPanels -> themed "Center_Display" + "Cluster_Display" (showsInstruments + displayPlugins) */
+static void ultra_info(void *info)
+{
+	static int said;
+	struct cfl c;
+	const void *ds = cfl_load(&c) ? cfl_displays(&c, info) : NULL;
+	const void *d0 = ds ? c.at(ds, 0) : NULL;
+	if (!d0) {
+		if (!said++) L("ultra: /info displays[0] missing - left as is");
+		return;
+	}
+	int64_t feat = cfl_num(&c, info, "features") | (int64_t)(FEATURES_ADD | LIVI_ALL_FEATURES);
+	cfl_int(&c, info, "features", feat);
+	if (!cfl_get(&c, info, "uiSyncInfo")) cfl_put(&c, info, "uiSyncInfo", cfl_dict(&c));
+
+	int64_t w = cfl_num(&c, d0, "widthPixels"), h = cfl_num(&c, d0, "heightPixels");
+	int64_t pw = cfl_num(&c, d0, "widthPhysical"), ph = cfl_num(&c, d0, "heightPhysical");
+	int64_t dfeat = cfl_num(&c, d0, "features");
+	if (w <= 0) w = 1920;
+	if (h <= 0) h = 720;
+	if (pw <= 0) pw = 292;
+	if (ph <= 0) ph = 110;
+
+	void *main_d = c.mdcopy(NULL, 0, d0), *clus_d = cfl_dict(&c), *out_ds = cfl_arr(&c);
+	if (main_d && clus_d && out_ds) {
+		cfl_put(&c, main_d, "uuid", c.str(NULL, "Center_Display", 0x08000100));
+		cfl_int(&c, main_d, "features", dfeat ? (dfeat | 0x02) : 10);
+		if (!cfl_get(&c, main_d, "cornerMasks")) cfl_set(&c, main_d, "cornerMasks", *c.no);
+		if (!cfl_get(&c, main_d, "adjacentViewAreas")) cfl_put(&c, main_d, "adjacentViewAreas", cfl_arr(&c));
+		cfl_int(&c, main_d, "uiAppearanceMode", 1), cfl_int(&c, main_d, "uiAppearanceSetting", 0);
+		cfl_int(&c, main_d, "mapAppearanceMode", 1), cfl_int(&c, main_d, "mapAppearanceSetting", 0);
+
+		cfl_put(&c, clus_d, "uuid", c.str(NULL, "Cluster_Display", 0x08000100));
+		cfl_int(&c, clus_d, "type", STREAM_TYPE_ALT_SCREEN);
+		cfl_int(&c, clus_d, "maxFPS", 30);
+		cfl_int(&c, clus_d, "widthPixels", w), cfl_int(&c, clus_d, "heightPixels", h);
+		cfl_int(&c, clus_d, "widthPhysical", pw), cfl_int(&c, clus_d, "heightPhysical", ph);
+		cfl_int(&c, clus_d, "features", 10);
+		cfl_int(&c, clus_d, "primaryInputDevice", 3);
+		cfl_set(&c, clus_d, "cornerMasks", *c.no);
+		cfl_put(&c, clus_d, "adjacentViewAreas", cfl_arr(&c));
+		cfl_int(&c, clus_d, "uiAppearanceMode", 1), cfl_int(&c, clus_d, "uiAppearanceSetting", 0);
+		cfl_int(&c, clus_d, "mapAppearanceMode", 1), cfl_int(&c, clus_d, "mapAppearanceSetting", 0);
+
+		c.add(out_ds, main_d);
+		c.add(out_ds, clus_d);
+		cfl_set(&c, info, "displays", out_ds);
+	}
+	if (main_d) c.rel(main_d);
+	if (clus_d) c.rel(clus_d);
+	if (out_ds) c.rel(out_ds);
+
+	long moved = 0;
+	const void *hids = cfl_get(&c, info, "hidDevices");
+	if (hids && c.tid(hids) == c.atid()) {
+		void *out_hids = cfl_arr(&c);
+		if (out_hids) {
+			long hn = c.count(hids);
+			for (long i = 0; i < hn; i++) {
+				const void *hd = c.at(hids, i);
+				if (c.tid(hd) == c.dtid()) {
+					void *hc = c.mdcopy(NULL, 0, hd);
+					if (hc) {
+						cfl_put(&c, hc, "displayUUID", c.str(NULL, "Center_Display", 0x08000100));
+						cfl_push(&c, out_hids, hc);
+						moved++;
+						continue;
+					}
+				}
+				c.add(out_hids, hd);
+			}
+			cfl_put(&c, info, "hidDevices", out_hids);
+		}
+	}
+	if (!said++)
+		L("ultra: Center_Display + Cluster_Display (%lldx%lld type 111), %ld hidDevices -> Center_Display, uiSyncInfo={}",
+		  (long long)w, (long long)h, moved);
+}
+
+/* The displayPanels LIVI sends along with the vehicle description (info.rs add_display_panels):
+ * - Classic (ultra == 0): a "<uuid>-panel" per display + an unstreamed instrument panel.
+ * - Ultra   (ultra != 0): themed "Center_Display" + "Cluster_Display" (with showsInstruments & displayPlugins). */
 #define VS_CLUSTER_UID "b7e6c5a0-3333-4000-8000-000000000003"
-static void vs_panels(void *info)
+static void vs_panels(void *info, int ultra)
 {
 	static int said;
 	struct cfl c;
@@ -839,18 +1061,20 @@ static void vs_panels(void *info)
 		return;
 	}
 	static const char *const sizes[4] = {"widthPixels", "heightPixels", "widthPhysical", "heightPhysical"};
-	long n = c.count(ds);
-	for (long i = 0; i <= n; i++) {	/* the last round is the instrument panel, sized as the first display */
+	long n = c.count(ds), limit = ultra ? n : (n + 1);
+	for (long i = 0; i < limit; i++) {	/* in classic mode the last round is the instrument panel */
 		const void *d = c.at(ds, i < n ? i : 0);
 		if (c.tid(d) != c.dtid()) continue;
 		const void *uuid = i < n ? cfl_get(&c, d, "uuid") : NULL;
 		char ubuf[96];
 		const char *u = i < n ? cfstr_read(uuid, ubuf, sizeof ubuf) : NULL;
 		if (i < n && !u) continue;
+		int is_alt = (i < n) && (cfl_num(&c, d, "type") == STREAM_TYPE_ALT_SCREEN);
 		void *p = cfl_dict(&c), *props = cfl_arr(&c), *streams = cfl_arr(&c);
 		if (p && props && streams) {
 			char uid[96];
-			snprintf(uid, sizeof uid, "%s-panel", i < n ? u : VS_CLUSTER_UID);
+			if (ultra) snprintf(uid, sizeof uid, "%s", u);
+			else snprintf(uid, sizeof uid, "%s-panel", i < n ? u : VS_CLUSTER_UID);
 			cfl_put(&c, p, "uid", c.str(NULL, uid, 0x08000100));
 			for (int k = 0; k < 4; k++) cfl_int(&c, p, sizes[k], cfl_num(&c, d, sizes[k]));
 			if (i < n) {
@@ -860,6 +1084,20 @@ static void vs_panels(void *info)
 					cfl_int(&c, s, "originXPixels", 0), cfl_int(&c, s, "originYPixels", 0), cfl_int(&c, s, "zIndex", 0);
 				}
 				cfl_push(&c, streams, s);
+				if (ultra && is_alt) {
+					cfl_push(&c, props, c.str(NULL, "showsInstruments", 0x08000100));
+					void *pl = cfl_dict(&c), *pls = cfl_arr(&c), *vs = cfl_arr(&c);
+					if (pl && pls && vs) {
+						c.add(vs, uuid);
+						cfl_put(&c, pl, "uid", c.str(NULL, uid, 0x08000100));
+						cfl_set(&c, pl, "videoStreams", vs);
+						c.add(pls, pl);
+						cfl_set(&c, p, "displayPlugins", pls);
+					}
+					if (vs) c.rel(vs);
+					if (pl) c.rel(pl);
+					if (pls) c.rel(pls);
+				}
 			} else {
 				cfl_push(&c, props, c.str(NULL, "showsInstruments", 0x08000100));
 				void *pl = cfl_dict(&c), *pls = cfl_arr(&c);
@@ -881,7 +1119,7 @@ static void vs_panels(void *info)
 		if (streams) c.rel(streams);
 	}
 	cfl_set(&c, info, "displayPanels", panels);
-	if (!said++) L("vehicle state: %ld displayPanels added to /info", c.count(panels));
+	if (!said++) L("vehicle state: %ld displayPanels added to /info (ultra=%d)", c.count(panels), ultra);
 	c.rel(panels);
 }
 
@@ -893,10 +1131,12 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (!real) return NULL;
 	void *info = real(a, b, c, d, e, f);
 	int vs = info && !disabled() && vs_on();
+	int ultra = vs && ultra_on();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge >= 0) dock_info(info, edge);
-	if (vs) vs_info(info), vs_panels(info);
+	if (ultra) ultra_info(info);
+	if (vs) vs_info(info), vs_panels(info, ultra);
 	/* with the ~50 kB description in it, one dump is enough */
 	if (!info || dumps >= (vs ? 1 : INFO_DUMPS)) return info;
 	dumps++;
@@ -910,7 +1150,8 @@ EXPORT uint64_t AirPlayGetFeatures(void *a, void *b, void *c, void *d, void *e, 
 	static uint64_t last = ~0ULL;
 	if (!real) real = (GetFeaturesFn)next("AirPlayGetFeatures");
 	if (!real) return 0;
-	uint64_t v = real(a, b, c, d, e, f), out = disabled() ? v : v | FEATURES_ADD;
+	uint64_t add = FEATURES_ADD | (ultra_on() ? LIVI_ALL_FEATURES : 0ULL);
+	uint64_t v = real(a, b, c, d, e, f), out = disabled() ? v : (v | add);
 	if (out != last) L("features = 0x%llx -> 0x%llx", (unsigned long long)v, (unsigned long long)out);
 	last = out;
 	return out;
@@ -1371,7 +1612,7 @@ typedef int32_t (*SessSetupFn)(void *session, const void *request, void **respon
  * features named by "enabledFeatures=a,b" in IDS_FILE that the phone offered (session SETUP only). */
 static void enable_features(const void *request, void **response)
 {
-	char buf[256] = {0}, want[96];
+	char buf[256] = {0}, want[192];
 	int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		(void)!read(fd, buf, sizeof buf - 1);
@@ -1387,6 +1628,20 @@ static void enable_features(const void *request, void **response)
 		/* Default to iAPChannel even if cpaac.ids is momentarily being refreshed at boot */
 		snprintf(want, sizeof want, "iAPChannel");
 	}
+	int ultra = ultra_on();
+	if (vs_on() && !strstr(want, "vehicleStateProtocol"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",vehicleStateProtocol");
+	if (ultra && !strstr(want, "altScreen"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",altScreen");
+	if (ultra && !strstr(want, "uiSync"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",uiSync");
+	/* the corner fix's optional features (cpaac.corners), still only those the phone offered */
+	long cm, cva, cfeat;
+	corners_cfg(&cm, &cva, &cfeat);
+	if (cva && !strstr(want, "viewAreas"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
+	if (cfeat && !strstr(want, "cornerMasks"))
+		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
@@ -1404,10 +1659,12 @@ static void enable_features(const void *request, void **response)
 	void *kf = str(NULL, "features", 0x08000100), *ke = str(NULL, "enabledFeatures", 0x08000100);
 	const void *offered = kf ? get(request, kf) : NULL;
 	void *arr = NULL, *copy = NULL;
-	char said[96] = "";
+	char said[192] = "";
 	if (!offered || tid(offered) != atid() || !ke || get(*response, ke)) goto out;
 	char *saveptr = NULL;
 	for (char *tok = strtok_r(want, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+		if (!vs_on() && strcmp(tok, "vehicleStateProtocol") == 0) continue;
+		if (!ultra && (strcmp(tok, "altScreen") == 0 || strcmp(tok, "uiSync") == 0)) continue;
 		long i, c = count(offered);
 		for (i = 0; i < c && !is_type(at(offered, i), tok); i++) ;
 		if (i == c) continue;
@@ -1469,40 +1726,44 @@ EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_l
 
 typedef int32_t (*OpenFn)(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t aad_len,
 			  const void *ct, size_t ct_len, void *pt, const uint8_t *tag);
-/* The type-130 streams the shim serves: the iAP stream, and - vehicle state, only while
- * VS_INFO exists - the phone's two vehicle-state lanes (LIVI stack/data_streams.rs: the normal and the
- * high-priority one), which are decrypted the same way, logged, and answered by iap2vs if it runs. */
-enum { DS_IAP, DS_VS0, DS_VS1, DS_KINDS };
-static const char *const ds_name[DS_KINDS] = {"iAP data stream", "vehicle state 0", "vehicle state 1"};
-static const char *const ds_uuid[DS_KINDS] = {IAP_STREAM_UUID, VS_UUID_NORMAL, VS_UUID_HIGH};
-static const int64_t ds_stream_id[DS_KINDS] = {1, 130, 131};
+/* The type-130 streams the shim serves: the iAP stream, the two vehicle-state lanes (while VS_INFO
+ * exists), and the CarPlay Ultra uiSync lane (while ULTRA_FLAG exists), answered by iap2vs. */
+enum { DS_IAP, DS_VS0, DS_VS1, DS_UISYNC, DS_KINDS };
+static const char *const ds_name[DS_KINDS] = {"iAP data stream", "vehicle state 0", "vehicle state 1", "uiSync"};
+static const char *const ds_uuid[DS_KINDS] = {IAP_STREAM_UUID, VS_UUID_NORMAL, VS_UUID_HIGH, UISYNC_UUID};
+static const int64_t ds_stream_id[DS_KINDS] = {1, 130, 131, 132};
 struct ds { void *owner; int lfd; int kind; unsigned gen; uint8_t key[32], wkey[32]; /* phone -> car, car -> phone */ };
 static volatile unsigned g_ds_gen[DS_KINDS];
 static void *g_ds_owner[DS_KINDS];
+static volatile unsigned g_alt_gen;
+static void *g_alt_owner;
+static int g_alt_cfd = -1;
 static pthread_mutex_t g_ds_owner_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ds_cfd = -1;	/* the iAP stream's connection */
 static unsigned long g_ds_in;
 
-/* ---- answering on the vehicle-state lanes (LIVI iap_tunnel.rs duplex()) ----
+/* ---- answering on the vehicle-state & uiSync lanes (LIVI iap_tunnel.rs duplex()) ----
  * The phone's messages go to iap2vs over VS_UP, its answers come back over VS_DOWN; both carry
- * ['V' 'S' lane 0][session tag u32 BE][length u32 BE][OPACK message]. An answer leaves as an 'asyn' 'cmnd'
- * package on its lane, a 'sync' package from the phone also gets an empty 'rply'; sealed like the phone's
- * frames, under "DataStream-Input-Encryption-Key" and a frame counter of our own. No FIFOs: listen only. */
+ * ['V' 'S' lane 0][session tag u32 BE][length u32 BE][OPACK message] (lane 0/1 = vehicleState, 2 = uiSync).
+ * An answer leaves as an 'asyn' 'cmnd' package on its lane, a 'sync' package from the phone also gets an
+ * empty 'rply'; sealed like the phone's frames, under "DataStream-Input-Encryption-Key". */
 #define VS_UP CPAAC_RUNDIR "/cpvs.up"
 #define VS_DOWN CPAAC_RUNDIR "/cpvs.down"
 #define VS_FRAME 0x4000
 #define VS_MSG_MAX (1u << 22)
 typedef int32_t (*SealFn)(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t aad_len,
 			  const void *pt, size_t pt_len, void *ct, uint8_t *tag);
-static struct vs_tx { pthread_mutex_t mu; void *owner; int fd; uint64_t ctr; uint8_t key[32]; } g_vs_tx[2] = {
-	{PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}}, {PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}}};
+static struct vs_tx { pthread_mutex_t mu; void *owner; int fd; uint64_t ctr; uint8_t key[32]; } g_vs_tx[3] = {
+	{PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}},
+	{PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}},
+	{PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}}};
 static int g_vs_up = -1;
 static unsigned g_vs_session;	/* + 1 at every session teardown / new session setup */
 static uint32_t vs_tag(void) { return ((uint32_t)getpid() << 12) + __atomic_load_n(&g_vs_session, __ATOMIC_ACQUIRE); }
 
 static int ds_shutdown_session(void *session)
 {
-	int any_owned = 0;
+	int any_owned = 0, alt_owned = 0;
 	pthread_mutex_lock(&g_ds_owner_mu);
 	for (int k = 0; k < DS_KINDS; k++) {
 		if (!session || g_ds_owner[k] == session) {
@@ -1510,6 +1771,11 @@ static int ds_shutdown_session(void *session)
 			__atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
 			any_owned = 1;
 		}
+	}
+	if (!session || g_alt_owner == session) {
+		g_alt_owner = NULL;
+		__atomic_add_fetch(&g_alt_gen, 1u, __ATOMIC_ACQ_REL);
+		alt_owned = 1;
 	}
 	pthread_mutex_unlock(&g_ds_owner_mu);
 	if (any_owned) {
@@ -1520,7 +1786,11 @@ static int ds_shutdown_session(void *session)
 		ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
 		if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
 	}
-	for (int lane = 0; lane < 2; lane++) {
+	if (!session || alt_owned) {
+		int acfd = __atomic_exchange_n(&g_alt_cfd, -1, __ATOMIC_ACQ_REL);
+		if (acfd >= 0) (void)shutdown(acfd, SHUT_RDWR);
+	}
+	for (int lane = 0; lane < 3; lane++) {
 		struct vs_tx *vt = &g_vs_tx[lane];
 		pthread_mutex_lock(&vt->mu);
 		if (vt->fd >= 0 && (!session || vt->owner == session)) {
@@ -1593,7 +1863,7 @@ static void *vs_down_thread(void *arg)
 	while (vs_read(fd, h, 12) == 0) {
 		uint32_t n;
 		while (n = (uint32_t)h[8] << 24 | (uint32_t)h[9] << 16 | (uint32_t)h[10] << 8 | h[11],
-		       h[0] != 'V' || h[1] != 'S' || h[2] > 1 || h[3] || n > VS_MSG_MAX) {
+		       h[0] != 'V' || h[1] != 'S' || h[2] > 2 || h[3] || n > VS_MSG_MAX) {
 			memmove(h, h + 1, 11);	/* iap2vs was restarted halfway through a message */
 			if (vs_read(fd, h + 11, 1) != 0) goto out;
 		}
@@ -1603,7 +1873,7 @@ static void *vs_down_thread(void *arg)
 		int lane = h[2], st = -1;
 		if (tag == vs_tag()) {
 			st = vs_send(lane, "asyn", "cmnd", NULL, body, n);
-			if (st != 0) lane = !lane, st = vs_send(lane, "asyn", "cmnd", NULL, body, n);
+			if (st != 0 && lane <= 1) lane = !lane, st = vs_send(lane, "asyn", "cmnd", NULL, body, n);
 		}
 		if (++sent <= VS_LOG_PKGS || sent % 200 == 0 || st != 0)
 			L("vehicle state %d: -> answer #%lu, %u B%s", lane, sent, n,
@@ -1665,7 +1935,7 @@ static void vs_forward(int lane, const unsigned char *body, uint32_t n)
 
 /* one vehicle-state package from the phone: logged (header + the first bytes of its OPACK body) and
  * appended whole to VS_DUMP (capped) for decoding off the car */
-static unsigned long g_vs_pkgs[2];
+static unsigned long g_vs_pkgs[3];
 static void vs_package(int lane, const unsigned char *h, uint32_t size)
 {
 	unsigned long n = __atomic_add_fetch(&g_vs_pkgs[lane], 1ul, __ATOMIC_RELAXED);
@@ -1838,7 +2108,7 @@ static int ds_wanted(const void *request, struct ds_want *out, int max)
 	if (!str || !get || !count || !at || !num || !rel) return 0;
 	void *ks = str(NULL, "streams", 0x08000100), *kt = str(NULL, "type", 0x08000100),
 	     *ku = str(NULL, "clientTypeUUID", 0x08000100), *kd = str(NULL, "seed", 0x08000100);
-	int found = 0, vs = vs_on();
+	int found = 0, vs = vs_on(), ultra = ultra_on();
 	const void *streams = ks ? get(request, ks) : NULL;
 	for (long i = 0; streams && kt && ku && kd && i < count(streams) && found < max; i++) {
 		const void *e = at(streams, i), *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
@@ -1846,8 +2116,12 @@ static int ds_wanted(const void *request, struct ds_want *out, int max)
 		if (!t || !num(t, 4 /* kCFNumberSInt64Type */, &type) || type != 130 || !u || !sd || !num(sd, 4, &v)) continue;
 		for (int k = 0; k < DS_KINDS; k++) {
 			if (!is_type(u, ds_uuid[k])) continue;
-			if (k != DS_IAP && !vs) {
+			if ((k == DS_VS0 || k == DS_VS1) && !vs) {
 				L("%s: SETUP offered but the vehicle state is off - left to the SDK", ds_name[k]);
+				break;
+			}
+			if (k == DS_UISYNC && !ultra) {
+				L("%s: SETUP offered but CarPlay Ultra is off - left to the SDK", ds_name[k]);
 				break;
 			}
 			out[found].kind = k, out[found].seed = (uint64_t)v, found++;
@@ -2000,13 +2274,184 @@ static void data_stream_setup(void *session, const void *request, void **respons
 	if (*response && rel) rel(*response);
 	*response = reply;
 }
+
+/* ---- CarPlay Ultra virtual cluster stream (type 111, STREAM_ALT_SCREEN) ----
+ * The Gen5W_L 320.17 SDK's AirPlayReceiverSessionSetup rejects stream type 111 with
+ * "Unsupported stream type". When CarPlay Ultra is active, we strip {type: 111} from
+ * request["streams"] before calling real() (skipping real() altogether if 111 was the sole stream
+ * in that SETUP step), accept the phone's virtual cluster H.264 TCP connection on an ephemeral
+ * dual-stack port, discard its bytes cleanly, and return {type: 111, dataPort: port} in response. */
+struct alt_sink { int lfd; unsigned gen; };
+
+static void *alt_screen_thread(void *arg)
+{
+	struct alt_sink *a = arg;
+	unsigned char *buf = malloc(65536);
+	while (buf && a->gen == g_alt_gen) {
+		struct pollfd pf = {a->lfd, POLLIN, 0};
+		int pr = poll(&pf, 1, 500);
+		if (pr == 0) continue;
+		if (pr < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (a->gen != g_alt_gen) break;
+		int cfd = accept(a->lfd, NULL, NULL);
+		if (cfd < 0) {
+			if (errno == EINTR || errno == EAGAIN) continue;
+			break;
+		}
+		if (a->gen != g_alt_gen) { close(cfd); break; }
+		int old = __atomic_exchange_n(&g_alt_cfd, cfd, __ATOMIC_ACQ_REL);
+		if (old >= 0 && old != cfd) (void)shutdown(old, SHUT_RDWR);
+		L("ultra cluster (type 111): phone connected");
+		unsigned long long bytes = 0;
+		for (;;) {
+			struct pollfd cp = {cfd, POLLIN, 0};
+			int q = poll(&cp, 1, 1000);
+			if (q < 0 && errno == EINTR) continue;
+			if (q == 0) {
+				if (a->gen != g_alt_gen) break;
+				continue;
+			}
+			ssize_t r = q < 0 ? -1 : recv(cfd, buf, 65536, 0);
+			if (r <= 0) break;
+			bytes += (unsigned long long)r;
+		}
+		int exp = cfd;
+		__atomic_compare_exchange_n(&g_alt_cfd, &exp, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+		close(cfd);
+		L("ultra cluster (type 111): connection closed (%llu bytes drained)", bytes);
+	}
+	close(a->lfd);
+	free(buf);
+	free(a);
+	return NULL;
+}
+
+static int alt_screen_listen(void *session, int *port_out)
+{
+	struct alt_sink *a = calloc(1, sizeof *a);
+	if (!a) return -1;
+	a->lfd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int no = 0, yes = 1;
+	struct sockaddr_in6 sa = {.sin6_family = AF_INET6};
+	socklen_t sl = sizeof sa;
+	if (a->lfd < 0 || setsockopt(a->lfd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof no) != 0 ||
+	    setsockopt(a->lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) != 0 ||
+	    bind(a->lfd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(a->lfd, 2) != 0 ||
+	    getsockname(a->lfd, (struct sockaddr *)&sa, &sl) != 0) {
+		L("ultra cluster (type 111): listener failed (errno %d)", errno);
+		if (a->lfd >= 0) close(a->lfd);
+		free(a);
+		return -1;
+	}
+	pthread_mutex_lock(&g_ds_owner_mu);
+	g_alt_owner = session;
+	a->gen = __atomic_add_fetch(&g_alt_gen, 1u, __ATOMIC_ACQ_REL);
+	pthread_mutex_unlock(&g_ds_owner_mu);
+	pthread_t t;
+	if (pthread_create(&t, NULL, alt_screen_thread, a) != 0) {
+		L("ultra cluster (type 111): thread failed");
+		close(a->lfd);
+		free(a);
+		return -1;
+	}
+	pthread_detach(t);
+	*port_out = ntohs(sa.sin6_port);
+	L("ultra cluster (type 111): SETUP answered - draining on port %d", *port_out);
+	return 0;
+}
+
+static int alt_screen_filter_request(void *session, const void *request, void **filtered_out, int *only_alt_out, int *port_out)
+{
+	struct cfl c;
+	if (!request || !cfl_load(&c)) return 0;
+	const void *streams = cfl_get(&c, request, "streams");
+	if (!streams || c.tid(streams) != c.atid()) return 0;
+	long n = c.count(streams), has_alt = 0;
+	for (long i = 0; i < n; i++) {
+		const void *e = c.at(streams, i);
+		if (c.tid(e) == c.dtid() && cfl_num(&c, e, "type") == STREAM_TYPE_ALT_SCREEN) has_alt = 1;
+	}
+	if (!has_alt) return 0;
+	if (alt_screen_listen(session, port_out) != 0) return 0;
+	void *rem = cfl_arr(&c);
+	if (!rem) return 0;
+	for (long i = 0; i < n; i++) {
+		const void *e = c.at(streams, i);
+		if (c.tid(e) == c.dtid() && cfl_num(&c, e, "type") == STREAM_TYPE_ALT_SCREEN) continue;
+		c.add(rem, e);
+	}
+	if (c.count(rem) == 0) {
+		c.rel(rem);
+		*only_alt_out = 1;
+		*filtered_out = NULL;
+		return 1;
+	}
+	void *copy = c.mdcopy(NULL, 0, request);
+	if (!copy) {
+		c.rel(rem);
+		return 0;
+	}
+	cfl_put(&c, copy, "streams", rem);
+	*only_alt_out = 0;
+	*filtered_out = copy;
+	return 1;
+}
+
+static void alt_screen_append_reply(void **response, int port)
+{
+	struct cfl c;
+	if (!response || !cfl_load(&c)) return;
+	void *top = *response ? c.mdcopy(NULL, 0, *response) : cfl_dict(&c);
+	const void *had = *response ? cfl_get(&c, *response, "streams") : NULL;
+	void *arr = cfl_arr(&c), *e = cfl_dict(&c);
+	if (top && arr && e) {
+		if (had && c.tid(had) == c.atid()) {
+			long hn = c.count(had);
+			for (long i = 0; i < hn; i++) c.add(arr, c.at(had, i));
+		}
+		cfl_int(&c, e, "type", STREAM_TYPE_ALT_SCREEN);
+		cfl_int(&c, e, "dataPort", port);
+		c.add(arr, e);
+		cfl_set(&c, top, "streams", arr);
+		if (*response) c.rel(*response);
+		*response = top;
+		top = NULL;
+	}
+	if (e) c.rel(e);
+	if (arr) c.rel(arr);
+	if (top) c.rel(top);
+}
+
 EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, void **response)
 {
 	static SessSetupFn real;
 	static int dumps;
 	if (!real) real = (SessSetupFn)next("AirPlayReceiverSessionSetup");
 	if (!real) return ERR_PARAM;
-	int32_t st = real(session, request, response);
+	int wireless = !disabled() && session_is_wireless(session);
+	void *filtered = NULL;
+	int had_alt = 0, only_alt = 0, alt_port = 0;
+	if (wireless && request && response && ultra_on()) {
+		had_alt = alt_screen_filter_request(session, request, &filtered, &only_alt, &alt_port);
+	}
+	int32_t st;
+	if (had_alt && only_alt) {
+		*response = NULL;
+		alt_screen_append_reply(response, alt_port);
+		st = *response ? 0 : ERR_PARAM;
+	} else {
+		st = real(session, filtered ? filtered : request, response);
+		if (filtered) {
+			void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+			if (rel) rel(filtered);
+		}
+		if (st == 0 && had_alt) {
+			alt_screen_append_reply(response, alt_port);
+		}
+	}
 	if (st == 0 && request && response && !disabled()) {
 		if (session_is_wireless(session)) {
 			/* If an older session hung without TEARDOWN and a new wireless session starts SETUP,

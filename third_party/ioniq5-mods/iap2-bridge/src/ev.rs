@@ -67,6 +67,8 @@ const BASE_ENERGY_W_PER_H: [u64; 21] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvProfile {
     pub battery_wh: u32,
+    pub auto_capacity: bool,
+    pub explicit_peak_dc: bool,
     pub plugs: String,
     pub wh_per_km: u32,
     pub is_2d: bool,
@@ -100,6 +102,56 @@ fn default_peak_dc_w(battery_wh: u32, is_2d: bool) -> u32 {
     } else {
         235_000
     }
+}
+
+/// Default DC peak power when `auto_capacity` learned usable Wh from BMS (`0x25C`):
+/// usable capacity is ~91-95% of nominal pack kWh (e.g. ~66 kWh usable on a 72.6 kWh E-GMP pack,
+/// ~50 kWh usable on a 53 kWh Standard Range pack), so >58.5 kWh usable on 3Gen E-GMP maps to 235 kW.
+fn auto_usable_peak_dc_w(usable_wh: u32, is_2d: bool) -> u32 {
+    if is_2d || usable_wh <= 47_000 {
+        85_000
+    } else if usable_wh <= 58_500 {
+        180_000
+    } else {
+        235_000
+    }
+}
+
+fn has_explicit_dc_watts(raw: &str) -> bool {
+    for entry in raw.split(',') {
+        let Some((name, watts)) = entry.trim().split_once(':') else {
+            continue;
+        };
+        let Ok(w) = watts.trim().parse::<u32>() else {
+            continue;
+        };
+        if w == 0 {
+            continue;
+        }
+        let is_dc = matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "combo1"
+                | "ccs1"
+                | "combo2"
+                | "ccs2"
+                | "chademo"
+                | "gbt"
+                | "gbtdc"
+                | "gbt_dc"
+                | "gbt-dc"
+                | "teslasupercharger"
+                | "nacs"
+                | "nacsdc"
+                | "nacs_dc"
+                | "nacs-dc"
+                | "tesla"
+                | "j3400"
+        );
+        if is_dc {
+            return true;
+        }
+    }
+    false
 }
 
 /// Normalize human-friendly connector aliases in `ev_plugs` (e.g. `CCS1`, `CCS2`, `Type2`,
@@ -143,6 +195,23 @@ pub fn normalize_plugs_str(raw: &str, default_dc_w: u32) -> String {
     items.join(",")
 }
 
+/// Detect market region from Gen5W_L firmware version files when `ev_plugs` is unset:
+/// `.USA.` / `.CAN.` / `.KOR.` default to CCS1 (`Combo1`) + `J1772`; EU/AU/Global default to CCS2 (`Combo2`) + `Mennekes`.
+fn detect_default_ccs1_market() -> bool {
+    for path in ["/etc/version.info", "/etc/sw_version", "/app/data/version.info"] {
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            let up = txt.to_ascii_uppercase();
+            if up.contains(".USA.") || up.contains(".CAN.") || up.contains(".KOR.") {
+                return true;
+            }
+            if up.contains(".EUR.") || up.contains(".AUS.") || up.contains(".GBR.") {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 impl EvProfile {
     pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
         Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d)
@@ -154,6 +223,8 @@ impl EvProfile {
         hud_units: &str,
         is_2d: bool,
     ) -> Self {
+        let auto_capacity = ev_battery_kwh.is_none();
+        let explicit_peak_dc = ev_plugs.is_some_and(has_explicit_dc_watts);
         let battery_wh = ev_battery_kwh
             .map(|k| (k * 1000.0).round() as u32)
             .unwrap_or(if is_2d { 49_000 } else { BATTERY_WH });
@@ -161,7 +232,13 @@ impl EvProfile {
         let plugs = ev_plugs
             .map(|s| normalize_plugs_str(s, default_dc_w))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("Combo2:{default_dc_w},Mennekes:10900"));
+            .unwrap_or_else(|| {
+                if detect_default_ccs1_market() {
+                    format!("Combo1:{default_dc_w},J1772:10900")
+                } else {
+                    format!("Combo2:{default_dc_w},Mennekes:10900")
+                }
+            });
         let wh_per_km = if is_2d { 150 } else { WH_PER_KM };
         let imperial_dte = hud_units.eq_ignore_ascii_case("imperial");
 
@@ -197,6 +274,8 @@ impl EvProfile {
 
         Self {
             battery_wh,
+            auto_capacity,
+            explicit_peak_dc,
             plugs,
             wh_per_km,
             is_2d,
@@ -344,21 +423,49 @@ pub fn aa_ev_connectors(plugs_str: &str) -> Vec<u8> {
 
 /// Encode clean-room protobuf `VehicleEnergyModelData` (Android Auto GAL Sensor 23 / 25)
 /// in base SI units (Wh, W, m/s, N, degC, s) for Google Maps EV Routing & arrival battery forecast.
+#[cfg(test)]
 pub fn encode_aa_energy_model(profile: &EvProfile, current_wh: u32) -> Vec<u8> {
-    let cap_wh = profile.battery_wh.max(1_000);
+    encode_aa_energy_model_live(profile, current_wh, profile.battery_wh, None)
+}
+
+pub fn encode_aa_energy_model_live(
+    profile: &EvProfile,
+    current_wh: u32,
+    capacity_wh: u32,
+    tel: Option<&EvTelemetry>,
+) -> Vec<u8> {
+    let cap_wh = capacity_wh.max(1_000);
     // Google Maps drops the model if battery_level_wh == 0; clamp to >= 100 Wh.
     let level_wh = current_wh.max(100).min(cap_wh);
 
+    let outside_c = tel
+        .and_then(|t| t.outside_temp_c)
+        .map(|c| c.clamp(-40.0, 60.0))
+        .unwrap_or(20.0);
+    let battery_c = tel
+        .and_then(|t| t.battery_temp_c.or(t.outside_temp_c))
+        .map(|c| c.clamp(-40.0, 65.0))
+        .unwrap_or(22.0);
+    // GAL HvacStatus enum: 1 = OFF_HVAC_STATUS, 2 = ON_HVAC_STATUS
+    let hvac_status: u64 = if tel.and_then(|t| t.hvac_on) == Some(true) {
+        2
+    } else {
+        1
+    };
+    // Dry air density (kg/m^3) at sea level scaled from 20 C (293.15 K -> 1.225) by ideal gas law
+    // so winter highway aerodynamic drag accurately reflects denser cold air.
+    let air_density = (1.225_f32 * (293.15_f32 / (273.15_f32 + outside_c))).clamp(1.00, 1.55);
+
     let mut out = Vec::with_capacity(768);
 
-    // Field 1: VehicleEnergyInfo (current battery energy, capacity, reference ambient state)
+    // Field 1: VehicleEnergyInfo (current battery energy, capacity, live HVAC & temperature state)
     let mut info = Vec::with_capacity(48);
     pb_wrapped_u64(&mut info, 3, level_wh as u64);
     pb_wrapped_u64(&mut info, 4, cap_wh as u64);
-    pb_u64(&mut info, 5, 1); // OFF_HVAC_STATUS (baseline auxiliary load modeled in field 7)
-    pb_f32(&mut info, 6, 1.225); // ISO standard air density (kg/m^3)
-    pb_f32(&mut info, 7, 20.0); // ambient reference temperature (degC)
-    pb_f32(&mut info, 8, 22.0); // battery pack reference temperature (degC)
+    pb_u64(&mut info, 5, hvac_status);
+    pb_f32(&mut info, 6, air_density);
+    pb_f32(&mut info, 7, outside_c);
+    pb_f32(&mut info, 8, battery_c);
     pb_bytes(&mut out, 1, &info);
 
     // Field 2: Coastdown road-load polynomial F(v) = A + B*v + C*v^2 (N, N*s/m, N*s^2/m^2)
@@ -398,7 +505,12 @@ pub fn encode_aa_energy_model(profile: &EvProfile, current_wh: u32) -> Vec<u8> {
     pb_bytes(&mut out, 3, &dt_map);
 
     // Field 4: DC fast-charging power curve (energy_wh -> max_power_w)
-    let (energy_axis, charge_axis, _) = charging_axes(cap_wh, profile.peak_dc_w.max(25_000));
+    let effective_dc_w = if profile.explicit_peak_dc || !profile.auto_capacity {
+        profile.peak_dc_w.max(25_000)
+    } else {
+        auto_usable_peak_dc_w(cap_wh, profile.is_2d)
+    };
+    let (energy_axis, charge_axis, _) = charging_axes(cap_wh, effective_dc_w);
     let mut chg_curve = Vec::with_capacity(128);
     for (&e_wh, &p_w) in energy_axis.iter().zip(charge_axis.iter()) {
         let mut pt = Vec::with_capacity(12);
@@ -408,12 +520,18 @@ pub fn encode_aa_energy_model(profile: &EvProfile, current_wh: u32) -> Vec<u8> {
     }
     pb_bytes(&mut out, 4, &chg_curve);
 
-    // Field 5: HV pack I^2*R internal losses vs battery power (W, sint32)
-    let (r_ohm, v_nom): (f64, f64) = if profile.is_2d {
+    // Field 5: HV pack I^2*R internal losses vs battery power (W, sint32), cold-temperature compensated
+    let (base_r_ohm, v_nom): (f64, f64) = if profile.is_2d {
         (0.065, 310.0)
     } else {
         (0.055, 697.0)
     };
+    let cold_r_mult = if battery_c < 20.0 {
+        1.0 + f64::from((20.0 - battery_c).clamp(0.0, 35.0)) * 0.025
+    } else {
+        1.0
+    };
+    let r_ohm = base_r_ohm * cold_r_mult;
     const BATT_POWERS_W: [i32; 8] = [-100_000, -50_000, -20_000, 0, 20_000, 50_000, 100_000, 180_000];
     let mut pack_losses = Vec::with_capacity(96);
     for &bp in &BATT_POWERS_W {
@@ -500,7 +618,8 @@ pub fn build_aa_ev_snapshot_bytes(
 
     let (flags, soc_u8, range_km, model_bytes) = if let Some(soc) = soc {
         let e3 = (soc * 1000.0).round() as u32;
-        let wh = (profile.battery_wh as u64 * e3 as u64 / 100_000) as u32;
+        let cap_wh = tel.effective_capacity_wh(profile);
+        let wh = tel.effective_energy_wh(profile, e3, fixed_soc.is_some());
         let range = fixed_range
             .or(tel.range_km)
             .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
@@ -513,7 +632,7 @@ pub fn build_aa_ev_snapshot_bytes(
             fl |= AA_EV_FLAG_CHARGING;
         }
         let pct_u8 = (soc.round() as i32).clamp(0, 100) as u8;
-        let model = encode_aa_energy_model(profile, wh);
+        let model = encode_aa_energy_model_live(profile, wh, cap_wh, Some(tel));
         (fl, pct_u8, range, model)
     } else {
         (0u8, 0u8, 0u16, Vec::new())
@@ -632,11 +751,68 @@ pub struct EvTelemetry {
     pub has_bms_200ms: bool,
     pub has_obc_status: bool,
     pub clu_imperial: Option<bool>,
+    pub outside_temp_c: Option<f32>,
+    pub battery_temp_c: Option<f32>,
+    pub bms_energy_wh: Option<u32>,
+    pub learned_capacity_wh: Option<u32>,
+    pub hvac_on: Option<bool>,
+    pub hvac_run_field: Option<u8>,
+    pub hvac_blower: Option<u8>,
+    pub hvac_temp_shown: Option<bool>,
 }
 
 impl EvTelemetry {
     pub fn is_charging(&self) -> bool {
         self.charging.unwrap_or(false) || self.dc_charging || self.ac_charging
+    }
+
+    pub fn effective_capacity_wh(&self, profile: &EvProfile) -> u32 {
+        if profile.auto_capacity {
+            self.learned_capacity_wh.unwrap_or(profile.battery_wh)
+        } else {
+            profile.battery_wh
+        }
+    }
+
+    pub fn effective_energy_wh(&self, profile: &EvProfile, e3: u32, is_fixed_soc: bool) -> u32 {
+        let cap_wh = self.effective_capacity_wh(profile);
+        if !is_fixed_soc
+            && let Some(bms_wh) = self.bms_energy_wh
+            && (profile.auto_capacity || bms_wh <= cap_wh)
+        {
+            return bms_wh.min(cap_wh);
+        }
+        (cap_wh as u64 * e3 as u64 / 100_000) as u32
+    }
+
+    fn refresh_learned_capacity(&mut self) {
+        if let (Some(wh), Some(soc)) = (self.bms_energy_wh, self.soc_pct)
+            && (25.0..=100.0).contains(&soc)
+        {
+            let est = ((f64::from(wh) * 100.0) / soc).round() as u32;
+            if (32_000..=92_000).contains(&est) {
+                self.learned_capacity_wh = Some(match self.learned_capacity_wh {
+                    Some(prev) => ((u64::from(prev) * 3 + u64::from(est) + 2) / 4) as u32,
+                    None => est,
+                });
+            }
+        }
+    }
+
+    fn refresh_hvac(&mut self) {
+        if self.hvac_blower.is_some_and(|b| b > 0) {
+            self.hvac_on = Some(true);
+            return;
+        }
+        match self.hvac_run_field {
+            Some(1) => self.hvac_on = Some(true),
+            Some(2) => self.hvac_on = Some(false),
+            _ => {
+                if let Some(shown) = self.hvac_temp_shown {
+                    self.hvac_on = Some(shown);
+                }
+            }
+        }
     }
 
     pub fn apply_can_frame(
@@ -668,13 +844,42 @@ impl EvTelemetry {
                 | 0x0AC2_B501
                 | 0x0C83_2501
                 | 0x0942_5A02
+                | 0x0E03_8001
+                | 0x0E03_8301
+                | 0x0E03_8401
         );
+        // Climate HVAC run-state frames (shared across 29-bit CAN-FD and 11-bit CAN)
+        match id {
+            0x380 | 0x0E03_8001 if data.len() >= 8 => {
+                self.hvac_temp_shown = Some(data[3] != 0 && data[3] != 0xFF);
+                self.refresh_hvac();
+            }
+            0x383 | 0x0E03_8301 if data.len() >= 8 => {
+                let r = data[4] & 0x03;
+                if matches!(r, 1 | 2) {
+                    self.hvac_run_field = Some(r);
+                    self.refresh_hvac();
+                }
+            }
+            0x384 | 0x0E03_8401 if data.len() >= 8 => {
+                self.hvac_blower = Some(data[3] & 0x0F);
+                self.refresh_hvac();
+            }
+            _ => {}
+        }
         if is_canfd_29 || !is_2d {
             match id {
                 0x2FC | 0x0BC2_FA02 if data.len() >= 8 => {
                     if data[7] <= 200 {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
                         self.has_disp_soc = true;
+                        if id == 0x2FC && data[7] > 0 {
+                            let tc = data[2] as i8;
+                            if (-40..=85).contains(&tc) && (tc != 0 || self.battery_temp_c.is_some()) {
+                                self.battery_temp_c = Some(f32::from(tc));
+                            }
+                        }
+                        self.refresh_learned_capacity();
                     }
                 }
                 0x0C83_2001 if data.len() >= 8 => {
@@ -703,6 +908,8 @@ impl EvTelemetry {
                     if (1..=0xFD).contains(&data[3]) {
                         self.ac_charging = true;
                         self.charging = Some(true);
+                    } else if data[3] == 0 && !self.has_obc_status {
+                        self.ac_charging = false;
                     }
                 }
                 0x2B7 | 0x0AC2_B502 if data.len() >= 2 => {
@@ -718,22 +925,27 @@ impl EvTelemetry {
                         self.has_vcu_dte = true;
                     }
                 }
-                0x226 | 0x0882_2501 if data.len() >= 6 => {
-                    let unit = (data[5] >> 4) & 0x03;
-                    if unit == 1 {
-                        self.clu_imperial = Some(false);
-                    } else if unit == 2 {
-                        self.clu_imperial = Some(true);
+                0x226 | 0x0882_2501 if data.len() >= 4 => {
+                    if data[3] <= 140 && (data[3] != 0 || self.outside_temp_c.is_some()) {
+                        self.outside_temp_c = Some((i32::from(data[3]) - 40) as f32);
                     }
-                    let clu_dte = u16::from_le_bytes([data[4], data[5] & 0x03]);
-                    if !self.has_vcu_dte && (1..=1022).contains(&clu_dte) {
-                        let imp = imperial_dte || self.clu_imperial == Some(true);
-                        let km = if imp {
-                            ((clu_dte as u32 * 1609 + 500) / 1000) as u16
-                        } else {
-                            clu_dte
-                        };
-                        self.range_km = Some(km);
+                    if data.len() >= 6 {
+                        let unit = (data[5] >> 4) & 0x03;
+                        if unit == 1 {
+                            self.clu_imperial = Some(false);
+                        } else if unit == 2 {
+                            self.clu_imperial = Some(true);
+                        }
+                        let clu_dte = u16::from_le_bytes([data[4], data[5] & 0x03]);
+                        if !self.has_vcu_dte && (1..=1022).contains(&clu_dte) {
+                            let imp = imperial_dte || self.clu_imperial == Some(true);
+                            let km = if imp {
+                                ((clu_dte as u32 * 1609 + 500) / 1000) as u16
+                            } else {
+                                clu_dte
+                            };
+                            self.range_km = Some(km);
+                        }
                     }
                 }
                 0x2B6 | 0x0AC2_B501 if data.len() >= 5 => {
@@ -759,7 +971,18 @@ impl EvTelemetry {
                 0x25C | 0x0942_5A02 if !data.is_empty() => {
                     let dc = (data[0] >> 4) & 0x03;
                     if dc <= 1 {
-                        self.dc_charging = dc == 1;
+                        // On 29-bit CAN-FD IONIQ 6, 0x0942_5A02 (0x25A chunk 2) can carry bits 5:4 == 1
+                        // while unplugged; 0x0C83_2001 (BMS_01_200MS) is authoritative for active charging.
+                        if id == 0x25C || !self.has_bms_200ms || self.charging != Some(false) {
+                            self.dc_charging = dc == 1;
+                        }
+                    }
+                    if id == 0x25C && data.len() >= 6 {
+                        let units = u16::from_le_bytes([data[4], data[5]]);
+                        if units != 0 && units != 0xFFFF {
+                            self.bms_energy_wh = Some(u32::from(units) * 2);
+                            self.refresh_learned_capacity();
+                        }
                     }
                 }
                 _ => {}
@@ -795,9 +1018,10 @@ pub fn status_value(
     fixed_soc: Option<f64>,
     fixed_range: Option<u16>,
 ) -> serde_json::Value {
+    let cap_wh = tel.effective_capacity_wh(profile);
     let mut map = serde_json::Map::new();
     map.insert("batteryMinWh".into(), serde_json::json!(0));
-    map.insert("batteryMaxWh".into(), serde_json::json!(profile.battery_wh));
+    map.insert("batteryMaxWh".into(), serde_json::json!(cap_wh));
 
     // Hyundai/Kia instrument clusters and EV screens truncate 0.5% BMS Display SoC half-steps
     // (`72.5% -> 72%`), whereas iOS rounds half-up (`72.5% -> 73%`), which could make Apple Maps
@@ -808,7 +1032,7 @@ pub fn status_value(
         .filter(|p| (0.0..=100.0).contains(p));
     if let Some(soc) = soc {
         let e3 = (soc * 1000.0).round() as u32;
-        let wh = (profile.battery_wh as u64 * e3 as u64 / 100_000) as u32;
+        let wh = tel.effective_energy_wh(profile, e3, fixed_soc.is_some());
         let range = fixed_range
             .or(tel.range_km)
             .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
@@ -994,6 +1218,12 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
         0x0AC2_B501,
         0x0C83_2501,
         0x0942_5A02,
+        0x0E03_8001,
+        0x0E03_8301,
+        0x0E03_8401,
+        0x380,
+        0x383,
+        0x384,
     ];
     if is_2d {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
@@ -1598,6 +1828,8 @@ mod tests {
         }
         EvProfile {
             battery_wh,
+            auto_capacity: false,
+            explicit_peak_dc: has_explicit_dc_watts(plugs),
             plugs: plugs.to_string(),
             wh_per_km: if is_2d { 150 } else { 180 },
             is_2d,
@@ -2365,6 +2597,108 @@ mod tests {
         assert_eq!(pnacs.ac_connector, 2); // J1772
         assert!(pnacs.imperial_dte);
         assert_eq!(aa_ev_connectors(&pnacs.plugs), vec![14, 1]);
+
+        // Live winter telemetry: outside -6 C (raw 34), battery -2 C (0xFE), HVAC on (0x383 d4=1),
+        // BMS energy 35,000 Wh at 50% SoC -> auto-learns ~70,000 Wh usable pack capacity
+        let p_auto = EvProfile::from_params(None, None, "metric", false);
+        assert!(p_auto.auto_capacity);
+        let mut tel = EvTelemetry::default();
+        assert!(tel.apply_can_frame(false, false, 0x226, &[0, 0, 0, 34, 0, 0]));
+        assert_eq!(tel.outside_temp_c, Some(-6.0));
+        assert!(tel.apply_can_frame(false, false, 0x2FC, &[0, 0, (-2i8) as u8, 0, 0, 0, 0, 100]));
+        assert_eq!(tel.battery_temp_c, Some(-2.0));
+        let u_bytes = (17_500u16).to_le_bytes(); // * 2 = 35,000 Wh
+        assert!(tel.apply_can_frame(false, false, 0x25C, &[0, 0, 0, 0, u_bytes[0], u_bytes[1]]));
+        assert_eq!(tel.bms_energy_wh, Some(35_000));
+        assert_eq!(tel.learned_capacity_wh, Some(70_000));
+        assert!(tel.apply_can_frame(false, false, 0x383, &[0, 0, 0, 0x10, 0x01, 0, 0, 0]));
+        assert_eq!(tel.hvac_on, Some(true));
+
+        let st = status_value(&p_auto, &tel, None, None);
+        assert_eq!(st["batteryMaxWh"], serde_json::json!(70_000));
+        assert_eq!(st["batteryWh"], serde_json::json!(35_000));
+
+        let snap_live = build_aa_ev_snapshot_bytes(&p_auto, &tel, None, None, 1);
+        let mut tel_warm = tel.clone();
+        tel_warm.outside_temp_c = Some(20.0);
+        tel_warm.battery_temp_c = Some(22.0);
+        tel_warm.hvac_on = Some(false);
+        let snap_warm = build_aa_ev_snapshot_bytes(&p_auto, &tel_warm, None, None, 1);
+        assert_ne!(snap_live, snap_warm, "live winter HVAC/temperature alters AA VehicleEnergyModelData");
+    }
+
+    #[test]
+    fn auto_capacity_preserves_235kw_on_72_6kwh_usable_66kwh_and_honors_explicit_plugs() {
+        let extract_max_dc_w = |model: &[u8]| -> u64 {
+            let top = decode_pb_fields(model);
+            let f4 = top
+                .iter()
+                .find(|(id, _)| *id == 4)
+                .and_then(|(_, v)| match v {
+                    PbVal::Bytes(b) => Some(decode_pb_fields(b)),
+                    _ => None,
+                })
+                .expect("Field 4 charging curve");
+            f4.into_iter()
+                .filter_map(|(_, pv)| match pv {
+                    PbVal::Bytes(b) => {
+                        let pt = decode_pb_fields(b);
+                        pt.into_iter().find_map(|(k, v)| match (k, v) {
+                            (2, PbVal::Varint(w)) => Some(w),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+
+        // 2022 EU IONIQ 5 72.6 kWh nominal (~66,000 Wh learned usable) with auto_capacity
+        let p_auto = EvProfile::from_params(None, None, "metric", false);
+        assert!(p_auto.auto_capacity && !p_auto.explicit_peak_dc);
+        let model_66 = encode_aa_energy_model_live(&p_auto, 33_000, 66_000, None);
+        assert_eq!(extract_max_dc_w(&model_66), 235_000);
+
+        // Standard Range 53 kWh (~50,500 Wh learned usable) with auto_capacity -> 180 kW
+        let model_50 = encode_aa_energy_model_live(&p_auto, 25_000, 50_500, None);
+        assert_eq!(extract_max_dc_w(&model_50), 180_000);
+
+        // Explicit ev_plugs wattage must always win even when auto_capacity is true
+        let p_explicit_235 =
+            EvProfile::from_params(None, Some("Combo2:235000,Mennekes:10900"), "metric", false);
+        assert!(p_explicit_235.auto_capacity && p_explicit_235.explicit_peak_dc);
+        assert_eq!(
+            extract_max_dc_w(&encode_aa_energy_model_live(&p_explicit_235, 33_000, 66_000, None)),
+            235_000
+        );
+
+        let p_explicit_100 =
+            EvProfile::from_params(None, Some("Combo2:100000,Mennekes:10900"), "metric", false);
+        assert!(p_explicit_100.explicit_peak_dc);
+        assert_eq!(
+            extract_max_dc_w(&encode_aa_energy_model_live(&p_explicit_100, 33_000, 74_000, None)),
+            100_000
+        );
+    }
+
+    #[test]
+    fn canfd_29bit_unplugged_09425a02_does_not_flap_charging_when_0c832001_says_idle() {
+        let mut tel = EvTelemetry::default();
+        // Unplugged IONIQ 6 at 91.5% SoC: 0x0C83_2001 reports bms_chg == false
+        assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x00, 0, 0, 183]));
+        assert_eq!(tel.charging, Some(false));
+        assert!(!tel.is_charging());
+
+        // 30 ms later 0x0942_5A02 arrives with d[0] = 0x10 while unplugged: must NOT flap chg=true!
+        assert!(!tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!tel.dc_charging);
+        assert!(!tel.is_charging());
+
+        // When actually DC fast-charging, 0x0C83_2001 sets bms_chg == true and 0x0942_5A02 sets dc_charging == true
+        assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x04, 0, 0, 183]));
+        assert!(tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(tel.dc_charging && tel.is_charging());
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {
