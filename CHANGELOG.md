@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.7`: Live measured auxiliary & battery-heater power forecast for Google Maps on IONIQ 5 (`PR #37`), `72.6 kWh` IONIQ 5 usable-capacity & winter road-load calibration (`PR #38`), and bundle `IONIQ Tools v2.7.1`)
+
+- **Live Measured Auxiliary + Battery-Heater Power Forecast (`field 6` `auxiliary_drain_at_time`) on IONIQ 5 (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #37 by `@Mightyjust`):**
+  - Reads live IONIQ 5 (`NE`) 11-bit auxiliary power from CAN: total HVAC draw on `0x092` (`((d4 >> 4) | ((d5 & 0x3F) << 4)) * 20 W`), 12 V LDC converter draw on `0x257` (`d3 * 10 W`), and battery pre-conditioning heater draw on `0x25D` (`d2 * 100 W`).
+  - Smooths `climate + 12 V` over a 60 s window (`400 W` update step so Google Maps does not trigger spurious reroutes on transient spikes, `30 s` staleness fallback to static `field 7` curve), marks HVAC `ON` when `0x092 >= 150 W` even before event-driven `0x380..0x384` frames arrive, and emits `field 6` (`auxiliary_drain_at_time`) tapering from the live measured draw back to the ambient temperature curve over 15 min (and tapering active battery-heater draw over 30 min — cutting auxiliary energy prediction error during battery heating from `801 Wh` to `137 Wh` over 10 min).
+- **`72.6 kWh` IONIQ 5 Preset Usable Capacity (`68 kWh`) & Cold-Weather Road-Load Calibration (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #38 by `@Mightyjust`):**
+  - When `ev_battery_kwh=72.6` is explicitly configured on an IONIQ 5 (`NE` MY21/22), uses the measured `100 -> 0%` display-usable energy (`68.0 kWh`, keeping `235 kW` peak DC for both Google Maps and Apple Maps) together with a temperature-blended cold-weather coastdown road-load polynomial (`A = 210 N`, `B = 1.75 N*s/m`, `C = 0.452 N*s^2/m^2` at `<= 7 °C`, blending linearly back to `173 / 1.75 / 0.349` at `>= 16 °C`), improving two-drive winter consumption prediction from `26.3%` to `33.5%` vs `34.0%` actual while leaving `auto` mode and all other models/packs untouched.
+
 ## 2026-12-23 (`v1.2.6`: Pause `vbtd` background Bluetooth paging during Wireless CarPlay/AA (`#34`), merge `@Mightyjust` EV Routing telemetry & Google Maps aux-power curve PRs (`#33`, `#35`), fix first-boot RHD `/info` & ventilated-seat cache sync (`#26`), add Swedish (`Svenska`, `sv`), and bundle `IONIQ Tools v2.7.1` with Live EV Split-Screen Dashboard)
 
 - **Pause `vbtd` / `BluetoothHMI` Background Bluetooth Paging During Wireless CarPlay & Android Auto (`third_party/ioniq5-mods/iap2-bridge/src/{vbtd.rs,main.rs}`, reported by `@Fikatje` on 2021 Kia EV6 EU `260128` in Issue #34):**
