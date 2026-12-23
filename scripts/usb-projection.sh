@@ -135,7 +135,7 @@ usb_start(){
     select_vbtd_profile
     [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
     usb_requested || return 1
-    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || return 1
+    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { usb_wifi_failed; return 1; }
     usb_active || return 1
     cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt" || return 1
     chsmack -a '_' "$B/iap2bt" 2>/dev/null || true

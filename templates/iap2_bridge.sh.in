@@ -125,6 +125,24 @@ popup(){ [ -f "$OM/om_popup.sh" ] || return 0
   case "$1 $2" in DONE*NOT*|DONE*DOWN*) t="Wireless CarPlay $MODE - check the log";; DONE*) t="Wireless CarPlay $MODE - done";; *) t="Wireless CarPlay $MODE - FAILED";; esac
   OM_POPUP_WAIT=10 sh "$OM/om_popup.sh" "$t" "$2 - Owner > Logs: iap2-bridge-$MODE.log" 12000 >/dev/null 2>&1; }
 finish(){ copy_usb; mark "$1" "$2"; echo "RESULT: $1 $2"; popup "$1" "$2"; [ "$1" = DONE ] && exit 0; exit 1; }
+# A supported USB Wi-Fi adapter is on the bus but its driver never brought up wlan0. On the Kia EV6
+# an Archer T3U plugged straight into the car's port often does this: its chip stops answering
+# register reads (vendor requests time out) and only a power cut revives it - a driver reload or a
+# USB reset does not. A USB hub between the car and the adapter avoids it. Tell the driver, once per
+# boot, in the background so start-up never waits on the pop-up.
+usb_wifi_failed(){
+  sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1 || return 0
+  L "USB Wi-Fi: the adapter is connected but did not start - unplug it and plug it back in, or connect it through a USB hub (needed on the Kia EV6)"
+  [ -e "$R/usb-failed-popup" ] && return 0
+  mkdir -p "$R" 2>/dev/null; : > "$R/usb-failed-popup"
+  _t="Wi-Fi adapter did not start"
+  _b="Wireless projection needs it. Unplug the adapter and plug it back in, or connect it through a USB hub (needed on the Kia EV6)."
+  if [ -x /rw_data/ioniqapp/bin/ioniq-popup.sh ]; then
+    ( sh /rw_data/ioniqapp/bin/ioniq-popup.sh "$_t" "$_b" 15000 >/dev/null 2>&1 & )
+  elif [ -f "$OM/om_popup.sh" ]; then
+    ( OM_POPUP_WAIT=10 sh "$OM/om_popup.sh" "$_t" "$_b" 15000 >/dev/null 2>&1 & )
+  fi
+}
 sha(){ sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 exec_label(){ chsmack "$1" 2>/dev/null | sed -n 's/.*execute="\([^"]*\)".*/\1/p'; }
 access_label(){ chsmack "$1" 2>/dev/null | sed -n 's/.*access="\([^"]*\)".*/\1/p'; }
@@ -1902,7 +1920,7 @@ connect_early=20"
   evict_oem_wifi
   if [ "${USB_EARLY:-0}" = 1 ]; then
     # USB adapter present at boot (usb_enter boot): its driver instead of bcmdhd
-    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { L "USB Wi-Fi: driver load or binding failed"; exit 1; }
+    sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { L "USB Wi-Fi: driver load or binding failed"; usb_wifi_failed; exit 1; }
   else
     [ -e /sys/class/net/wlan0 ] || load_wifi
   fi

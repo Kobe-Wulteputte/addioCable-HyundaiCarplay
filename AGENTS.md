@@ -106,8 +106,10 @@ A preflight refusal means the unit's stock files differ: build/port per unit (`c
   resolved from the daemon's dynamic symbol table and confirmed by disassembly; `preflight.sh`
   accepts a `vbtd-63` unit and reports `bluetooth: vbtd-63 patch`. Car-verified on a
   260128 PCB 12 EV6 with an Archer T3U (2026-12-23, IONIQ-AIO install): fast start at boot, wireless
-  Android Auto up ~37 s after a cold boot, and reconnect after a projection restart in 1.5 s. Audio
-  and uninstall/teardown still need a car check. USB Wi-Fi modules are built in CI from pinned
+  Android Auto up ~37 s after a cold boot, and reconnect after a projection restart in 1.5 s. Media
+  audio and a live `off` (restores `/tmp/vbtd -> /app/bin/vbtd-63`, stock daemon restarted) are
+  car-verified too. On the EV6 the adapter must go through a USB hub (see `docs/USB-WIFI.md`): plugged
+  straight in, the T3U's chip often stops answering the driver. USB Wi-Fi modules are built in CI from pinned
   sources (`scripts/build-usb-wifi-drivers.sh`) and must match `third_party/usb-wifi/package/etc/SHA256SUMS`. Collecting `vbtd-63`
   requires the 260128 rootfs (TE2-decrypt with the firmware's own reader); it is proprietary and
   must never be committed.

@@ -50,6 +50,7 @@ jobs:
           ./tests/usb-startup.sh
           ./tests/usb-workers.sh
           ./tests/ap-evict.sh
+          ./tests/usb-failed.sh
           mkdir -p dist/zips
           ./scripts/package-usb-wifi.sh dist/wifi-check dist/zips/usb-wifi-source.tar.gz
 

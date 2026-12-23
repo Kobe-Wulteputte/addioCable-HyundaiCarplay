@@ -34,8 +34,29 @@ and reports `bluetooth: vbtd-63 patch`. The bridge then runs the same path as
 `vbtd-51`: `patch_vbtd` installs the patched daemon at `/tmp/vbtd` (before
 `vbtd.service` starts on the fast boot path), and `iap2bt` reads the RX/TX FIFOs
 with Android Auto routed to the receiver socket. `unbind_vbtd` restores
-`/tmp/vbtd -> /app/bin/vbtd-63` on `off` and uninstall. Wireless Android Auto is
-car-verified on a 260128 PCB 12 EV6 with an Archer T3U (2026-12-23).
+`/tmp/vbtd -> /app/bin/vbtd-63` on `off` and uninstall. Car-verified on a 260128
+PCB 12 EV6 with an Archer T3U (2026-12-23): wireless Android Auto with media
+audio, and a live `off` that restored the `/tmp/vbtd` symlink and restarted
+Bluetooth on the stock `vbtd-63` (`c56b68fd…`).
+
+## Kia EV6: connect the adapter through a USB hub
+
+On the EV6 an Archer T3U plugged straight into the car's USB port is not
+reliable. It enumerates (2357:012d, 480 Mb/s), but often its chip never
+answers the driver: the first register read (chip id, `0xfc`) times out
+(`-110`) and the driver gives up without creating `wlan0`. Other times `wlan0`
+appears but the chip never runs: the AP reports itself on air, nothing can see
+it, the traffic counters stay at 0 and `iw scan` fails with
+`Operation not permitted (-1)`. Once stuck, only a power cut revives the chip;
+a driver reload or a USB port reset does not. The same adapter started 25 times
+out of 25 on another host, so it is not faulty.
+
+Put a USB hub between the car and the adapter (powered is best, but an
+unpowered one also worked). With the hub the EV6 came up every time. When the
+adapter is connected but does not start, addioCable logs it and shows a
+pop-up ("Wi-Fi adapter did not start") asking to replug it or use a hub. The
+hub also lets the install or log stick share the car's single USB port with the
+adapter.
 
 ## Supported-unit test plan
 
