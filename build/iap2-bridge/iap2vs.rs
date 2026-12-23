@@ -248,15 +248,26 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
     let mut session = None;
     let mut state = car();
     let mut logged = 0u32;
+    // Hold off pushing stale pre-command CAN values back over updateNotify while a finger drag / tap settles,
+    // avoiding same-turn contradicting updateNotify bursts (e.g. auto:false -> auto:true) that drop iOS CAF.
+    const DRAG_HOLDOFF: Duration = Duration::from_millis(450);
+    let mut drag_quiet_until: Option<Instant> = None;
     loop {
-        // with a command under way, look again soon
-        let wait = if goals.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(50) };
+        let now_wait = Instant::now();
+        let wait = if !goals.is_empty() {
+            Duration::from_millis(50)
+        } else if let Some(until) = drag_quiet_until {
+            until.saturating_duration_since(now_wait).max(Duration::from_millis(20))
+        } else {
+            Duration::from_secs(3600)
+        };
         let event = match events.recv_timeout(wait) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let mut answers = Vec::new();
+        let mut is_phone_write = false;
         match event {
             None => {}
             Some(event) => match event {
@@ -284,6 +295,7 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
                     session = Some(tag);
                     state = car();
                     goals.clear();
+                    drag_quiet_until = None;
                     state.set_climate(&frames.climate());
                     println!("[iap2vs] {} new phone session {tag:08x}", uptime());
                 }
@@ -291,8 +303,11 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
                 answers = state.handle(from, &message);
                 let keys = written(&message);
                 if !keys.is_empty() {
+                    is_phone_write = true;
+                    let now = Instant::now();
+                    drag_quiet_until = Some(now + DRAG_HOLDOFF);
                     let phone = state.climate().unwrap_or_default();
-                    for line in goals.ask(allowed(), &keys, &phone, &frames, Instant::now()) {
+                    for line in goals.ask(allowed(), &keys, &phone, &frames, now) {
                         println!("[iap2vs] {} {line}", uptime());
                     }
                 }
@@ -319,19 +334,28 @@ fn run(up: &str, down: &str, copy: Option<&str>, commands: Option<(&str, &str)>,
             }
         }
         if let Some(tag) = session {
-            // the car's values are the truth: whatever the phone wrote and the car did not do goes back,
-            // except what the car is being asked for right now
-            let mut values = frames.climate();
-            values.retain(|k, _| !goals.pending(k));
-            // LIVI's own rules may change a neighbour (a new blower level switches AUTO off): until it settles
-            for _ in 0..4 {
-                let updates = state.set_climate(&values);
-                if updates.is_empty() {
-                    break;
-                }
-                answers.extend(updates);
+            let now = Instant::now();
+            if drag_quiet_until.is_some_and(|until| now >= until) {
+                drag_quiet_until = None;
             }
-            send(&mut down, tag, answers)?;
+            // Never fight an incoming writeRequest in the same packet or during the 450 ms drag holdoff:
+            // let writeResponse + LIVI's settled updateNotify leave cleanly, then reconcile with CAN
+            // once the gesture settles (or immediately on non-pending CAN updates outside a drag).
+            if !is_phone_write && drag_quiet_until.is_none() {
+                let mut values = frames.climate();
+                values.retain(|k, _| !goals.pending(k));
+                // LIVI's own rules may change a neighbour (a new blower level switches AUTO off): until it settles
+                for _ in 0..4 {
+                    let updates = state.set_climate(&values);
+                    if updates.is_empty() {
+                        break;
+                    }
+                    answers.extend(updates);
+                }
+            }
+            if !answers.is_empty() {
+                send(&mut down, tag, answers)?;
+            }
         }
     }
 }

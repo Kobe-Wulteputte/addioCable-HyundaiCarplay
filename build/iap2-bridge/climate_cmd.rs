@@ -268,8 +268,16 @@ impl Commands {
             }
         }
         for (key, target) in wanted {
-            self.goals.retain(|g| g.key != key);
             let now = car.get(key).cloned().unwrap_or(Value::Null);
+            let is_slider = TEMPERATURES.contains(&key)
+                || key == "fanLevel"
+                || key.ends_with("SeatHeating");
+            let prev_sent = self
+                .goals
+                .iter()
+                .find(|g| g.key == key && is_slider && g.target != now)
+                .and_then(|g| g.sent);
+            self.goals.retain(|g| g.key != key);
             let apart = key.ends_with("SeatHeating") || key == "rearWindowHeating";
             // the seats' 11-bit ids may mean something else on another car: only where the climate frames exist
             let same_car = car.contains_key("zonesSynced") && car.contains_key("ventMode");
@@ -294,7 +302,7 @@ impl Commands {
                 log.push(format!("command {key} -> {target}: already so"));
             } else {
                 log.push(format!("command {key}: {now} -> {target}"));
-                self.goals.push(Goal { key, target, seen: now, sent: None, tries: 0, total: 0, step: false });
+                self.goals.push(Goal { key, target, seen: now, sent: prev_sent, tries: 0, total: 0, step: false });
             }
         }
         log
@@ -309,13 +317,39 @@ impl Commands {
     }
 
     /// the values the phone must not get back yet: the car is still on its way to them
+    /// (including coupled neighbour characteristics that LIVI's rules.rs or the car's HVAC
+    /// mutates alongside an active goal, preventing contradicting same-turn updateNotify bursts).
     pub fn pending(&self, key: &str) -> bool {
-        let vents = VENTS.contains(&key) || key == "ventsAuto";
-        let defrost = key == "maxDefrost" || key == "frontWindowHeating";
-        (key == "maxAc" && self.max_under_way && !self.goals.is_empty())
-            || self.goals.iter().any(|g| {
-                g.key == key || (g.key == "ventMode" && (vents || defrost)) || (g.key == "maxDefrost" && defrost)
-            })
+        let is_vent = VENTS.contains(&key) || key == "ventsAuto" || key == "ventMode";
+        let is_defrost = key == "maxDefrost" || key == "frontWindowHeating";
+        let is_temp_or_sync = TEMPERATURES.contains(&key) || key == "zonesSynced";
+        let is_auto = key == "auto" || key == "fanAuto";
+        let is_hvac = is_vent
+            || is_defrost
+            || is_temp_or_sync
+            || is_auto
+            || matches!(key, "on" | "maxAc" | "fanLevel" | "ac" | "recirculation");
+        if self.max_under_way && !self.goals.is_empty() && is_hvac {
+            return true;
+        }
+        self.goals.iter().any(|g| {
+            g.key == key
+                || match g.key {
+                    "on" => is_hvac,
+                    "fanLevel" => is_auto || key == "maxAc",
+                    "driverTargetC" | "passengerTargetC" | "zonesSynced" => {
+                        is_temp_or_sync || key == "maxAc"
+                    }
+                    "ventMode" | "maxDefrost" => {
+                        is_vent || is_defrost || is_auto || matches!(key, "ac" | "fanLevel" | "maxAc")
+                    }
+                    "auto" => {
+                        is_auto || is_vent || is_defrost || matches!(key, "fanLevel" | "ac" | "recirculation" | "maxAc")
+                    }
+                    "ac" | "recirculation" => key == "maxAc",
+                    _ => false,
+                }
+        })
     }
 
     /// what to send now (one goal at a time per call), and log lines
@@ -790,5 +824,33 @@ mod tests {
             let want = d4.map(|d| format!("04 A2 08 FF FF FF FF {d} FF FF FF"));
             assert_eq!(h(&sent).first().cloned(), want, "option {option} level {level}");
         }
+    }
+
+    #[test]
+    fn slider_drag_coalesces_within_gap_and_holds_coupled_auto_and_sync_keys() {
+        let auto_car = car("E038201#0000000000040800"); // AUTO=true, SYNC=true, fanLevel=3
+        let t = Instant::now();
+        let mut c = Commands::default();
+
+        // Step 1 of blower slider drag (3 -> 4): sends immediately, and holds auto + fanAuto + maxAc pending
+        c.ask(Allowed::All, &["fanLevel"], json!({"fanLevel": 4}).as_object().unwrap(), &auto_car, t);
+        assert!(c.pending("fanLevel") && c.pending("auto") && c.pending("fanAuto") && c.pending("maxAc"));
+        assert!(!c.pending("driverTargetC"));
+        assert_eq!(h(&c.next(&auto_car, t).0), ["04 9F 08 FF 5F FF FF FF FF FF FF"]);
+
+        // Steps 2..4 of drag within GAP (60ms, 120ms, 180ms): updates target to 7 without blasting intermediate sends
+        for (dt_ms, step_lvl) in [(60, 5), (120, 6), (180, 7)] {
+            let now = t + Duration::from_millis(dt_ms);
+            c.ask(Allowed::All, &["fanLevel"], json!({"fanLevel": step_lvl}).as_object().unwrap(), &auto_car, now);
+            assert!(c.next(&auto_car, now).0.is_empty(), "step {step_lvl} must wait for GAP");
+        }
+        // Once GAP (300ms) elapses, only the latest target (7) is sent
+        assert_eq!(h(&c.next(&auto_car, t + GAP).0), ["04 9F 08 FF 8F FF FF FF FF FF FF"]);
+
+        // Passenger temperature tap while SYNC is on holds zonesSynced + driverTargetC pending too
+        let mut c2 = Commands::default();
+        c2.ask(Allowed::Temperature, &["passengerTargetC"], json!({"passengerTargetC": 24.5}).as_object().unwrap(), &auto_car, t);
+        assert!(c2.pending("passengerTargetC") && c2.pending("zonesSynced") && c2.pending("driverTargetC"));
+        assert!(!c2.pending("fanLevel"));
     }
 }

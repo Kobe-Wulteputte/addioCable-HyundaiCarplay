@@ -807,6 +807,24 @@ static void dock_info(void *info, int edge)
 		if (all[i]) c.rel(all[i]);
 }
 
+static const char *cfstr_read(const void *cf, char *buf, size_t cap)
+{
+	static CFCStrFn cstr_ptr;
+	static int (*cstr_copy)(const void *, char *, long, uint32_t);
+	if (!cf || !buf || cap == 0) return NULL;
+	if (!cstr_ptr) cstr_ptr = (CFCStrFn)dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
+	if (cstr_ptr) {
+		const char *p = cstr_ptr(cf, 0x08000100);
+		if (p) return p;
+	}
+	if (!cstr_copy) cstr_copy = (int (*)(const void *, char *, long, uint32_t))dlsym(RTLD_DEFAULT, "CFStringGetCString");
+	if (cstr_copy && cstr_copy(cf, buf, (long)cap, 0x08000100)) {
+		buf[cap - 1] = '\0';
+		return buf;
+	}
+	return NULL;
+}
+
 /* The displayPanels LIVI sends along with the vehicle description (info.rs add_display_panels, no theme):
  * a panel per display showing its video stream, and an instrument panel without one. */
 #define VS_CLUSTER_UID "b7e6c5a0-3333-4000-8000-000000000003"
@@ -820,14 +838,14 @@ static void vs_panels(void *info)
 		if (!said++) L("vehicle state: no displayPanels added to /info");
 		return;
 	}
-	const char *(*cstr)(const void *, uint32_t) = (const char *(*)(const void *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
 	static const char *const sizes[4] = {"widthPixels", "heightPixels", "widthPhysical", "heightPhysical"};
 	long n = c.count(ds);
 	for (long i = 0; i <= n; i++) {	/* the last round is the instrument panel, sized as the first display */
 		const void *d = c.at(ds, i < n ? i : 0);
 		if (c.tid(d) != c.dtid()) continue;
 		const void *uuid = i < n ? cfl_get(&c, d, "uuid") : NULL;
-		const char *u = uuid && cstr ? cstr(uuid, 0x08000100) : NULL;
+		char ubuf[96];
+		const char *u = i < n ? cfstr_read(uuid, ubuf, sizeof ubuf) : NULL;
 		if (i < n && !u) continue;
 		void *p = cfl_dict(&c), *props = cfl_arr(&c), *streams = cfl_arr(&c);
 		if (p && props && streams) {
@@ -1087,9 +1105,8 @@ static int session_command(void *session, const void *cmd, const void *params, c
 {
 	static char seen[24][32];
 	static int nseen;
-	static CFCStrFn cstr;
-	if (!cstr) cstr = (CFCStrFn)dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
-	const char *name = cmd && cstr ? cstr(cmd, 0x08000100) : NULL;
+	char nbuf[64];
+	const char *name = cfstr_read(cmd, nbuf, sizeof nbuf);
 	if (!name) return 0;
 	int known = 0;
 	for (int i = 0; i < nseen; i++) known |= strcmp(seen[i], name) == 0;
@@ -1143,12 +1160,20 @@ EXPORT int32_t AirPlayReceiverSessionPlatformControl(void *session, uint32_t fla
 	return real ? real(session, flags, cmd, qual, params, out) : ERR_PARAM;
 }
 
-static int ds_shutdown_all(void);
+typedef void (*SessTearDownFn)(void *session, const void *request, int32_t reason, uint8_t *out_done);
+static int ds_shutdown_session(void *session);
 
-EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
+static int teardown_has_streams(const void *request)
 {
-	static SessFinFn real;
-	if (!real) real = (SessFinFn)next("AirPlayReceiverSessionPlatformFinalize");
+	if (!request) return 0;
+	struct cfl c;
+	if (!cfl_load(&c)) return 0;
+	const void *s = cfl_get(&c, request, "streams");
+	return s && c.tid(s) == c.atid() && c.count(s) > 0;
+}
+
+static void end_tracked_session(void *session, const char *why)
+{
 	int ended = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	if (session && session == g_session) {
@@ -1156,11 +1181,34 @@ EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 		ended = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
+	(void)ds_shutdown_session(session);
 	if (ended) {
-		(void)ds_shutdown_all();
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
-		L("tunnel: session ended (%lu in, %lu out, %lu failed)", g_tun_in, g_tun_out, g_tun_fail);
+		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
+	}
+}
+
+/* Clear g_session BEFORE libAirPlay's AirPlayReceiverSessionTearDown frees MirroredRingBuffer /
+ * AirTunesClock / eventClient (e.g. on keepAlive timeout ~8 s after an abrupt Wi-Fi/stream drop),
+ * preventing tun_down_thread (10 s EV 0xA101 heartbeat) from calling SendiAPMessage on a
+ * half-torn-down session (signal 11). */
+EXPORT void AirPlayReceiverSessionTearDown(void *session, const void *request, int32_t reason, uint8_t *out_done)
+{
+	static SessTearDownFn real;
+	if (!real) real = (SessTearDownFn)next("AirPlayReceiverSessionTearDown");
+	if (session && !teardown_has_streams(request)) {
+		end_tracked_session(session, "TearDown");
+	}
+	if (real) real(session, request, reason, out_done);
+}
+
+EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
+{
+	static SessFinFn real;
+	if (!real) real = (SessFinFn)next("AirPlayReceiverSessionPlatformFinalize");
+	if (session) {
+		end_tracked_session(session, "Finalize");
 	}
 	if (real) real(session);
 }
@@ -1428,8 +1476,10 @@ enum { DS_IAP, DS_VS0, DS_VS1, DS_KINDS };
 static const char *const ds_name[DS_KINDS] = {"iAP data stream", "vehicle state 0", "vehicle state 1"};
 static const char *const ds_uuid[DS_KINDS] = {IAP_STREAM_UUID, VS_UUID_NORMAL, VS_UUID_HIGH};
 static const int64_t ds_stream_id[DS_KINDS] = {1, 130, 131};
-struct ds { int lfd; int kind; unsigned gen; uint8_t key[32], wkey[32]; /* phone -> car, car -> phone */ };
+struct ds { void *owner; int lfd; int kind; unsigned gen; uint8_t key[32], wkey[32]; /* phone -> car, car -> phone */ };
 static volatile unsigned g_ds_gen[DS_KINDS];
+static void *g_ds_owner[DS_KINDS];
+static pthread_mutex_t g_ds_owner_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ds_cfd = -1;	/* the iAP stream's connection */
 static unsigned long g_ds_in;
 
@@ -1444,24 +1494,39 @@ static unsigned long g_ds_in;
 #define VS_MSG_MAX (1u << 22)
 typedef int32_t (*SealFn)(const uint8_t *key, const uint8_t *nonce, const void *aad, size_t aad_len,
 			  const void *pt, size_t pt_len, void *ct, uint8_t *tag);
-static struct vs_tx { pthread_mutex_t mu; int fd; uint64_t ctr; uint8_t key[32]; } g_vs_tx[2] = {
-	{PTHREAD_MUTEX_INITIALIZER, -1, 0, {0}}, {PTHREAD_MUTEX_INITIALIZER, -1, 0, {0}}};
+static struct vs_tx { pthread_mutex_t mu; void *owner; int fd; uint64_t ctr; uint8_t key[32]; } g_vs_tx[2] = {
+	{PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}}, {PTHREAD_MUTEX_INITIALIZER, NULL, -1, 0, {0}}};
 static int g_vs_up = -1;
-static unsigned g_vs_session;	/* + 1 at every session teardown */
+static unsigned g_vs_session;	/* + 1 at every session teardown / new session setup */
 static uint32_t vs_tag(void) { return ((uint32_t)getpid() << 12) + __atomic_load_n(&g_vs_session, __ATOMIC_ACQUIRE); }
 
-static int ds_shutdown_all(void)
+static int ds_shutdown_session(void *session)
 {
-	for (int k = 0; k < DS_KINDS; k++) __atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
-	__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
-	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
-	if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
+	int any_owned = 0;
+	pthread_mutex_lock(&g_ds_owner_mu);
+	for (int k = 0; k < DS_KINDS; k++) {
+		if (!session || g_ds_owner[k] == session) {
+			g_ds_owner[k] = NULL;
+			__atomic_add_fetch(&g_ds_gen[k], 1u, __ATOMIC_ACQ_REL);
+			any_owned = 1;
+		}
+	}
+	pthread_mutex_unlock(&g_ds_owner_mu);
+	if (any_owned) {
+		__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
+	}
+	int ds_cfd = -1;
+	if (!session || any_owned) {
+		ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
+		if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
+	}
 	for (int lane = 0; lane < 2; lane++) {
 		struct vs_tx *vt = &g_vs_tx[lane];
 		pthread_mutex_lock(&vt->mu);
-		if (vt->fd >= 0) {
+		if (vt->fd >= 0 && (!session || vt->owner == session)) {
 			(void)shutdown(vt->fd, SHUT_RDWR);
 			vt->fd = -1;
+			vt->owner = NULL;
 		}
 		pthread_mutex_unlock(&vt->mu);
 	}
@@ -1688,6 +1753,8 @@ static void *ds_thread(void *arg)
 			struct timeval tv = {2, 0};
 			setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 			pthread_mutex_lock(&t->mu);
+			if (t->fd >= 0 && t->fd != cfd) (void)shutdown(t->fd, SHUT_RDWR);
+			t->owner = d->owner;
 			t->fd = cfd, t->ctr = 0;
 			memcpy(t->key, d->wkey, sizeof t->key);
 			pthread_mutex_unlock(&t->mu);
@@ -1741,7 +1808,10 @@ static void *ds_thread(void *arg)
 		} else {
 			struct vs_tx *t = &g_vs_tx[d->kind - DS_VS0];
 			pthread_mutex_lock(&t->mu);
-			if (t->fd == cfd) t->fd = -1;
+			if (t->fd == cfd) {
+				t->fd = -1;
+				t->owner = NULL;
+			}
 			close(cfd);
 			pthread_mutex_unlock(&t->mu);
 		}
@@ -1843,7 +1913,7 @@ fail:
 
 /* one served stream: its read key (HKDF of the pair-verify secret, "DataStream-Salt<seed>",
  * "DataStream-Output-Encryption-Key"), a TCP listener and its thread; 0 and the port if it runs */
-static int ds_listen(int kind, uint64_t seed, int *port_out)
+static int ds_listen(void *session, int kind, uint64_t seed, int *port_out)
 {
 	static DeriveFn derive;
 	static const void *(*cf_retain)(const void *);
@@ -1881,6 +1951,7 @@ static int ds_listen(int kind, uint64_t seed, int *port_out)
 		vs_open();
 	}
 	if (cf_release) cf_release(ps);
+	d->owner = session;
 	d->kind = kind;
 	d->lfd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	int no = 0, yes = 1;
@@ -1894,7 +1965,13 @@ static int ds_listen(int kind, uint64_t seed, int *port_out)
 		free(d);
 		return -1;
 	}
-	d->gen = ++g_ds_gen[kind];	/* an earlier listener of this kind ends at its next poll */
+	pthread_mutex_lock(&g_ds_owner_mu);
+	if (g_ds_owner[kind] && g_ds_owner[kind] != session && kind == DS_VS1) {
+		__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
+	}
+	g_ds_owner[kind] = session;
+	d->gen = __atomic_add_fetch(&g_ds_gen[kind], 1u, __ATOMIC_ACQ_REL);
+	pthread_mutex_unlock(&g_ds_owner_mu);
 	pthread_t t;
 	if (pthread_create(&t, NULL, ds_thread, d) != 0) {
 		L("%s: thread failed", ds_name[kind]);
@@ -1907,12 +1984,12 @@ static int ds_listen(int kind, uint64_t seed, int *port_out)
 	return 0;
 }
 
-static void data_stream_setup(const void *request, void **response)
+static void data_stream_setup(void *session, const void *request, void **response)
 {
 	struct ds_want w[DS_KINDS + 1];
 	int n = ds_wanted(request, w, DS_KINDS + 1), kinds[DS_KINDS + 1], ports[DS_KINDS + 1], k = 0;
 	for (int i = 0; i < n; i++)
-		if (ds_listen(w[i].kind, w[i].seed, &ports[k]) == 0) kinds[k++] = w[i].kind;
+		if (ds_listen(session, w[i].kind, w[i].seed, &ports[k]) == 0) kinds[k++] = w[i].kind;
 	if (!k) return;
 	void *reply = ds_reply(response ? *response : NULL, k, kinds, ports);
 	if (!reply) {
@@ -1932,8 +2009,15 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 	int32_t st = real(session, request, response);
 	if (st == 0 && request && response && !disabled()) {
 		if (session_is_wireless(session)) {
+			/* If an older session hung without TEARDOWN and a new wireless session starts SETUP,
+			 * retire the stale g_session now so tun_down_thread never writes to the dead session. */
+			pthread_mutex_lock(&g_sess_mu);
+			if (g_session && session && g_session != session) {
+				g_session = NULL;
+			}
+			pthread_mutex_unlock(&g_sess_mu);
 			if (*response) enable_features(request, response);
-			data_stream_setup(request, response);
+			data_stream_setup(session, request, response);
 		} else {
 			static void *last_wired;
 			if (__atomic_exchange_n(&last_wired, session, __ATOMIC_RELAXED) != session)
@@ -3600,7 +3684,13 @@ int cpaac_teardown_wireless_session(void)
 		return 0;
 	}
 
-	int ds_cfd = ds_shutdown_all();
+	if (sess != NULL && sess_is_wl) {
+		pthread_mutex_lock(&g_sess_mu);
+		if (g_session == sess) g_session = NULL;
+		pthread_mutex_unlock(&g_sess_mu);
+	}
+
+	int ds_cfd = ds_shutdown_session(NULL);
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
 	int shut_count = 0;

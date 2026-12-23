@@ -29,6 +29,7 @@ use crate::log;
 
 pub const BATTERY_WH: u32 = 77_400;
 /// LIVI's `Plugs::parse` names: CCS2 DC and Type 2 (Mennekes) AC with their peak power in W
+#[cfg(test)]
 pub const PLUGS: &str = "Combo2:235000,Mennekes:10900";
 const IDENTIFICATION_INFO: u16 = 0x1D01;
 const STATUS_SUB_START: u16 = 0xA100;
@@ -89,21 +90,80 @@ fn connector_code(t: ChargingConnectorType) -> u8 {
     }
 }
 
+fn default_peak_dc_w(battery_wh: u32, is_2d: bool) -> u32 {
+    if is_2d || battery_wh <= 50_000 {
+        85_000
+    } else if battery_wh <= 60_000 {
+        180_000
+    } else if battery_wh <= 68_000 {
+        100_000
+    } else {
+        235_000
+    }
+}
+
+/// Normalize human-friendly connector aliases in `ev_plugs` (e.g. `CCS1`, `CCS2`, `Type2`,
+/// `CHAdeMO`, `NACS`, `NacsDc`) into LIVI `Plugs::parse` canonical names so both CarPlay iAP2
+/// identification and Android Auto `EVConnectorType` receive valid connectors.
+pub fn normalize_plugs_str(raw: &str, default_dc_w: u32) -> String {
+    let mut items = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (name, watts_opt) = match trimmed.split_once(':') {
+            Some((n, w)) => (n.trim(), Some(w.trim())),
+            None => (trimmed, None),
+        };
+        let lower = name.to_ascii_lowercase();
+        let (canon, fallback_w): (&str, Option<u32>) = match lower.as_str() {
+            "combo1" | "ccs1" => ("Combo1", Some(default_dc_w)),
+            "combo2" | "ccs2" => ("Combo2", Some(default_dc_w)),
+            "j1772" | "type1" | "saej1772" | "nacsac" | "nacs_ac" | "nacs-ac" => {
+                ("J1772", Some(10_900))
+            }
+            "mennekes" | "type2" | "iec62196" => ("Mennekes", Some(10_900)),
+            "chademo" => ("Chademo", Some(62_500)),
+            "gbt" | "gbtdc" | "gbt_dc" | "gbt-dc" => ("Gbt", Some(default_dc_w)),
+            "teslasupercharger" | "nacs" | "nacsdc" | "nacs_dc" | "nacs-dc" | "tesla" | "j3400" => {
+                ("TeslaSupercharger", Some(default_dc_w))
+            }
+            _ => (name, None),
+        };
+        let item = match (watts_opt.filter(|w| !w.is_empty()), fallback_w) {
+            (Some(w), _) => format!("{canon}:{w}"),
+            (None, Some(fw)) => format!("{canon}:{fw}"),
+            (None, None) => canon.to_string(),
+        };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    items.join(",")
+}
+
 impl EvProfile {
     pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
-        let battery_wh = c
-            .ev_battery_kwh
+        Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d)
+    }
+
+    pub fn from_params(
+        ev_battery_kwh: Option<f64>,
+        ev_plugs: Option<&str>,
+        hud_units: &str,
+        is_2d: bool,
+    ) -> Self {
+        let battery_wh = ev_battery_kwh
             .map(|k| (k * 1000.0).round() as u32)
             .unwrap_or(if is_2d { 49_000 } else { BATTERY_WH });
-        let plugs = c.ev_plugs.clone().unwrap_or_else(|| {
-            if is_2d {
-                "Combo2:85000,Mennekes:10900".to_string()
-            } else {
-                PLUGS.to_string()
-            }
-        });
+        let default_dc_w = default_peak_dc_w(battery_wh, is_2d);
+        let plugs = ev_plugs
+            .map(|s| normalize_plugs_str(s, default_dc_w))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Combo2:{default_dc_w},Mennekes:10900"));
         let wh_per_km = if is_2d { 150 } else { WH_PER_KM };
-        let imperial_dte = c.hud_units.eq_ignore_ascii_case("imperial");
+        let imperial_dte = hud_units.eq_ignore_ascii_case("imperial");
 
         let parsed = Plugs::parse(&plugs);
         let mut dc_connector: Option<u8> = None;
@@ -143,7 +203,7 @@ impl EvProfile {
             imperial_dte,
             dc_connector: dc_connector.unwrap_or(1),
             ac_connector: ac_connector.unwrap_or(4),
-            peak_dc_w: peak_dc_w.unwrap_or(if is_2d { 85_000 } else { 235_000 }),
+            peak_dc_w: peak_dc_w.unwrap_or(default_dc_w),
         }
     }
 }
@@ -2285,6 +2345,26 @@ mod tests {
         assert_eq!(u16::from_le_bytes(snap_live[12..14].try_into().unwrap()), 340);
         let mlen = u32::from_le_bytes(snap_live[24..28].try_into().unwrap()) as usize;
         assert_eq!(32 + mlen, snap_live.len());
+    }
+
+    #[test]
+    fn ev_profile_auto_scales_peak_dc_watts_and_normalizes_plug_aliases() {
+        let p53 = EvProfile::from_params(Some(53.0), None, "metric", false);
+        assert_eq!(p53.battery_wh, 53_000);
+        assert_eq!(p53.peak_dc_w, 180_000);
+        assert_eq!(p53.plugs, "Combo2:180000,Mennekes:10900");
+
+        let p64 = EvProfile::from_params(Some(64.0), None, "metric", false);
+        assert_eq!(p64.battery_wh, 64_000);
+        assert_eq!(p64.peak_dc_w, 100_000);
+
+        let pnacs = EvProfile::from_params(Some(84.0), Some("NACS,J1772"), "imperial", false);
+        assert_eq!(pnacs.battery_wh, 84_000);
+        assert_eq!(pnacs.peak_dc_w, 235_000);
+        assert_eq!(pnacs.dc_connector, 7); // NacsDc
+        assert_eq!(pnacs.ac_connector, 2); // J1772
+        assert!(pnacs.imperial_dte);
+        assert_eq!(aa_ev_connectors(&pnacs.plugs), vec![14, 1]);
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

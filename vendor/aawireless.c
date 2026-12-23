@@ -18,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -475,6 +476,311 @@ static void install_nav_vtable_hooks(void)
 	cpaac_log_ext("aaw-nav: hooked NavigationStatusCallback vtable for Wireless AA Cluster/HUD TBT");
 }
 
+/* ---- Wireless Android Auto Cluster "Now Playing" bridge ----
+ * Stock Gen5W_L AppProjection already implements CAAPCtrlCBBase::callbackMediaMetadata (0x9b540)
+ * and CAAPNotifyFuncBase::sendClusterDataProgress (0x9f700 -> E_CLUSTER_OP_STATE=2 + 0x46F Artist
+ * ISO-TP + 0x4F4 Song Title ISO-TP), plus split-screen metadata and AA-AlbumArt saving.
+ * However, sendClusterDataProgress / sendCanArtistTpMessage / sendCanTpMessage drop all cluster
+ * updates whenever CAAPNotifyFuncBase::mbClusterUpdate (+0x10) is 0, and stock AppProjection:
+ *   1. Only sets mbClusterUpdate = 1 inside AvModeStateAndroidAuto() after AudioManager's async
+ *      onAMReceiveAudioConnect(1, 0x4D), which often arrives AFTER GAL delivers initial Wi-Fi
+ *      MediaPlaybackMetadata (or never fires when media resumes after a call / source switch / A2DP).
+ *   2. Never emits sigClusterTrackInfoUpdate() from callbackMediaPlaybackStatus() when playback
+ *      transitions PAUSED/STOPPED -> PLAYING (2) for already-cached track metadata.
+ *
+ * We hook MediaPlaybackStatusCallback's 2 vtable slots in liblinux-head-unit.so (self-verified
+ * against their dlsym addresses, zero hardcoded AppProjection offsets):
+ *   - While Wireless AA is active and state == PLAYING (2), we queue CAAPCtrlBase::sigSetClusterUpdate(true, false)
+ *     on Qt's FIFO main-thread queue BEFORE forwarding to stock EventMessage::push, guaranteeing
+ *     mbClusterUpdate == 1 before CEventThread's native sigClusterTrackInfoUpdate() executes, while
+ *     leaving cluster display untouched (e.g. FM/DAB radio) whenever AA media is PAUSED/STOPPED.
+ *   - When state transitions != 2 -> PLAYING (2) with already-received track metadata (or metadata
+ *     arrived first at session start), we arm a 220 ms coalesced refresh so aaw_thread emits
+ *     sigClusterTrackInfoUpdate() once if no fresh metadata packet superseded it.
+ * Opt-out marker for A/B testing: /run/iap2bt/aa.no_np. */
+
+#define AA_MEDIA_STATE_STOPPED 1u
+#define AA_MEDIA_STATE_PLAYING 2u
+#define AA_MEDIA_STATE_PAUSED  3u
+
+typedef struct {
+	uint32_t  state;            /* +0x00: 1=STOPPED, 2=PLAYING, 3=PAUSED */
+	uint32_t  _pad0;            /* +0x04 */
+	CxxString media_source;     /* +0x08: e.g. "Spotify", "YouTube Music" */
+	uint32_t  playback_seconds; /* +0x28 */
+	uint8_t   shuffle;          /* +0x2c */
+	uint8_t   repeat;           /* +0x2d */
+	uint8_t   repeat_one;       /* +0x2e */
+	uint8_t   _pad1;            /* +0x2f */
+} AaMediaPlaybackStatus;
+_Static_assert(offsetof(AaMediaPlaybackStatus, media_source) == 0x08, "AaMediaPlaybackStatus media_source offset");
+_Static_assert(offsetof(AaMediaPlaybackStatus, playback_seconds) == 0x28, "AaMediaPlaybackStatus playback_seconds offset");
+
+typedef struct {
+	CxxString song;             /* +0x00 */
+	CxxString album;            /* +0x20 */
+	CxxString artist;           /* +0x40 */
+	CxxString album_art;        /* +0x60: raw PNG/JPEG bytes */
+	CxxString playlist;         /* +0x80 */
+	uint32_t  duration_seconds; /* +0xa0 */
+	int32_t   rating;           /* +0xa4 */
+} AaMediaPlaybackMetadata;
+_Static_assert(offsetof(AaMediaPlaybackMetadata, artist) == 0x40, "AaMediaPlaybackMetadata artist offset");
+_Static_assert(offsetof(AaMediaPlaybackMetadata, duration_seconds) == 0xa0, "AaMediaPlaybackMetadata duration_seconds offset");
+_Static_assert(offsetof(AaMediaPlaybackMetadata, rating) == 0xa4, "AaMediaPlaybackMetadata rating offset");
+
+typedef void (*MediaStatusCbFn)(void *self, const AaMediaPlaybackStatus *st);
+typedef void (*MediaMetaCbFn)(void *self, const AaMediaPlaybackMetadata *md);
+
+static MediaStatusCbFn g_orig_media_status = NULL;
+static MediaMetaCbFn   g_orig_media_meta   = NULL;
+static InvokeMethodFn  g_np_invoke_method  = NULL;
+static pthread_mutex_t g_np_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_np_media_state = 0;
+static int      g_np_have_song = 0;
+static int      g_np_cluster_forced_on = 0;
+static double   g_np_refresh_at_ms = 0.0;
+static double   g_np_reassert_at_ms = 0.0;
+static char     g_np_last_app[64] = "";
+static char     g_np_last_sig[256] = "";
+
+static int aaw_np_wireless_active(void)
+{
+	if (!__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) return 0;
+	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
+	if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) == 0) return 0;
+	if (__atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE) >= 0) return 1;
+	return access(AAW_ACTIVE_FILE, F_OK) == 0;
+}
+
+static InvokeMethodFn aaw_get_invoke_method(void)
+{
+	InvokeMethodFn fn = __atomic_load_n(&g_np_invoke_method, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (InvokeMethodFn)dlsym(RTLD_DEFAULT,
+			"_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
+		if (fn) __atomic_store_n(&g_np_invoke_method, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+static int aaw_invoke_set_cluster_update(int on, int must_clear)
+{
+	void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+	InvokeMethodFn fn = aaw_get_invoke_method();
+	if (!caap || !fn) return 0;
+	unsigned char b_on = on ? 1u : 0u;
+	unsigned char b_clear = must_clear ? 1u : 0u;
+	QGenArg z = { NULL, NULL };
+	QGenArg a0 = { "bool", &b_on };
+	QGenArg a1 = { "bool", &b_clear };
+	return fn(caap, "sigSetClusterUpdate", 2 /* Qt::QueuedConnection */,
+		  z, a0, a1, z, z, z, z, z, z, z, z) != 0;
+}
+
+static int aaw_invoke_cluster_track_update(void)
+{
+	void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+	InvokeMethodFn fn = aaw_get_invoke_method();
+	if (!caap || !fn) return 0;
+	QGenArg z = { NULL, NULL };
+	return fn(caap, "sigClusterTrackInfoUpdate", 2 /* Qt::QueuedConnection */,
+		  z, z, z, z, z, z, z, z, z, z, z) != 0;
+}
+
+static void sanitize_cxx_str(const CxxString *s, char *out, size_t cap)
+{
+	if (!out || cap == 0) return;
+	size_t n = (s && s->ptr && s->len > 0) ? s->len : 0;
+	if (n >= cap) n = cap - 1;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s->ptr[i];
+		out[i] = (c < 0x20u || c == 0x7fu) ? ' ' : (char)c;
+	}
+	out[n] = '\0';
+}
+
+static void aaw_media_status_cb(void *self, const AaMediaPlaybackStatus *st)
+{
+	MediaStatusCbFn orig = __atomic_load_n(&g_orig_media_status, __ATOMIC_ACQUIRE);
+	if (st && aaw_np_wireless_active()) {
+		char app[64];
+		sanitize_cxx_str(&st->media_source, app, sizeof(app));
+		uint32_t state = st->state;
+		int do_arm_cluster = 0;
+		int log_change = 0;
+
+		pthread_mutex_lock(&g_np_mu);
+		uint32_t prev_state = g_np_media_state;
+		if (state != prev_state || strcmp(app, g_np_last_app) != 0) {
+			g_np_media_state = state;
+			snprintf(g_np_last_app, sizeof(g_np_last_app), "%s", app);
+			log_change = 1;
+		}
+		if (state == AA_MEDIA_STATE_PLAYING) {
+			if (prev_state != AA_MEDIA_STATE_PLAYING || !g_np_cluster_forced_on) {
+				do_arm_cluster = 1;
+				g_np_cluster_forced_on = 1;
+				double now_ms = aaw_mono_ms();
+				g_np_reassert_at_ms = now_ms + 1500.0;
+				if (g_np_have_song) {
+					g_np_refresh_at_ms = now_ms + 220.0;
+				}
+			}
+		} else if (prev_state == AA_MEDIA_STATE_PLAYING) {
+			g_np_refresh_at_ms = 0.0;
+			g_np_reassert_at_ms = 0.0;
+		}
+		pthread_mutex_unlock(&g_np_mu);
+
+		if (do_arm_cluster) {
+			(void)aaw_invoke_set_cluster_update(1, 0);
+		}
+		if (log_change) {
+			cpaac_log_ext("aaw-np: status=%u app='%s' pos=%us",
+				      (unsigned)state, app, (unsigned)st->playback_seconds);
+		}
+	}
+	if (orig) orig(self, st);
+}
+
+static void aaw_media_meta_cb(void *self, const AaMediaPlaybackMetadata *md)
+{
+	MediaMetaCbFn orig = __atomic_load_n(&g_orig_media_meta, __ATOMIC_ACQUIRE);
+	if (md && aaw_np_wireless_active()) {
+		char song[96], artist[80], album[80];
+		sanitize_cxx_str(&md->song, song, sizeof(song));
+		sanitize_cxx_str(&md->artist, artist, sizeof(artist));
+		sanitize_cxx_str(&md->album, album, sizeof(album));
+		size_t art_len = (md->album_art.ptr && md->album_art.len > 0) ? md->album_art.len : 0;
+		int have_song = (song[0] != '\0' || artist[0] != '\0' || album[0] != '\0');
+
+		char sig[256];
+		snprintf(sig, sizeof(sig), "%s|%s|%s|%u",
+			 song, artist, album, (unsigned)md->duration_seconds);
+
+		int do_arm_cluster = 0;
+		int log_change = 0;
+		pthread_mutex_lock(&g_np_mu);
+		g_np_have_song = have_song;
+		/* Native callbackMediaMetadata emits sigClusterTrackInfoUpdate after writing AAPSTATE,
+		 * so cancel any pending status-triggered refresh to avoid overlapping MICOM ISO-TP timers. */
+		if (have_song) {
+			g_np_refresh_at_ms = 0.0;
+		}
+		if (strcmp(sig, g_np_last_sig) != 0) {
+			snprintf(g_np_last_sig, sizeof(g_np_last_sig), "%s", sig);
+			log_change = have_song;
+		}
+		if (have_song && g_np_media_state == AA_MEDIA_STATE_PLAYING &&
+		    (log_change || !g_np_cluster_forced_on)) {
+			do_arm_cluster = 1;
+			g_np_cluster_forced_on = 1;
+		}
+		pthread_mutex_unlock(&g_np_mu);
+
+		/* Post sigSetClusterUpdate(true, false) to Qt's FIFO queue BEFORE orig() pushes 0xd0
+		 * to CEventThread so mbClusterUpdate is guaranteed 1 when sendClusterDataProgress runs. */
+		if (do_arm_cluster) {
+			(void)aaw_invoke_set_cluster_update(1, 0);
+		}
+		if (log_change) {
+			cpaac_log_ext("aaw-np: track title='%s' artist='%s' album='%s' dur=%us art=%zuB",
+				      song, artist, album, (unsigned)md->duration_seconds, art_len);
+		}
+	}
+	if (orig) orig(self, md);
+}
+
+static void aaw_np_poll_refresh(double now_ms)
+{
+	int fire_refresh = 0;
+	int fire_reassert = 0;
+	pthread_mutex_lock(&g_np_mu);
+	if (g_np_refresh_at_ms > 0.0 && now_ms >= g_np_refresh_at_ms) {
+		g_np_refresh_at_ms = 0.0;
+		if (g_np_media_state == AA_MEDIA_STATE_PLAYING && g_np_have_song) {
+			g_np_cluster_forced_on = 1;
+			fire_refresh = 1;
+		}
+	}
+	if (g_np_reassert_at_ms > 0.0 && now_ms >= g_np_reassert_at_ms) {
+		g_np_reassert_at_ms = 0.0;
+		if (g_np_media_state == AA_MEDIA_STATE_PLAYING) {
+			g_np_cluster_forced_on = 1;
+			fire_reassert = 1;
+		}
+	}
+	pthread_mutex_unlock(&g_np_mu);
+
+	if (!aaw_np_wireless_active()) return;
+	if (fire_refresh) {
+		(void)aaw_invoke_set_cluster_update(1, 0);
+		int ok = aaw_invoke_cluster_track_update();
+		cpaac_log_ext("aaw-np: refreshed cluster Now Playing on PLAYING transition (queued=%d)", ok);
+	} else if (fire_reassert) {
+		(void)aaw_invoke_set_cluster_update(1, 0);
+	}
+}
+
+static void aaw_np_on_disconnect(void)
+{
+	int need_clear = 0;
+	pthread_mutex_lock(&g_np_mu);
+	need_clear = g_np_cluster_forced_on;
+	g_np_media_state = 0;
+	g_np_have_song = 0;
+	g_np_cluster_forced_on = 0;
+	g_np_refresh_at_ms = 0.0;
+	g_np_reassert_at_ms = 0.0;
+	g_np_last_app[0] = '\0';
+	g_np_last_sig[0] = '\0';
+	pthread_mutex_unlock(&g_np_mu);
+
+	if (need_clear) {
+		(void)aaw_invoke_set_cluster_update(0, 1);
+	}
+}
+
+static void install_media_vtable_hooks(void)
+{
+	static int installed = 0;
+	if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
+
+	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV27MediaPlaybackStatusCallback");
+	void *fn_st = dlsym(RTLD_DEFAULT,
+		"_ZN27MediaPlaybackStatusCallback27mediaPlaybackStatusCallbackERK25MediaPlaybackStatusStruct");
+	void *fn_md = dlsym(RTLD_DEFAULT,
+		"_ZN27MediaPlaybackStatusCallback29mediaPlaybackMetadataCallbackERK27MediaPlaybackMetadataStruct");
+	if (!vtv || !fn_st || !fn_md) {
+		cpaac_log_ext("aaw-np: MediaPlaybackStatusCallback symbols unavailable (vtv=%p st=%p md=%p)",
+			      (void *)vtv, fn_st, fn_md);
+		return;
+	}
+	if (vtv[4] != fn_st || vtv[5] != fn_md) {
+		cpaac_log_ext("aaw-np: vtable layout mismatch ([4]=%p [5]=%p) - left stock",
+			      vtv[4], vtv[5]);
+		return;
+	}
+
+	long psize = sysconf(_SC_PAGESIZE);
+	if (psize <= 0) psize = 4096;
+	uintptr_t mask = ~(uintptr_t)(psize - 1);
+	uintptr_t p0 = (uintptr_t)&vtv[4] & mask;
+	uintptr_t p1 = ((uintptr_t)(&vtv[6]) + (uintptr_t)psize - 1) & mask;
+	if (mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+		cpaac_log_ext("aaw-np: mprotect RW failed (errno=%d)", errno);
+		return;
+	}
+	__atomic_store_n(&g_orig_media_status, (MediaStatusCbFn)fn_st, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_orig_media_meta,   (MediaMetaCbFn)fn_md,   __ATOMIC_RELEASE);
+	vtv[4] = (void *)aaw_media_status_cb;
+	vtv[5] = (void *)aaw_media_meta_cb;
+	(void)mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ);
+	__atomic_store_n(&installed, 1, __ATOMIC_RELEASE);
+	cpaac_log_ext("aaw-np: hooked MediaPlaybackStatusCallback vtable for Wireless AA Cluster Now Playing");
+}
+
 /* Purge any active/stale TCP :5288 client + server and DeviceListManager entries (both by the
  * phone's real mDeviceId and by the /dev/pts/N rfcommSocketPath) so isPossibleWirelessStart()
  * always returns true on the very next reconnect or CP->AA switch-back. */
@@ -555,6 +861,7 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 		cxx_str_destroy(syms, &path_cxx);
 	}
 	aaw_nav_send("S\t0\n", 4);
+	aaw_np_on_disconnect();
 }
 
 static void teardown_pty(const AawSyms *syms, void *aa_main,
@@ -1103,10 +1410,14 @@ unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsi
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
 	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0 &&
 	    aa_main != NULL) {
-		install_nav_vtable_hooks();
-		enable_nav_status_service(aa_main);
+		if (access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0) {
+			install_nav_vtable_hooks();
+			enable_nav_status_service(aa_main);
+		}
+		if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) != 0) {
+			install_media_vtable_hooks();
+		}
 	}
 	return fn(aa_main, next_chan_id);
 }
@@ -1874,6 +2185,9 @@ static void *aaw_thread(void *arg)
 	}
 
 	install_nav_vtable_hooks();
+	if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) != 0) {
+		install_media_vtable_hooks();
+	}
 
 	/* Wait up to 30 s for CAndroidAutoMain* to be initialized. */
 	void *aa_main = NULL;
@@ -2218,6 +2532,7 @@ static void *aaw_thread(void *arg)
 		}
 
 		/* 5. Periodic session state check */
+		aaw_np_poll_refresh(aaw_mono_ms());
 		if (pty_m >= 0) {
 			int est = syms.is_aap_est ? (syms.is_aap_est(aa_main) != 0) : 0;
 			double now_ms = aaw_mono_ms();

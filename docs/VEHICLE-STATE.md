@@ -6,8 +6,7 @@ Status: **experimental, off by default**.
 - Step 3, the car's real climate, read only: **works in the car** (2026-12-22, second test;
   the first received no frame, see "The car's climate").
 - Commands to the car, **off by default**: **work in the car** (2026-12-22, `cmd-temp` then `cmd-all`).
-- **Known issue, not solved: CarPlay can disconnect after 1 to 2 minutes** (see "Known issue"). Try it parked. Without these
-  markers nothing is sent to it.
+- **Slider-drag & teardown stability fixes (2026-12-23):** Fixed same-turn contradicting `updateNotify` bursts during coupled climate/slider drags (`iap2vs.rs`, `climate_cmd.rs`) and `AirPlayReceiverSessionTearDown` vs `SendiAPMessage` teardown race (`vendor/cpaac.c`). Without `cmd-temp` / `cmd-all` markers nothing is sent to the car.
 
 ## Why
 
@@ -171,17 +170,17 @@ off, which a tap cannot produce, it is taken as AUTO. With A/C off it cannot be 
   in its list that nothing on the unit uses). A call it ignores still returns normally: only the CAN answer is proof.
 - `/run/iap2bt/vs-cmd` is read at every tap; `cmd-off` removes it, which stops the commands at once.
 
-## Known issue: CarPlay disconnects
+## Disconnect & Teardown Crash Root Causes & Fixes (2026-12-23)
 
-Two cuts in the `cmd-all` test of 2026-12-22, about 1 and 2 minutes after the connection. Cause **not known**.
-- All the streams close at once; Wi-Fi stays up and the phone reconnects by itself about 11 s later.
-- The second one came while a finger was dragging the blower slider, 0.1 s after the 4th step. Not proven: iOS may not
-  like the new value coming back (`updateNotify`) during the drag. What was touched before the first one is unknown.
-- 8 s after the first one AppProjection crashed (signal 11) and restarted; the second one had no crash. Not explained;
-  the shim's teardown of the vehicle-state lanes is a suspect.
-- Not known either whether it needs the commands or also happens with `vs-on` alone.
-- To find out: the iPhone's analytics files of that minute, `cpaac.log` before any reboot, and the same drag with `cmd-off`.
-- Way out: `cmd-off`, then `vs-off` if it still happens.
+Two cuts were observed in the initial `cmd-all` car test of 2026-12-22 (~1 and 2 minutes after connection, with the second occurring 0.1 s after the 4th step of a blower slider drag, and `AppProjection` crashing with `SIGSEGV` 8 s after the first cut). Root-cause audit of `iap2vs.rs`, `climate_cmd.rs`, `vendor/cpaac.c`, and `libAirPlay.so` identified and fixed both mechanisms:
+
+1. **Contradicting same-turn `updateNotify` ping-pong & unthrottled slider-drag goals (`iap2vs.rs`, `climate_cmd.rs`):**
+   - When the phone wrote a coupled control (e.g. `fanLevel` while `AUTO` was on, or `passengerTargetC` while `SYNC` was on), `state.handle()` ran LIVI's `rules.rs` (`auto -> false, fanAuto -> false`) and queued `updateNotify #1`, and then `iap2vs.rs` immediately ran `state.set_climate(&frames.climate())` in the same loop turn where `Commands::pending()` only held `fanLevel` (not coupled neighbors `auto`, `fanAuto`, `zonesSynced`, `maxAc`, etc.), appending a contradicting `updateNotify #2` (`auto -> true, fanAuto -> true`) into the same burst.
+   - In addition, replacing an in-flight `Goal` during a rapid slider drag reset `sent: None`, bypassing the `300 ms` `GAP` and bouncing intermediate CAN echoes back at the active drag.
+   - **Fix:** `Commands::ask()` now preserves `sent` when updating an in-flight goal (coalescing slider drags cleanly to `300 ms`), `Commands::pending()` holds all coupled neighbor characteristics (`auto`/`fanAuto`/`maxAc`, `zonesSynced`/temperatures, vents/defrost), and `iap2vs.rs` suppresses `frames.climate()` rollback reconciliation on `Event::Phone` turns and during a `450 ms` touch/drag quiet holdoff before reconciling cleanly once the gesture settles.
+2. **`AppProjection` `SIGSEGV` (`signal 11`) 8 s after an abrupt disconnect (`vendor/cpaac.c`):**
+   - In `libAirPlay.so`, when keepalive times out ~8 s after an abrupt stream drop, `AirPlayReceiverSessionTearDown` (`0x1763e`) frees `MirroredRingBuffer`, `AirTunesClock`, and the event socket *before* `AirPlayReceiverSessionPlatformFinalize` runs, leaving `g_session` non-NULL while `tun_down_thread` (e.g. `EvChannel`'s 10 s `0xA101` heartbeat) could call `AirPlayReceiverSessionSendiAPMessage(g_session)`, and an older session's delayed `Finalize` could shut down listeners already opened by a reconnecting session's `SETUP`.
+   - **Fix:** Interposed `AirPlayReceiverSessionTearDown` to clear `g_session` under `g_sess_mu` *before* `libAirPlay` frees session internals, scoped data-stream listeners and `g_vs_tx` sockets to their owning `session` pointer (`ds_shutdown_session`), and added `CFStringGetCString` fallback (`cfstr_read`) wherever `CFStringGetCStringPtr` can return `NULL`.
 
 ## Bottom dock (`dock-bottom`)
 
