@@ -265,6 +265,7 @@ ALL_MARKERS=(
 	smooth-off smooth-max3 smooth-max6 smooth-max15 clear-smooth
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu
+	corners-on corners-viewarea corners-mask corners-off
 	hud-demo capture-cluster pull-libs probe-wifi
 	hudshim-on hudshim-off flight-box flight-off
 	vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off

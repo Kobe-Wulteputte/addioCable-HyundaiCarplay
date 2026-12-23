@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-23 (`v1.2.1`: Merge opt-in CarPlay square display corners `cornerMasks` (`PR #23` / `#24` by `@SydProom`), preserving `dock_info` composition)
+
+- **Opt-In CarPlay Square Display Corners (`cornerMasks` — `vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/CORNERS.md`, `scripts/test-corners.sh`, contributed by `@SydProom` in PR #23 / Issue #24):**
+  - iOS rounds the four corners of the CarPlay video frame and fills outside them with black triangles, which are noticeable on rectangular 12.3" panels in light appearance / white bezel trims (IONIQ 5). Because the Gen5W_L CarPlay Communication Plug-in (`320.17`) predates Apple's WWDC23 `cornerMasks` `/info` display key, it never tells iOS that the car handles corner clipping.
+  - Added live, opt-in `cpaac.corners` (`masks=1` sets `cornerMasks = true` on the `/info` display entry so iOS sends an edge-to-edge rectangular frame; optional follow-up steps `viewarea=1` and `feature=1`, delegating `viewAreas` to `dock_info` whenever `cpaac.dock` / `vs-on` is active so bottom-dock climate and square corners compose cleanly).
+  - **Off by default and live (no reboot):** USB markers `corners-on`, `corners-viewarea`, `corners-mask`, and `corners-off` (takes effect on next CarPlay connection), or `iap2/corners.conf` on deploy; host-verified via `scripts/test-corners.sh`.
+
 ## 2026-12-23 (`v1.2.0`: Full CarPlay Ultra-Lite Car Page, Car Volume sliders, Car Notices, 11-bit + 29-bit multi-vehicle CAN telemetry & bottom-dock safe area, live Google Maps / Apple Maps EV Routing telemetry (`#22`), and bundle `IONIQ Tools v2.6.0`)
 
 - **CarPlay Ultra-Lite (`vehicleStateProtocol`) Expansion — Car Page, Car Volume, Notices, Safe Area & Multi-Vehicle CAN (`build/iap2-bridge/{iap2vs.rs,climate_can.rs,climate_cmd.rs,volume.rs,patch_livi_vs.py,gen_vspi.sh}`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/VEHICLE-STATE.md` — researched by Hurty / `ioniq5-mods`):**

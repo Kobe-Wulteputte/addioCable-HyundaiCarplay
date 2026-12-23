@@ -1026,7 +1026,7 @@ audio_bind(){
   # Without an explicit display.conf or display_stock opt-out, default 12.3" panels (IONIQ 6/5)
   # to the wired physical dimensions (292x110 mm) so UI scale and iOS Smart Display Zoom match
   # wired CarPlay; Hyundai Inster (10.25" panel) keeps the framework's 243x91 default.
-  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay"
+  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.corners"
   dsrc=""
   if [ -f "$OM/iap2/display.conf" ]; then
     if [ -s "$OM/iap2/display.conf" ]; then dsrc="$OM/iap2/display.conf"
@@ -1060,6 +1060,17 @@ audio_bind(){
           ;;
       esac
     fi
+  fi
+  # CarPlay's rounded display corners (shim, opt-in, docs/CORNERS.md): masks=1 tells the phone the
+  # car handles the corners ("cornerMasks" in /info), so the picture comes square instead of with
+  # black corner triangles; viewarea=1 / feature=1 are the follow-up steps. Persistent path first,
+  # then the stick. The shim reads the file at every connection: a change needs no reboot.
+  csrc=""; [ -s "$OM/iap2/corners.conf" ] && csrc="$OM/iap2/corners.conf"
+  [ -n "$csrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_corners.conf" ] && { csrc="$m/iap2_corners.conf"; break; }; done
+  if [ -n "$csrc" ]; then cp "$csrc" "$R/cpaac.corners"; chmod 666 "$R/cpaac.corners"; chsmack -a '*' "$R/cpaac.corners" 2>/dev/null
+    L "display corners from $csrc: $(tr '\r\n' '  ' < "$R/cpaac.corners")"
+  else
+    L "display corners: stock (the phone's black rounded corners; corners.conf masks=1 asks for a square picture)"
   fi
   msrc=""; [ -f "$OM/iap2/margin.conf" ] && msrc="$OM/iap2/margin.conf"
   [ -n "$msrc" ] || for m in $(usb_mounts); do [ -f "$m/iap2_margin.conf" ] && { msrc="$m/iap2_margin.conf"; break; }; done

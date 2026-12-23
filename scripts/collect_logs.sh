@@ -273,6 +273,7 @@ redact_file() {
 
 	echo "== Wireless Mode & Config =="
 	for cf in "$RW_OM/iap2/mode.conf" "$RUN_DIR/mode" "$RW_OM/iap2/extra.conf" "$RW_OM/iap2_extra.conf" \
+	          "$RW_OM/iap2/corners.conf" "$RUN_DIR/cpaac.corners" \
 	          "$RW_OM/iap2/boot.trial" "$RW_OM/iap2/hudshim.trial" "$RW_OM/iap2/phones.cache"; do
 		if [ -f "$cf" ]; then
 			echo "-- $cf --"
