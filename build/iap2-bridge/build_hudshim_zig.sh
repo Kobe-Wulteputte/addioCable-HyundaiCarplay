@@ -14,7 +14,7 @@ DLT_SHA=${DLT_SHA:-f40763fb5019fe36bc2f42dc3c706e690776ee0fcb199d7bb012943986f02
 DLT_260820_SHA=${DLT_260820_SHA:-476a413decce0430a6a81e53ec4c375ee34532d6ccbfdcb60e59aebedf4ba144}
 ZIG=${ZIG:-zig}
 TGT=x86_64-linux-gnu.2.25
-CC="$ZIG cc -target $TGT"
+CC="$ZIG cc -target $TGT -march=silvermont -mcpu=silvermont -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-lzcnt"
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1

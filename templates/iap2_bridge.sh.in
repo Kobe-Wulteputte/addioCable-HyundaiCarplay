@@ -773,10 +773,10 @@ vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, Ultra/Cl
 start_vs(){
   _vs=$(dirname "$0")/iap2vs; [ -s "$_vs" ] || _vs="$OM/iap2/iap2vs"
   if [ -f "$OM/iap2/vs_listen" ] && [ -d "$R" ]; then
-    if [ -f "$OM/iap2/vs_classic" ]; then
-      rm -f "$R/cpaac.ultra"
-    else
+    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
+    else
+      rm -f "$R/cpaac.ultra"
     fi
     if vs_info "$R/cpaac.vspi.tmp" && [ -s "$R/cpaac.vspi.tmp" ]; then
       chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
@@ -986,7 +986,7 @@ write_ids(){
   # car's climate settings, heard on CAN. Nothing goes to the car.
   rm -f "$R/cpaac.vspi" "$R/cpaac.ultra"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-    if [ ! -f "$OM/iap2/vs_classic" ]; then
+    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
     fi
     if { [ -s "$OM/iap2/vspi.bplist" ] || [ -s "$(dirname "$0")/iap2vs" ] || [ -s "$OM/iap2/iap2vs" ]; } && vs_info "$R/cpaac.vspi.tmp"; then
@@ -1048,7 +1048,16 @@ audio_bind(){
   # Without an explicit display.conf or display_stock opt-out, default 12.3" panels (IONIQ 6/5)
   # to the wired physical dimensions (292x110 mm) so UI scale and iOS Smart Display Zoom match
   # wired CarPlay; Hyundai Inster (10.25" panel) keeps the framework's 243x91 default.
-  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.corners"
+  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall"
+  [ -f "$OM/iap2/alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "audioFormats override: cpaac.alertpcm (PCM-only on 100/alert + 101/default)"; }
+  [ -f "$OM/iap2/altopusall" ] && { : > "$R/cpaac.altopusall"; chmod 644 "$R/cpaac.altopusall"; chsmack -a '*' "$R/cpaac.altopusall" 2>/dev/null; L "audioFormats override: cpaac.altopusall (16/24/48 kHz Opus on 100/alert + 101/default)"; }
+  tsrc=""; [ -s "$OM/iap2/theme.conf" ] && tsrc="$OM/iap2/theme.conf"
+  [ -n "$tsrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_theme.conf" ] && { tsrc="$m/iap2_theme.conf"; break; }; done
+  if [ -n "$tsrc" ]; then cp "$tsrc" "$R/cpaac.theme"; chmod 666 "$R/cpaac.theme"; chsmack -a '*' "$R/cpaac.theme" 2>/dev/null
+    L "theme sync from $tsrc: $(tr '\r\n' ' ' < "$R/cpaac.theme")"
+  else
+    L "theme sync: vehicle GUI (/tmp/GUI_THEME_DAY vs /tmp/GUI_THEME_NIGHT; theme.conf sensor|dark|light overrides)"
+  fi
   dsrc=""
   if [ -f "$OM/iap2/display.conf" ]; then
     if [ -s "$OM/iap2/display.conf" ]; then dsrc="$OM/iap2/display.conf"

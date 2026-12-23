@@ -57,6 +57,11 @@ redact_stream() {
 		mac_re = hx ":" hx ":" hx ":" hx ":" hx ":" hx
 		mac_us_re = hx "_" hx "_" hx "_" hx "_" hx "_" hx
 		mac_hy_re = hx "-" hx "-" hx "-" hx "-" hx "-" hx
+		mac_sp_re = hx " " hx " " hx " " hx " " hx " " hx
+		hex12_re = hx hx hx hx hx hx
+		asc_hx = "(3[0-9]|[46][1-6])"
+		asc_byte = asc_hx asc_hx
+		asc_mac_re = asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte
 		dbyte = "[0-9][0-9]?[0-9]?"
 		cs = ",[[:space:]]*"
 		dec_arr_re = "\\[[[:space:]]*" dbyte cs dbyte cs dbyte cs dbyte cs dbyte cs dbyte "[[:space:]]*\\]"
@@ -120,11 +125,50 @@ redact_stream() {
 		}
 		return out str
 	}
+	function mask_bplist_hex_macs(str,    out, m) {
+		if (index(str, "bplist-hex:") == 0) return str
+		out = ""
+		while (match(str, asc_mac_re)) {
+			m = substr(str, RSTART, RLENGTH)
+			out = out substr(str, 1, RSTART - 1) substr(m, 1, 18) "7878" substr(m, 23, 2) "7878" substr(m, 29, 6)
+			str = substr(str, RSTART + RLENGTH)
+		}
+		return out str
+	}
+	function mask_hex12_macs(str,    out, m, h, low) {
+		out = ""
+		while (match(str, "(bt_mac=|mac=|bssid=|device_id=|Device ID is 0x|ID: |0x)" hex12_re)) {
+			m = substr(str, RSTART, RLENGTH)
+			if (substr(str, RSTART + RLENGTH, 1) ~ /[0-9A-Fa-f]/) {
+				out = out substr(str, 1, RSTART + RLENGTH - 1)
+			} else {
+				h = substr(m, length(m) - 11, 12)
+				low = tolower(h)
+				if (low == "000000000000" || low == "ffffffffffff") {
+					out = out substr(str, 1, RSTART + RLENGTH - 1)
+				} else {
+					out = out substr(str, 1, RSTART - 1) substr(m, 1, length(m) - 12) substr(h, 1, 6) "xxxx" substr(h, 11, 2)
+				}
+			}
+			str = substr(str, RSTART + RLENGTH)
+		}
+		return out str
+	}
 	function mask_macs(str) {
 		str = mask_sep_macs(str, mac_re, ":")
 		str = mask_sep_macs(str, mac_us_re, "_")
 		str = mask_sep_macs(str, mac_hy_re, "-")
+		if (str ~ /(P2P|Beacon|Probe|Action|EAPOL)/ && str ~ /hexdump\(len=[0-9]+\):/) {
+			sub(/hexdump\(len=[0-9]+\):.*$/, "hexdump: <FRAME-HEX-REDACTED>", str)
+		}
+		if (str ~ /(P2P|hexdump|peer|BSSID|addr)/) {
+			str = mask_sep_macs(str, mac_sp_re, " ")
+		}
+		str = mask_hex12_macs(str)
+		str = mask_bplist_hex_macs(str)
 		str = mask_dec_macs(str)
+		gsub(/(wps_uuid|uuid)[[:space:]]*=[[:space:]]*[0-9A-Fa-f-]+/, "uuid=<UUID-REDACTED>", str)
+		gsub(/SerialNumber[[:space:]]*[:=][[:space:]]*[^[:space:],;]+/, "SerialNumber=<SERIAL-REDACTED>", str)
 		return str
 	}
 	function mask_key_val(str, key_re, tag,    out, m, eqp, brp, q1, sq1, head) {

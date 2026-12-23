@@ -16,7 +16,7 @@ FW_SONAME=${FW_SONAME:-/rw_data/om/a/libCarPlayAppFramework.real.so}
 DEFAULT_FW_SHA=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
 ZIG=${ZIG:-zig}
 TGT=x86_64-linux-gnu.2.25
-CC="$ZIG cc -target $TGT"
+CC="$ZIG cc -target $TGT -march=silvermont -mcpu=silvermont -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-lzcnt"
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
