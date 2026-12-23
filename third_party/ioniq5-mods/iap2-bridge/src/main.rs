@@ -742,6 +742,23 @@ fn fallback_after_inbound_silence(mode: conf::WirelessMode) -> aa::SppProto {
     }
 }
 
+/// Protocol to label the next inbound channel with after a car-side `ConnectSPP`, or `None` when
+/// the dial was only a guess (Both mode, phone type unknown). vbtd's `ConnectSPP` returns `Ok(0)`
+/// before SDP confirms the phone offers the service, so a guessed iAP2 dial to an Android phone
+/// used to label the phone's own Android Auto channel as CarPlay: ~6 s of iAP2 detect, a failed
+/// bring-up, then Android Auto (EV6, 2026-12-22). Unlabelled, the channel takes the deferred path:
+/// iAP2 peers send `FF 55` at once, silence for `PENDING_PROTO_WAIT_MS` means Android Auto.
+fn outbound_label(
+    mode: conf::WirelessMode,
+    resolved: Option<aa::SppProto>,
+    dialled: aa::SppProto,
+) -> Option<aa::SppProto> {
+    match (mode, resolved) {
+        (conf::WirelessMode::Both, None) => None,
+        _ => Some(dialled),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialOutcome {
     NotReady,
@@ -814,7 +831,7 @@ async fn dial_device_projection(
             aa::SppProto::CarPlay => (c.phone_uuid.as_str(), "iAP2"),
             aa::SppProto::AndroidAuto => (c.aa_phone_uuid.as_str(), "Android Auto"),
         };
-        *last_outbound = Some((proto, mac.clone(), Instant::now()));
+        *last_outbound = outbound_label(c.mode, resolved, proto).map(|p| (p, mac.clone(), Instant::now()));
         let r = connect_spp_clean(conn, d, uuid, svc, cleanup_uuids, rec_rx, chan_tx, known_ports).await;
         if matches!(r, Ok(0)) {
             // Note: vbtd's ConnectSPP returns Ok(0) asynchronously when the SDP/RFCOMM request is
@@ -879,11 +896,8 @@ async fn inspect_new_serial_port(
 /// Our replies go to the TX thread the vbtd patch starts (D-Bus SerialPort.SendData is useless in
 /// this build: it hands VBTSppManager an empty address, so every send ends in "Not connected"). Fixed
 /// 1028-byte FIFO frames - u16 UIPC channel, u16 length, up to 1024 payload bytes - so each atomic
-/// write is exactly one frame for the reader. The pipe is opened read+write (not write-only): a
-/// FIFO opened O_WRONLY|O_NONBLOCK fails with ENXIO until a reader exists, which dropped/stalled the
-/// first reply when the patched vbtd TX thread had not opened its read end yet. Holding a reader fd
-/// ourselves makes the open always succeed; we never read it, so the vbtd TX thread drains every
-/// frame. The handle stays open for the whole session.
+/// write is exactly one frame for the reader. Opened write-only: with no reader the open fails
+/// (ENXIO) and is retried, so frames never queue unseen. The handle stays open for the session.
 async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Option<u16>>, path: String) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -912,7 +926,7 @@ async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Optio
             let mut ok = false;
             for attempt in 0..50 {
                 if fifo.is_none() {
-                    match std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                    match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
                         Ok(f) => fifo = Some(f),
                         Err(e) => {
                             if attempt == 0 {
@@ -3122,6 +3136,20 @@ mod tests {
             Some(aa::SppProto::CarPlay),
             Some("AA:BB:CC:DD:EE:01"),
         ));
+    }
+
+    #[test]
+    fn guessed_dial_never_labels_the_inbound_channel() {
+        use super::aa::SppProto::{AndroidAuto, CarPlay};
+        use super::conf::WirelessMode::{AndroidAuto as AaMode, Both, CarPlay as CpMode};
+        // Unknown phone in Both mode: whatever was dialled, leave the channel to first bytes/silence.
+        assert_eq!(super::outbound_label(Both, None, CarPlay), None);
+        assert_eq!(super::outbound_label(Both, None, AndroidAuto), None);
+        // Known phone or single-protocol mode: the dial is authoritative.
+        assert_eq!(super::outbound_label(Both, Some(AndroidAuto), AndroidAuto), Some(AndroidAuto));
+        assert_eq!(super::outbound_label(Both, Some(CarPlay), CarPlay), Some(CarPlay));
+        assert_eq!(super::outbound_label(CpMode, None, CarPlay), Some(CarPlay));
+        assert_eq!(super::outbound_label(AaMode, None, AndroidAuto), Some(AndroidAuto));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Experimental USB Wi-Fi fallback
 
-Use the probe first. The installer still requires the [supported firmware pair](SUPPORTED.md)
-and an active `vbtd-51` for standalone operation. A stock PCB 12 EV6 running
-`vbtd-63` should use the separate binding test below and stop before installation.
+Use the probe first. The installer requires the [supported firmware pair](SUPPORTED.md) (no adapter needs to be connected during the install)
+and an active `vbtd-51` or the verified 260128 `vbtd-63` (see the receive-tap
+section below; the `vbtd-63` path is experimental until car-verified).
 
 ## Read-only test
 
@@ -92,8 +92,17 @@ Keep the adapter connected. Do not run two projection stacks.
 The [pinned profile table](https://github.com/arvkmr/ndg/blob/479a5733e4376e5e0c899fab3dcdc16702d8a739/tooling/modules/usb-wifi/etc/usb-wifi)
 covers 8821au, 88x2bu, 8851bu and rt2800usb on x86-64 Linux 4.1.27-abl.
 These are driver matches. End-to-end projection needs vehicle testing.
-Built-in Wi-Fi takes priority. Only a USB-selected installation retains a
-driver and its dependencies. Changing driver families requires reinstalling.
+Built-in Wi-Fi takes priority. On a unit without built-in Wi-Fi the installer
+does not need an adapter connected: it verifies and stages every supported driver
+family (about 14 MB in `/rw_data/om/iap2/usb-wifi`), so you can install with only
+the stick in the car's single USB port. Preflight reports
+`usb wifi: no supported adapter connected` in that case. After each boot the worker
+watches for exactly one supported adapter: every second for 30 s, then every 5 s
+while start at boot stays on. Until one appears the unit keeps its stock services and
+the boot-trial counter is untouched, so an adapter plugged in after boot starts
+within about 5 s. Each change it sees goes to `/rw_data/om/iap2-usb-watch.log`
+(with uptime), which the log-collect stick copies. Switching to another supported
+adapter needs no reinstall.
 
 The USB worker waits in the background without delaying the stock launcher.
 It skips the early HUD filter and saved bridge startup, then uses the live

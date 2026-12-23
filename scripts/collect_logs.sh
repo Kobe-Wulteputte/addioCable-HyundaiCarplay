@@ -269,6 +269,7 @@ for f in INSTALL.log CONTROL.log SINON.log ERIS.log; do
 done
 
 redact_file "$RW_OM/iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 262144
+redact_file "$RW_OM/iap2-usb-watch.log" "$STAGE/logs/iap2-usb-watch.log" 65536
 redact_file "$RW_OM/iap2bt.log" "$STAGE/logs/iap2bt.log" 524288
 redact_file "$RW_OM/iap2-hudshim.log" "$STAGE/logs/iap2-hudshim.log" 262144
 redact_file "$RW_OM/iap2-ap.log" "$STAGE/logs/iap2-ap.log" 262144
@@ -357,6 +358,7 @@ EOF
 	append_section "INSTALL.log" "$STAGE/logs/INSTALL.log" 24576
 	append_section "CONTROL.log" "$STAGE/logs/CONTROL.log" 24576
 	append_section "iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 40960
+	append_section "iap2-usb-watch.log" "$STAGE/logs/iap2-usb-watch.log" 16384
 	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
 	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
 	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768

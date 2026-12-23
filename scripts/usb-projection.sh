@@ -7,6 +7,14 @@ if [ -f "$USB_WIFI/ndg63.sh" ]; then
     USB_NDG63=1
 fi
 
+USB_WATCH_LOG=$OM/iap2-usb-watch.log
+USB_WATCH_MAX=${USB_WATCH_MAX:-86400}
+# One line per adapter-watch event, with uptime, so a log-collect stick shows what boot saw.
+usb_watch(){
+    printf '[%s up %ss] %s\n' "$(date +%T)" "$(cut -d. -f1 /proc/uptime 2>/dev/null)" "$*" \
+        >> "$USB_WATCH_LOG" 2>/dev/null || :
+}
+
 usb_enabled(){
     [ ! -f "$OM/iap2/wiredboot" ] &&
         { [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ]; }
@@ -40,17 +48,30 @@ usb_enter(){
     if [ "$1" = usbboot ]; then
         trials=$(cat "$OM/iap2/boot.trial" 2>/dev/null)
         case "$trials" in ''|*[!0-9]*) trials=0 ;; esac
-        [ "$trials" -lt 2 ] || exit 0
-        # Late powered hubs are common. Only read sysfs while the car boots.
-        remaining=30
+        : > "$USB_WATCH_LOG" 2>/dev/null
+        [ "$trials" -lt 2 ] || { usb_watch "last $trials boots did not come up - not starting"; exit 0; }
+        # Poll every second for the first 30 s (late powered hubs), then every 5 s while start at
+        # boot stays on, so an adapter plugged in after boot (single USB port: the install stick
+        # came out first) still starts. Reading sysfs this way is cheap.
+        waited=0 last=
         until sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1; do
-            usb_enabled && [ ! -e "$USB_LOCK/cancel" ] && [ "$remaining" -gt 0 ] || exit 0
-            sleep 1
-            remaining=$((remaining - 1))
+            now=$(sh "$USB_WIFI/usb-wifi.sh" status 2>/dev/null)
+            if [ "$now" != "$last" ] || [ "$waited" = 0 ]; then
+                usb_watch "waiting for one supported adapter (sees: ${now:-unknown}) at ${waited}s"
+                last=$now
+            fi
+            if ! usb_enabled || [ -e "$USB_LOCK/cancel" ] || [ "$waited" -ge "$USB_WATCH_MAX" ]; then
+                usb_watch "stopped watching at ${waited}s - stock services unchanged"
+                exit 0
+            fi
+            if [ "$waited" -lt 30 ]; then step=1; else step=5; fi
+            sleep "$step"
+            waited=$((waited + step))
         done
+        usb_watch "supported adapter present at ${waited}s - starting"
     fi
     [ ! -e "$USB_LOCK/cancel" ] || exit 0
-    sh "$USB_WIFI/usb-wifi.sh" check || exit 1
+    sh "$USB_WIFI/usb-wifi.sh" check || { usb_watch "adapter check failed"; exit 1; }
     if [ "$USB_NDG63" = 1 ]; then
         # On cold boot USB can enumerate well before Bluetooth. Wait in the
         # background and restart the stability interval after a PID change.

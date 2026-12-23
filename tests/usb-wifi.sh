@@ -47,22 +47,36 @@ refuse(){ if "$@" > result 2>&1; then cat result; echo "unexpected success: $*";
 preflight(){ sh scripts/preflight.sh > report && grep -q "$1" report; }
 usb=sys/bus/usb/devices
 radio(){ mkdir -p "$usb/$1"; echo "$2" > "$usb/$1/idVendor"; echo "$3" > "$usb/$1/idProduct"; }
-refuse sh scripts/preflight.sh
+# No adapter connected: the install proceeds and stages every supported driver family, so an
+# adapter plugged in later can start at boot.
+ndrivers=$(grep -c '  drivers/' "$pkg/etc/SHA256SUMS")
+preflight 'no supported adapter connected'
+preflight 'USB fallback'
+sh "$pkg/usb-wifi.sh" status | grep -qx none
+sh "$pkg/usb-wifi.sh" stage "$PWD/staged-none" | grep -q 'staged all supported drivers'
+[ "$(find staged-none/drivers -type f | wc -l)" -eq "$ndrivers" ]
+[ -f staged-none/firmware/rt2870.bin ]
+rm -r staged-none
+refuse env KERNEL=other sh "$pkg/usb-wifi.sh" stage "$PWD/staged-bad"
+[ ! -e staged-bad/drivers/88x2bu.ko ]
+# An unsupported adapter counts as none.
 radio 1 1234 9999
-refuse sh scripts/preflight.sh
+preflight 'no supported adapter connected'
 while read -r id mod drv; do
     radio 1 "${id%:*}" "${id#*:}"
     sh "$pkg/usb-wifi.sh" check | grep -q "$id $mod"
 done < "$pkg/etc/usb-wifi"
 radio 1 2357 012d
 preflight 'USB fallback'
+sh "$pkg/usb-wifi.sh" status | grep -qx '2357:012d 88x2bu'
 refuse env KERNEL=other sh scripts/preflight.sh
 refuse env BT_HASH=bad sh scripts/preflight.sh
 rm tmp/vbtd
 refuse sh scripts/preflight.sh
 ln -s "$PWD/app/bin/vbtd-51" tmp/vbtd
 radio 2 2357 012e
-refuse sh scripts/preflight.sh
+preflight 'more than one supported adapter connected'
+sh "$pkg/usb-wifi.sh" status | grep -qx multiple
 rm -r "$usb/2"
 for bus in pci sdio; do
     d=sys/bus/$bus/devices/1
@@ -86,7 +100,7 @@ grep -q 'verified 2357:012d 88x2bu' USB-WIFI.log
 grep -q 'probe_complete=1' USB-WIFI.log
 [ ! -e inserted ]
 sh "$pkg/usb-wifi.sh" stage "$PWD/staged"
-[ "$(find staged/drivers -type f | wc -l)" -eq 1 ]
+[ "$(find staged/drivers -type f | wc -l)" -eq "$ndrivers" ]
 echo corrupt >> "$pkg/drivers/88x2bu.ko"
 refuse sh "$pkg/usb-wifi.sh" load DK
 [ ! -e inserted ]

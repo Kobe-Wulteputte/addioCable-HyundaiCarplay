@@ -20,12 +20,15 @@ esac
 SH
 cat > run.sh <<'SH'
 set -u
-OM=om USB_WIFI=om/iap2/usb-wifi USB_LOCK=lock R=run B=b MODE=usbboot
+OM=om USB_WIFI=om/iap2/usb-wifi USB_LOCK=lock R=run B=b MODE=usbboot USB_WATCH_MAX=60
 AP_COUNTRY=DK LOG=log TRIAL=om/iap2/boot.trial VBTD_STOCK_SHA=stock
 . ./coordinator
 sleep(){
     case "$scenario" in
         late) touch adapter ;;
+        # Plugged in after the 30 s fast phase: 30 one-second polls, then 5 s polls.
+        very_late) n=$(($(cat sleeps 2>/dev/null || echo 0) + 1)); echo "$n" > sleeps
+                   [ "$n" -lt 33 ] || touch adapter ;;
         waiting_unplug) rm -f adapter; touch app ;;
         cancel) touch lock/cancel ;;
         delayed_dhcp) touch listening ;;
@@ -74,19 +77,25 @@ start_flight_watch(){ :; }
 usb_enter usbboot
 usb_start
 SH
-for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6 unplug waiting_unplug foreign_dhcp dead_bridge late_unplug; do
+for scenario in missing cancel duplicate late very_late no_ap no_dhcp delayed_dhcp no_ipv6 unplug waiting_unplug foreign_dhcp dead_bridge late_unplug; do
     for mode in carplay aa both; do
-        rm -f adapter listening app
+        rm -f adapter listening app sleeps om/iap2-usb-watch.log
         echo 0 > om/iap2/boot.trial
         : > events
-        case "$scenario" in missing|cancel|late) ;; *) touch adapter ;; esac
+        case "$scenario" in missing|cancel|late|very_late) ;; *) touch adapter ;; esac
         case "$scenario" in no_dhcp|delayed_dhcp) ;; *) touch listening ;; esac
         [ "$scenario" != duplicate ] || mkdir lock
         rc=0
         scenario=$scenario mode=$mode sh run.sh || rc=$?
         case "$scenario:$mode" in
             duplicate:*) rmdir lock; [ ! -s events ] ;;
-            missing:*|cancel:*) [ ! -s events ] && [ "$rc" = 0 ] || exit 1 ;;
+            missing:*|cancel:*) [ ! -s events ] && [ "$rc" = 0 ] || exit 1
+                grep -q 'waiting for one supported adapter (sees: unknown) at 0s' om/iap2-usb-watch.log
+                grep -q 'stopped watching at' om/iap2-usb-watch.log
+                [ "$scenario" != missing ] || grep -q 'stopped watching at 60s' om/iap2-usb-watch.log ;;
+            very_late:*) grep -q 'supported adapter present at 45s - starting' om/iap2-usb-watch.log
+               [ "$rc" = 0 ]
+               [ "$(tr '\n' ' ' < events)" = 'load ap dhcp fifo audio bluetooth bridge keeper ' ] ;;
             waiting_unplug:*) [ "$rc" != 0 ] && [ ! -s events ] || exit 1 ;;
             dead_bridge:*) [ "$rc" != 0 ] && grep -q bridge events && ! grep -q keeper events && [ "$(cat om/iap2/boot.trial)" = 1 ] || exit 1
                 continue ;;
@@ -101,7 +110,7 @@ for scenario in missing cancel duplicate late no_ap no_dhcp delayed_dhcp no_ipv6
         [ "$(cat om/iap2/boot.trial)" = 0 ]
     done
 done
-echo 'USB startup ordering checks passed (39 cases)'
+echo 'USB startup ordering checks passed (42 cases)'
 : > events
 echo 0 > om/iap2/boot.trial
 # A 63 deployment must never call the 51 patch or restart path.

@@ -80,7 +80,21 @@ if [ "$SKIP_WIFI" = "0" ]; then
 	else
 		usb="$(dirname "$0")/../iap2/usb-wifi/usb-wifi.sh"
 		[ -f "$usb" ] || fail "no native radio or USB Wi-Fi package"
-		sh "$usb" check || fail "no usable USB Wi-Fi adapter"
+		# The adapter does not need to be connected during the install: every supported driver
+		# family is staged, and the boot worker starts wireless only when exactly one supported
+		# adapter is present. Without one the unit keeps its stock services.
+		sh "$usb" verify || fail "USB Wi-Fi driver package failed verification"
+		adapter=$(sh "$usb" status 2>/dev/null)
+		case "$adapter" in
+			none|"")
+				say "usb wifi: no supported adapter connected - wireless starts at boot once one is plugged in" ;;
+			multiple)
+				say "usb wifi: more than one supported adapter connected - wireless starts only with exactly one" ;;
+			unsupported-platform)
+				fail "USB Wi-Fi drivers need x86_64 4.1.27-abl" ;;
+			*)
+				sh "$usb" check || fail "the connected USB Wi-Fi adapter failed its check" ;;
+		esac
 		# Some units ship both binaries but boot the unsupported Bluetooth stack.
 		active=$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)
 		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
