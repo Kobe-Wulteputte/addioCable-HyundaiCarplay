@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 export LC_ALL=C
+export REAL_SHA256=$(command -v sha256sum || true)
 export PATH="$tmp/bin:$PATH"
 mkdir -p "$tmp"/{bin,scripts,app/bin,app/lib,rw_data,tmp,sys/class/net,sys/bus/usb/devices}
 cp scripts/preflight.sh "$tmp/scripts/"
@@ -32,7 +33,7 @@ case "$1" in
     */vbtd-63) echo "${BT63_HASH:-c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9}" ;;
     */libCarPlayAppFramework.so) echo e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2 ;;
     */tmp/vbtd) echo "${TMPVBTD_HASH:-unknown}" ;;
-    *) shasum -a 256 "$@" ;;
+    *) if [ -n "${REAL_SHA256:-}" ]; then "$REAL_SHA256" "$@"; else shasum -a 256 "$@"; fi ;;
 esac
 SH
 printf '#!/bin/sh\nexit 1\n' > bin/pidof

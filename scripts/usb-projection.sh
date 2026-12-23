@@ -1,7 +1,7 @@
 # Sourced only for an installed USB fallback. A oneshot ordered before the
 # launcher must never wait for USB, the session bus or AppProjection.
 
-USB_WATCH_LOG=$OM/iap2-usb-watch.log
+USB_WATCH_LOG=${OM:-/rw_data/om}/iap2-usb-watch.log
 USB_WATCH_MAX=${USB_WATCH_MAX:-86400}
 # One line per adapter-watch event, with uptime, so a log-collect stick shows what boot saw.
 usb_watch(){

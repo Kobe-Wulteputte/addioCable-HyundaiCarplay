@@ -467,6 +467,7 @@ wl_native_bin(){
   return 1
 }
 apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
+  [ ! -d "$USB_WIFI" ] || return 0   # Broadcom bcmdhd tuning only
   _is5=${1:-0}
   _wlc=$(wl_native_bin || true)
   _apsd=0; apsd_off_wanted || _apsd=1
@@ -1581,7 +1582,7 @@ ap_up_saved(){
   echo "$c" > "$R/ap_conf"
   for p in $(ap_pids); do kill "$p" 2>/dev/null; done
   ip link set wlan0 up 2>>"$LOG"
-  if [ "$c" = "$R/5g-wpa_ap.conf" ]; then   # the driver lists 5 GHz channels only after COUNTRY
+  if [ ! -d "$USB_WIFI" ] && [ "$c" = "$R/5g-wpa_ap.conf" ]; then   # Broadcom bcmdhd lists 5 GHz channels only after COUNTRY
     _cc=$(sed -n 's/^country=//p' "$BOOTAP" | head -1); _cc=${_cc:-$AP_COUNTRY}
     sleep 0.3; r=$(wl COUNTRY "$_cc"); case "$r" in *FAILED*) sleep 2; r=$(wl COUNTRY "$_cc");; esac
     R_ "  $r"

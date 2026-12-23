@@ -147,13 +147,14 @@ jobs:
           cat <<'NOTES' > /tmp/release-notes.md
           ## Ready-to-Use USB Stick Packages (No Building · No Terminal Required)
 
-          Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit with Broadcom Wi-Fi (**Hyundai IONIQ 6**, **Hyundai IONIQ 5**, **Hyundai Inster**, **Kia EV6**, **Hyundai i30 Sedan / Elantra `CN7_PE`**).
+          Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit (**Hyundai IONIQ 6**, **Hyundai IONIQ 5**, **Hyundai Inster**, **Kia EV6** — including non-Wi-Fi `260128` `vbtd-63` EV6 trims via a supported USB Wi-Fi adapter + USB hub, **Hyundai i30 Sedan / Elantra `CN7_PE`**).
 
           ### Which file should I download?
           - **`addioCable-USB-Install.zip`** *(Recommended — Wireless Projection only)* — Enables **Both Wireless Apple CarPlay & Wireless Android Auto** (also updates any existing installation in-place).
           - **`IONIQ-AIO-USB-Install.zip`** *(Recommended — All-in-One Bundle)* — Installs **Both `addioCable` (Wireless CarPlay & Android Auto) + [`IONIQ Tools`](https://github.com/LocalPaperAI/ioniqApp)** (native `IONIQ Control` touchscreen app + `Terminal`) together in **1 single USB plug-in**!
           - **`addioCable-USB-Install-CarPlay-Only.zip`** / **`IONIQ-AIO-USB-Install-CarPlay-Only.zip`** — Wireless Apple CarPlay only (standalone or with IONIQ Tools).
           - **`addioCable-USB-Install-AndroidAuto-Only.zip`** / **`IONIQ-AIO-USB-Install-AndroidAuto-Only.zip`** — Wireless Android Auto only (standalone or with IONIQ Tools).
+          - **`addioCable-USB-WiFi-Probe.zip`** — Read-only compatibility probe for head units without built-in Wi-Fi (see [`docs/USB-WIFI.md`](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/blob/main/docs/USB-WIFI.md); `usb-wifi-source.tar.gz` provides the reproducible GPLv2 kernel-module source bundle).
           - **`addioCable-USB-Collect-Logs.zip`** / **`IONIQ-AIO-USB-Collect-Logs.zip`** — 1-step privacy-redacted diagnostic report collector (no reboot).
           - **`addioCable-USB-Uninstall.zip`** / **`IONIQ-AIO-USB-Uninstall.zip`** — Completely removes addioCable (or both addioCable + IONIQ Tools) back to 100% factory stock.
 

@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed 's|/proc/|proc/|g' scripts/usb-projection.sh > "$tmp/coordinator"
 cd "$tmp"
-USB_WIFI=radio R=run B=/rw_data/om/b
+OM=om USB_WIFI=radio R=run B=/rw_data/om/b
 . ./coordinator
 mkdir -p run proc/123
 refuse(){ if "$@"; then echo "unexpected success: $*"; exit 1; fi; }

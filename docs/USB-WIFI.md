@@ -35,9 +35,9 @@ and reports `bluetooth: vbtd-63 patch`. The bridge then runs the same path as
 `vbtd.service` starts on the fast boot path), and `iap2bt` reads the RX/TX FIFOs
 with Android Auto routed to the receiver socket. `unbind_vbtd` restores
 `/tmp/vbtd -> /app/bin/vbtd-63` on `off` and uninstall. Car-verified on a 260128
-PCB 12 EV6 with an Archer T3U (2026-12-23): wireless Android Auto with media
-audio, and a live `off` that restored the `/tmp/vbtd` symlink and restarted
-Bluetooth on the stock `vbtd-63` (`c56b68fd…`).
+PCB 12 EV6 with an Archer T3U through a USB hub (2026-12-23): wireless Android Auto
+with media audio, wireless Apple CarPlay (iPhone XS, iOS 17), and a live `off` that
+restored the `/tmp/vbtd` symlink and restarted Bluetooth on the stock `vbtd-63` (`c56b68fd…`).
 
 ## Kia EV6: connect the adapter through a USB hub
 
