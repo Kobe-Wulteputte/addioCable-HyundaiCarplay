@@ -1099,9 +1099,26 @@ fn iface_ipv4(iface: &str) -> Option<std::net::Ipv4Addr> {
 /// on the interface (the address goes into `WifiStartRequest`). Started earlier, the car's AA stack
 /// takes the phone's `WifiVersionResponse` and then never sends `WifiStartRequest` (EV6, 2026-12-23:
 /// WPP began 2 s before the AP came up and that boot never connected).
+///
+/// Our DHCP server must be answering too: a phone that joins before it is gets no address, backs
+/// off and retries (EV6, 2026-12-23: WPP done at 26 s, DHCP up at 31 s, the phone's address at
+/// 46 s).
 fn aa_network_ready() -> bool {
     let Some(c) = CONF.get() else { return false };
-    ap_on_air().is_some() && iface_ipv4(&c.wifi_iface).is_some()
+    ap_on_air().is_some()
+        && iface_ipv4(&c.wifi_iface).is_some()
+        && std::fs::read_to_string("/proc/net/udp").is_ok_and(|t| udp_table_has_port(&t, 67))
+}
+
+/// Whether a `/proc/net/udp`-format table has a socket bound to local `port`.
+fn udp_table_has_port(table: &str, port: u16) -> bool {
+    let want = format!("{port:04X}");
+    table.lines().skip(1).any(|l| {
+        l.split_whitespace()
+            .nth(1)
+            .and_then(|local| local.rsplit_once(':'))
+            .is_some_and(|(_, p)| p.eq_ignore_ascii_case(&want))
+    })
 }
 
 fn iface_mac_colon(iface: &str) -> Option<String> {
@@ -1845,6 +1862,10 @@ async fn run(mut c: conf::Conf) {
                                 phone_cache.record(m, proto);
                             }
                             match proto {
+                                aa::SppProto::AndroidAuto if aa::is_stray_connect_status(&rec.data) => {
+                                    log!("late WifiConnectStatus on ch={pch} after the WPP session ended - ignored (a new session would reset the live Android Auto session)");
+                                    continue;
+                                }
                                 aa::SppProto::AndroidAuto => {
                                     if let Some(mut old) = session.take() {
                                         let _ = old.wr.shutdown().await;
@@ -1873,6 +1894,10 @@ async fn run(mut c: conf::Conf) {
 
                 if !c.mode.has_carplay() {
                     if aa_sess.is_none() && !aa_was_active {
+                        if aa::is_stray_connect_status(&rec.data) {
+                            log!("late WifiConnectStatus on ch={} after the WPP session ended - ignored (a new session would reset the live Android Auto session)", rec.layer_specific);
+                            continue;
+                        }
                         aid += 1;
                         state("aa_wpp_start");
                         let s = aa::Session::spawn(
@@ -3415,6 +3440,19 @@ mod tests {
             Some(aa::SppProto::CarPlay),
             Some("AA:BB:CC:DD:EE:01"),
         ));
+    }
+
+    #[test]
+    fn dhcp_server_detected_from_proc_net_udp() {
+        let hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+        let dhcp = "  12: 00000000:0043 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 31337 2 0000000000000000 0\n";
+        let other = "  13: 0100007F:1BBC 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 31338 2 0000000000000000 0\n";
+        assert!(super::udp_table_has_port(&format!("{hdr}{other}{dhcp}"), 67));
+        assert!(!super::udp_table_has_port(&format!("{hdr}{other}"), 67));
+        // Port 67 only as a remote port must not count.
+        let remote = "  14: 0A2A0001:1F90 0A2A0064:0043 01 00000000:00000000 00:00000000 00000000     0        0 31339 2 0000000000000000 0\n";
+        assert!(!super::udp_table_has_port(&format!("{hdr}{remote}"), 67));
+        assert!(!super::udp_table_has_port("", 67));
     }
 
     #[test]

@@ -35,6 +35,11 @@ Auto** (see status below).
 - [x] WPP closed the RFCOMM channel 4 s after `WifiInfoResponse`; on 2026-12-23
   the phone took 8 s to join the AP and redid WPP (~4 s lost). It now waits up
   to 15 s for `WifiConnectStatus` (build-verified; car check pending).
+- [x] 2026-12-23 car run with the 15 s wait: no connection. The slow join was
+  DHCP (WPP done 26 s, DHCP up 31 s, phone address 46 s), and the phone's late
+  `WifiConnectStatus` opened a new receiver session that tore down the live
+  Android Auto session. Fixed: stray `WifiConnectStatus` ignored, WPP held until
+  DHCP listens (build-verified; car check pending).
 
 ## Remaining work (NDG path and general)
 

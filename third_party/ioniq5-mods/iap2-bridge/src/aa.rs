@@ -351,6 +351,15 @@ impl PhoneCache {
     }
 }
 
+/// A WPP frame whose message is WifiConnectStatus (id 6): the phone's last message of a handshake.
+/// Arriving with no session open, it is the tail of one that already ended - the phone sends it
+/// once its TCP :5288 session is up. Opening a receiver session for it makes the receiver start a
+/// new WPP and tear down the live Android Auto session (EV6, 2026-12-23: `force_teardown_aa` 0.2 s
+/// after ESTABLISHED, and the phone then only showed "Android Auto is available").
+pub fn is_stray_connect_status(data: &[u8]) -> bool {
+    data.len() >= 4 && data[2] == 0x00 && data[3] == 6
+}
+
 pub fn aa_ready(ready_file: &str, sock_path: &str) -> bool {
     Path::new(ready_file).exists() && Path::new(sock_path).exists()
 }
@@ -630,6 +639,19 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stray_connect_status_is_recognised() {
+        // WifiConnectStatus as the phone sent it on the EV6 (len 2, id 6, status 0).
+        assert!(is_stray_connect_status(&CONNECT_STATUS));
+        // The opening messages of a real handshake must still start a session.
+        assert!(!is_stray_connect_status(&[0x00, 0x0B, 0x00, 0x05, 0x08, 0x01])); // WifiVersionResponse
+        assert!(!is_stray_connect_status(&[0x00, 0x00, 0x00, 0x02])); // WifiInfoRequest
+        assert!(!is_stray_connect_status(&INFO_RESPONSE));
+        assert!(!is_stray_connect_status(&[0x00, 0x02, 0x00]));
+        // In Both mode the stray status classifies as Android Auto, so the guard on that arm catches it.
+        assert_eq!(classify_bytes(&CONNECT_STATUS), Some(SppProto::AndroidAuto));
+    }
 
     /// Fake receiver + FIFO with a reader, then run the real session loop with short timings.
     async fn wpp_harness(tag: &str) -> (std::path::PathBuf, tokio::net::UnixListener, String, std::fs::File) {
