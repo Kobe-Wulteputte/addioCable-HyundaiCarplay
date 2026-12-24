@@ -41,6 +41,7 @@
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
 #define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
+#define AAW_PDK15_FLAG       CPAAC_RUNDIR "/aa.pdk15"
 #define AAW_EV_DISABLED_FILE CPAAC_RUNDIR "/aa.ev_disabled"
 #define AAW_EV_FORCE_FILE    CPAAC_RUNDIR "/aa.ev_force"
 #define AAW_EV_BIN_FILE      CPAAC_RUNDIR "/aa_ev.bin"
@@ -2106,6 +2107,130 @@ int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
 					cpaac_log_ext("aaw-ev: subscribed SensorRequest(type=%u, period=%lld ms) on ch=%u -> STATUS_SUCCESS (init_batch=%zu B, soc=%u%%, range=%u km)",
 						      (unsigned)req_type, (long long)req_period, (unsigned)send_ch,
 						      init_len, (unsigned)log_soc, (unsigned)log_range);
+					return 0;
+				}
+			}
+		}
+	}
+
+	return fn(self, ch, msg_id, io_sp);
+}
+
+/* ---- GAL v1.6 Rich Navigation (0x8006 NavigationNotification + 0x8007 DestinationDistance) ----
+ * Stock Gen5W_L libreceiver-lib.so sends VERSION_REQUEST 1.5 (00 01 00 01 00 05), which falls one
+ * minor version below Android Auto's PDK >= 1.6 modern-cluster gate (CarInfo >= 1.6), causing the
+ * phone to suppress 0x8006 (destinations, multi-step lookahead, lane guidance), 0x8007 (remaining
+ * destination distance, ETA, time_to_arrival_seconds), and 0x8003 REROUTING (3) (#45).
+ * Upgrading VERSION_REQUEST to 1.6 activates ONLY the rich navigation messages without triggering
+ * any 4.3+ / 5.0+ display or audio transport gates; opt-out kill switch: /run/iap2bt/aa.pdk15. */
+typedef void (*QueueOutgoingUnencFn)(void *, uint8_t, void *, size_t);
+typedef int (*NavRouteMsgFn)(void *, uint8_t, uint16_t, const void *);
+
+__attribute__((visibility("default")))
+void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
+	void *router, uint8_t ch, void *buf, size_t len)
+{
+	static QueueOutgoingUnencFn real = NULL;
+	QueueOutgoingUnencFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (QueueOutgoingUnencFn)dlsym(RTLD_NEXT,
+			"_ZN13MessageRouter24queueOutgoingUnencryptedEhPvm");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return;
+
+	if (ch == 0 && buf != NULL && len == 6 &&
+	    __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(AAW_PDK15_FLAG, F_OK) != 0) {
+		const uint8_t *u8 = (const uint8_t *)buf;
+		if (u8[0] == 0x00 && u8[1] == 0x01 &&
+		    u8[2] == 0x00 && u8[3] == 0x01 &&
+		    u8[4] == 0x00 && u8[5] < 0x06) {
+			uint8_t vreq[6] = { 0x00, 0x01, 0x00, 0x01, 0x00, 0x06 };
+			cpaac_log_ext("aaw-nav: upgraded GAL VersionRequest 1.%u -> 1.6 for cluster destination/ETA & lane guidance",
+				      (unsigned)u8[5]);
+			fn(router, ch, vreq, sizeof(vreq));
+			return;
+		}
+	}
+
+	fn(router, ch, buf, len);
+}
+
+__attribute__((visibility("default")))
+int _ZN24NavigationStatusEndpoint12routeMessageEhtRK10shared_ptrI8IoBufferE(
+	void *self, uint8_t ch, uint16_t msg_id, const void *io_sp)
+{
+	static NavRouteMsgFn real = NULL;
+	NavRouteMsgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (NavRouteMsgFn)dlsym(RTLD_NEXT,
+			"_ZN24NavigationStatusEndpoint12routeMessageEhtRK10shared_ptrI8IoBufferE");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+
+	if (io_sp != NULL && __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0) {
+		const void *iob = *(void * const *)((const char *)io_sp + 0x08);
+		if (iob != NULL) {
+			const uint8_t *base = *(const uint8_t * const *)iob;
+			size_t start = *(const size_t *)((const char *)iob + 0x10);
+			size_t end   = *(const size_t *)((const char *)iob + 0x18);
+			if (base != NULL && end >= start + 2 && (end - start) <= 65536) {
+				const uint8_t *proto = base + start + 2;
+				size_t plen = (end - start) - 2;
+
+				if (msg_id == 0x8003) {
+					size_t pos = 0;
+					PbField f;
+					int rc;
+					uint64_t st = 0;
+					int got_st = 0;
+					while ((rc = pb_next(proto, plen, &pos, &f)) > 0) {
+						if (f.field == 1 && f.wt == 0) {
+							st = f.varint;
+							got_st = 1;
+						}
+					}
+					/* Stock NavigationStatusEnum_IsValid only accepts 0..2 and drops 3 (REROUTING). */
+					if (rc >= 0 && got_st && st == 3) {
+						static const char pkt[] = "S\t3\n";
+						aaw_nav_send(pkt, sizeof(pkt) - 1);
+						cpaac_log_ext("aaw-nav: status=3 (rerouting)");
+						return 0;
+					}
+				} else if (msg_id == 0x8006 || msg_id == 0x8007) {
+					if (plen <= 4096) {
+						static const char hex_lut[] = "0123456789abcdef";
+						char *pkt = (char *)malloc(4 + plen * 2 + 2);
+						if (pkt != NULL) {
+							pkt[0] = 'N';
+							pkt[1] = (msg_id == 0x8006) ? '6' : '7';
+							pkt[2] = '\t';
+							size_t o = 3;
+							for (size_t i = 0; i < plen; i++) {
+								uint8_t b = proto[i];
+								pkt[o++] = hex_lut[b >> 4];
+								pkt[o++] = hex_lut[b & 0x0Fu];
+							}
+							pkt[o++] = '\n';
+							pkt[o] = '\0';
+							aaw_nav_send(pkt, o);
+							free(pkt);
+						}
+						static unsigned long n6_cnt = 0, n7_cnt = 0;
+						unsigned long c = (msg_id == 0x8006)
+							? __atomic_add_fetch(&n6_cnt, 1ul, __ATOMIC_RELAXED)
+							: __atomic_add_fetch(&n7_cnt, 1ul, __ATOMIC_RELAXED);
+						if (c <= 3) {
+							cpaac_log_ext("aaw-nav: rx 0x%04x #%lu (%zu B)",
+								      (unsigned)msg_id, c, plen);
+						}
+					}
+					return 0;
+				} else if (msg_id == 0x8008) {
 					return 0;
 				}
 			}

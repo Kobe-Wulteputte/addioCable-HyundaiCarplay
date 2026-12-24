@@ -719,6 +719,7 @@ struct Route {
     dist_to_maneuver_units: Option<PhoneUnit>,
     dist_remaining_units: Option<PhoneUnit>,
     time_remaining: Option<u64>,
+    eta_hhmm: Option<(u8, u8)>,
     road: Option<String>,
     dest: Option<String>,
     source: Option<String>,
@@ -808,12 +809,17 @@ pub struct Hud {
     car_name: String,
     route: Route,
     tz_min: i32,
+    phone_tz_known: bool,
+    car_tz_min: Option<i32>,
+    car_tz_checked: Option<Instant>,
+    pub car_tz_file: String,
     last_rx: Option<Instant>,
     arrived_at: Option<Instant>,
     arrived_latched: bool,
     sent: Frames,
     active: bool,
     aa_guiding: bool,
+    aa_rich_nav: bool,
     last_refresh: Instant,
     last_fast: Instant,
     last_note: String,
@@ -959,12 +965,17 @@ impl Hud {
             car_name: String::new(),
             route: Route::default(),
             tz_min: 0,
+            phone_tz_known: false,
+            car_tz_min: None,
+            car_tz_checked: None,
+            car_tz_file: "/run/iap2bt/car_tz".to_string(),
             last_rx: None,
             arrived_at: None,
             arrived_latched: false,
             sent: Frames::default(),
             active: false,
             aa_guiding: false,
+            aa_rich_nav: false,
             last_refresh: Instant::now(),
             last_fast: Instant::now(),
             last_note: String::new(),
@@ -985,6 +996,7 @@ impl Hud {
             0x5201 => {
                 if self.aa_guiding {
                     self.aa_guiding = false;
+                    self.aa_rich_nav = false;
                     self.route = Route::default();
                 }
                 if self.profile_auto_fallback {
@@ -1066,6 +1078,7 @@ impl Hud {
             0x4E0B => {
                 if let Some(z) = DeviceTimeUpdate::decode(frame).ok().and_then(|m| m.time_zone_offset_minutes) {
                     self.tz_min = i32::from(z);
+                    self.phone_tz_known = true;
                     log!("hud: phone time zone UTC{:+} min (for the ETA)", self.tz_min);
                 }
                 return;
@@ -1187,20 +1200,58 @@ impl Hud {
             self.end("arrived");
             self.arrived_latched = true;
         } else if self.last_refresh.elapsed() >= REFRESH {
+            self.refresh_car_tz();
             self.render(Refresh::All);
         } else if self.last_fast.elapsed() >= REFRESH_FAST {
             self.render(Refresh::Fast);
         }
     }
 
-    /// Parse one datagram from `aawireless.c` (`NavigationStatusCallback` vtable hook):
+    fn refresh_car_tz(&mut self) {
+        if self.phone_tz_known || self.car_tz_file.is_empty() {
+            return;
+        }
+        let interval = if self.car_tz_min.is_some() {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(2)
+        };
+        if self.car_tz_checked.is_some_and(|t| t.elapsed() < interval) {
+            return;
+        }
+        self.car_tz_checked = Some(Instant::now());
+        if let Ok(raw) = std::fs::read_to_string(&self.car_tz_file) {
+            if let Ok(v) = raw.trim().parse::<i32>() {
+                if (-720..=840).contains(&v) && self.car_tz_min != Some(v) {
+                    self.car_tz_min = Some(v);
+                    log!("hud: car clock time zone UTC{:+} min (from {})", v, self.car_tz_file);
+                }
+            }
+        }
+    }
+
+    /// Parse one datagram from `aawireless.c` (`NavigationStatusEndpoint::routeMessage` + vtable hooks):
     ///   `S\t<status>`
-    ///   `T\t<turn_side>\t<event>\t<turn_angle>\t<turn_number>\t<road>`
-    ///   `D\t<dist_m>\t<time_s>\t<disp_e3>\t<unit>`
+    ///   `N6\t<hex>`  (`0x8006` `NavigationNotification`: steps, lanes, destinations)
+    ///   `N7\t<hex>`  (`0x8007` `NavigationNextTurnDistanceEvent`: step & destination distances, ETA, road)
+    ///   `T\t<turn_side>\t<event>\t<turn_angle>\t<turn_number>\t<road>` (legacy PDK < 1.6 fallback)
+    ///   `D\t<dist_m>\t<time_s>\t<disp_e3>\t<unit>` (legacy PDK < 1.6 fallback)
     pub fn on_aa_nav_packet(&mut self, pkt: &str) {
         for raw in pkt.lines() {
             let line = raw.trim_end_matches('\r');
             if line.is_empty() {
+                continue;
+            }
+            if let Some(hex_s) = line.strip_prefix("N6\t") {
+                if let Some(bytes) = decode_hex_payload(hex_s.trim()) {
+                    self.on_aa_notification(&bytes);
+                }
+                continue;
+            }
+            if let Some(hex_s) = line.strip_prefix("N7\t") {
+                if let Some(bytes) = decode_hex_payload(hex_s.trim()) {
+                    self.on_aa_distance_event(&bytes);
+                }
                 continue;
             }
             let mut parts = line.splitn(6, '\t');
@@ -1211,6 +1262,9 @@ impl Hud {
                     }
                 }
                 Some("T") => {
+                    if self.aa_rich_nav {
+                        continue;
+                    }
                     let (Some(side), Some(ev), Some(ang), Some(num)) = (
                         parts.next().and_then(|v| v.parse::<i32>().ok()),
                         parts.next().and_then(|v| v.parse::<i32>().ok()),
@@ -1223,6 +1277,9 @@ impl Hud {
                     self.on_aa_turn(side, ev, ang, num, road);
                 }
                 Some("D") => {
+                    if self.aa_rich_nav {
+                        continue;
+                    }
                     let (Some(dm), Some(ts), Some(e3), Some(u)) = (
                         parts.next().and_then(|v| v.parse::<i32>().ok()),
                         parts.next().and_then(|v| v.parse::<i32>().ok()),
@@ -1231,7 +1288,7 @@ impl Hud {
                     ) else {
                         continue;
                     };
-                    self.on_aa_distance(dm, ts, e3, u);
+                    self.on_aa_distance(dm, ts, disp_or_zero(e3), u);
                 }
                 _ => {}
             }
@@ -1247,22 +1304,299 @@ impl Hud {
                 log!("hud: late profile switch -> {} [{}]", p.name(), why);
             }
         }
+        self.refresh_car_tz();
         match status {
             1 => {
                 self.arrived_latched = false;
                 if !self.aa_guiding {
                     self.route = Route::default();
                     self.aa_guiding = true;
+                    self.aa_rich_nav = false;
                 }
                 self.route.state = Some(1);
                 self.last_rx = Some(Instant::now());
                 self.render(Refresh::No);
             }
+            3 => {
+                self.arrived_latched = false;
+                if !self.aa_guiding {
+                    self.route = Route::default();
+                    self.aa_guiding = true;
+                    self.aa_rich_nav = false;
+                }
+                self.route.state = Some(5);
+                self.last_rx = Some(Instant::now());
+                self.render(Refresh::No);
+            }
             _ => {
                 self.aa_guiding = false;
+                self.aa_rich_nav = false;
                 self.end("Android Auto ended guidance");
             }
         }
+    }
+
+    /// Handle GAL `0x8006` (`NavigationNotification`): multi-step maneuvers, lane guidance, and
+    /// destination address(es) for the Gen3/2D "Target Information" / "Zielinformationen" page (#45).
+    pub fn on_aa_notification(&mut self, proto: &[u8]) {
+        let Some(notif) = parse_aa_nav_notification(proto) else {
+            return;
+        };
+        if self.profile_auto_fallback {
+            self.profile_auto_fallback = false;
+            let (p, why) = detect_profile("auto", &self.car_name);
+            if p != self.profile {
+                self.profile = p;
+                log!("hud: late profile switch -> {} [{}]", p.name(), why);
+            }
+        }
+        self.refresh_car_tz();
+        if !self.aa_guiding {
+            self.route = Route::default();
+            self.aa_guiding = true;
+        }
+        self.aa_rich_nav = true;
+
+        if let Some(dest) = notif.destinations.last().filter(|s| !s.is_empty()) {
+            self.route.dest = Some(dest.clone());
+        }
+
+        let prev_m0 = self.route.maneuvers.get(&0).cloned();
+        let prev_dest = self.route.dest.clone();
+        self.route.maneuvers.clear();
+        let mut step_indices = Vec::new();
+        for (idx, step) in notif.steps.iter().take(4).enumerate() {
+            let (mtype, driving_side, exit_angle) = map_aa_rich_maneuver(
+                step.maneuver_type,
+                step.roundabout_exit_number,
+                step.roundabout_turn_angle,
+            );
+            let road_opt = step
+                .road_name
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| step.instruction.as_ref().filter(|s| !s.is_empty()).cloned());
+            let i16_idx = idx as u16;
+            self.route.maneuvers.insert(
+                i16_idx,
+                RouteGuidanceManeuverUpdate {
+                    display_component_id: Some(0),
+                    index: Some(i16_idx),
+                    description: None,
+                    maneuver_type: Some(mtype),
+                    after_maneuver_road_name: road_opt,
+                    distance_between: None,
+                    distance_between_display: None,
+                    distance_between_units: None,
+                    driving_side,
+                    junction_type: exit_angle.map(|_| 1),
+                    junction_element_angles: Vec::new(),
+                    exit_angle,
+                    linked_lane_guidance: if idx == 0 && !step.lanes.is_empty() {
+                        Some(0)
+                    } else {
+                        None
+                    },
+                    exit_info: None,
+                },
+            );
+            if idx == 0 {
+                step_indices.push(0);
+            }
+        }
+        self.route.current = step_indices;
+
+        // Lane guidance from steps[0].lanes -> Gen3 0x680 / 0x681 F1 lane arrows
+        if let Some(first_step) = notif.steps.first().filter(|s| !s.lanes.is_empty()) {
+            let lanes: Vec<LaneInformation> = first_step
+                .lanes
+                .iter()
+                .take(16)
+                .enumerate()
+                .map(|(li, dirs)| {
+                    let mut angles = Vec::new();
+                    let mut highlight = None;
+                    let mut any_rec = false;
+                    for &(shape, rec) in dirs {
+                        if let Some(a) = aa_lane_shape_angle(shape) {
+                            if !angles.contains(&a) {
+                                angles.push(a);
+                            }
+                            if rec {
+                                any_rec = true;
+                                if highlight.is_none() {
+                                    highlight = Some(a);
+                                }
+                            }
+                        }
+                    }
+                    if angles.is_empty() {
+                        angles.push(0);
+                    }
+                    LaneInformation {
+                        index: Some(li as u16),
+                        status: Some(if any_rec { 2 } else { 0 }),
+                        angles,
+                        highlight_angle: highlight,
+                    }
+                })
+                .collect();
+            self.route.lanes.clear();
+            self.route.lanes.insert(
+                0,
+                LaneGuidanceInformation {
+                    display_component_id: Some(0),
+                    index: Some(0),
+                    lanes,
+                    description: None,
+                },
+            );
+            self.route.lane_index = Some(0);
+            self.route.lanes_shown = true;
+        } else {
+            self.route.lanes.clear();
+            self.route.lane_index = None;
+            self.route.lanes_shown = false;
+        }
+
+        let cur_m0 = self.route.maneuvers.get(&0);
+        let changed = match (prev_m0.as_ref(), cur_m0) {
+            (Some(p), Some(c)) => {
+                p.maneuver_type != c.maneuver_type
+                    || p.driving_side != c.driving_side
+                    || p.exit_angle != c.exit_angle
+                    || p.after_maneuver_road_name != c.after_maneuver_road_name
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if changed {
+            self.route.near = self.route.dist_to_maneuver.is_some_and(|d| d <= NEAR_M);
+            if let Some(c) = cur_m0 {
+                log!(
+                    "hud(aa): rich steps={} lanes={} -> mtype={:?} lht={:?} exit_angle={:?} road={:?} dest={:?}",
+                    notif.steps.len(),
+                    usize::from(self.route.lanes_shown),
+                    c.maneuver_type,
+                    c.driving_side,
+                    c.exit_angle,
+                    c.after_maneuver_road_name,
+                    prev_dest,
+                );
+            }
+        }
+
+        let is_dest = cur_m0.and_then(|m| m.maneuver_type).is_some_and(|t| t == 12);
+        if is_dest && self.route.dist_to_maneuver == Some(0) {
+            if self.arrived_latched {
+                self.last_rx = Some(Instant::now());
+                return;
+            }
+            self.route.state = Some(2);
+            self.arrived_at.get_or_insert_with(Instant::now);
+        } else if !matches!(self.route.state, Some(5)) {
+            self.arrived_latched = false;
+            self.route.state = Some(1);
+            self.arrived_at = None;
+        }
+        self.last_rx = Some(Instant::now());
+        self.render(Refresh::No);
+    }
+
+    /// Handle GAL `0x8007` (`NavigationNextTurnDistanceEvent` / `NavigationCurrentPosition`):
+    /// step distance + destination remaining distance, ETA text, and remaining travel seconds (#45).
+    pub fn on_aa_distance_event(&mut self, proto: &[u8]) {
+        let Some(ev) = parse_aa_nav_distance_event(proto) else {
+            return;
+        };
+        self.refresh_car_tz();
+        if !self.aa_guiding {
+            self.route = Route::default();
+            self.aa_guiding = true;
+        }
+        self.aa_rich_nav = true;
+
+        if let Some(road) = ev.current_road.filter(|s| !s.is_empty()) {
+            self.route.road = Some(road);
+        }
+
+        if let Some(sd) = &ev.step_distance {
+            if let Some(d_m) = aa_turn_distance_to_meters(&sd.distance) {
+                self.route.dist_to_maneuver = Some(d_m);
+                self.route.near = if self.route.near {
+                    d_m <= NEAR_EXIT_M
+                } else {
+                    d_m <= NEAR_M
+                };
+            }
+            if let Some(u) = sd.distance.unit.and_then(PhoneUnit::from_aa) {
+                self.route.dist_to_maneuver_units = Some(u);
+            }
+        }
+
+        if let Some(dd) = ev.destination_distances.last() {
+            if let Some(rem_m) = aa_turn_distance_to_meters(&dd.distance) {
+                self.route.dist_remaining = Some(rem_m);
+            }
+            if let Some(u) = dd.distance.unit.and_then(PhoneUnit::from_aa) {
+                self.route.dist_remaining_units = Some(u);
+            }
+            if let Some(eta_s) = dd.eta_text.as_deref().and_then(parse_eta_hhmm) {
+                self.route.eta_hhmm = Some(eta_s);
+            }
+            if let Some(secs) = dd.time_to_arrival_seconds.filter(|&s| s >= 0) {
+                self.route.time_remaining = Some(secs as u64);
+                if dd.eta_text.as_deref().and_then(parse_eta_hhmm).is_none() {
+                    self.route.eta_hhmm = None;
+                }
+            }
+        } else if self.route.dist_remaining.is_none()
+            && self.route.maneuvers.len() == 1
+            && self
+                .route
+                .maneuvers
+                .get(&0)
+                .and_then(|m| m.maneuver_type)
+                .is_some_and(|t| t == 12)
+        {
+            // Single-step final approach fallback when an app omits destination_distances.
+            self.route.dist_remaining = self.route.dist_to_maneuver;
+            self.route.dist_remaining_units = self.route.dist_to_maneuver_units;
+            if let Some(secs) = ev
+                .step_distance
+                .as_ref()
+                .and_then(|s| s.time_to_step_seconds)
+                .filter(|&s| s >= 0)
+            {
+                self.route.time_remaining = Some(secs as u64);
+            }
+        }
+
+        let is_dest = self
+            .route
+            .maneuvers
+            .get(&0)
+            .and_then(|m| m.maneuver_type)
+            .is_some_and(|t| t == 12);
+        let d_m = self.route.dist_to_maneuver.unwrap_or(0);
+        if is_dest && self.route.dist_to_maneuver == Some(0) {
+            if self.arrived_latched {
+                self.last_rx = Some(Instant::now());
+                return;
+            }
+            self.route.state = Some(2);
+            self.arrived_at.get_or_insert_with(Instant::now);
+        } else if d_m > 0 {
+            self.arrived_latched = false;
+            if self.route.state.is_none() || matches!(self.route.state, Some(0) | Some(2) | Some(5)) {
+                self.route.state = Some(1);
+            }
+        } else if self.route.state.is_none() || self.route.state == Some(0) {
+            self.route.state = Some(1);
+        }
+        self.last_rx = Some(Instant::now());
+        self.render(Refresh::No);
     }
 
     pub fn on_aa_turn(&mut self, turn_side: i32, event: i32, turn_angle: i32, turn_number: i32, road: &str) {
@@ -1444,6 +1778,7 @@ impl Hud {
         self.arrived_at = None;
         self.arrived_latched = false;
         self.aa_guiding = false;
+        self.aa_rich_nav = false;
         if !self.active {
             return;
         }
@@ -1555,12 +1890,18 @@ impl Hud {
         let dist = if arrived { 0 } else { r.dist_to_maneuver.unwrap_or(0) };
         let near = arrived || r.dist_to_maneuver.map_or(true, |_| r.near);
         let arrow = if near { lk.arrow } else { 0xFF };
-        let (eh, em) = match r.time_remaining {
-            Some(s) => {
-                let t = ((self.now_utc)() as i64 + s as i64 + i64::from(self.tz_min) * 60).rem_euclid(86400);
-                ((t / 3600) as u8, ((t % 3600) / 60) as u8)
-            }
-            None => (0xFF, 0xFF),
+        let (eh, em) = if let Some((h, m)) = r.eta_hhmm {
+            (h, m)
+        } else if let Some(s) = r.time_remaining {
+            let tz = if self.phone_tz_known && !self.aa_guiding {
+                self.tz_min
+            } else {
+                self.car_tz_min.unwrap_or(self.tz_min)
+            };
+            let t = ((self.now_utc)() as i64 + s as i64 + i64::from(tz) * 60).rem_euclid(86400);
+            ((t / 3600) as u8, ((t % 3600) / 60) as u8)
+        } else {
+            (0xFF, 0xFF)
         };
         let rem = r.dist_remaining.unwrap_or(0);
         let street = m.and_then(|m| m.after_maneuver_road_name.clone()).filter(|s| !s.is_empty())
@@ -1840,6 +2181,465 @@ enum Refresh {
     No,
     Fast,
     All,
+}
+
+fn disp_or_zero(e3: i32) -> i32 {
+    e3
+}
+
+fn decode_hex_payload(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for pair in b.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+enum AaPbVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed,
+}
+
+fn aa_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift <= 63 {
+        let byte = buf[*pos];
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        val |= u64::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn aa_pb_next<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Option<(u32, AaPbVal<'a>)>> {
+    if *pos >= buf.len() {
+        return Some(None);
+    }
+    let tag = aa_pb_varint(buf, pos)?;
+    let field = (tag >> 3) as u32;
+    let wt = (tag & 0x07) as u8;
+    if field == 0 {
+        return None;
+    }
+    let val = match wt {
+        0 => AaPbVal::Varint(aa_pb_varint(buf, pos)?),
+        1 => {
+            *pos = pos.checked_add(8)?;
+            if *pos > buf.len() {
+                return None;
+            }
+            AaPbVal::Fixed
+        }
+        2 => {
+            let len = usize::try_from(aa_pb_varint(buf, pos)?).ok()?;
+            let end = pos.checked_add(len)?;
+            if end > buf.len() {
+                return None;
+            }
+            let slice = &buf[*pos..end];
+            *pos = end;
+            AaPbVal::Bytes(slice)
+        }
+        5 => {
+            *pos = pos.checked_add(4)?;
+            if *pos > buf.len() {
+                return None;
+            }
+            AaPbVal::Fixed
+        }
+        _ => return None,
+    };
+    Some(Some((field, val)))
+}
+
+fn clean_aa_str(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .chars()
+        .map(|c| if matches!(c, '\t' | '\r' | '\n' | '\0') { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[derive(Default)]
+struct AaNavStep {
+    maneuver_type: i32,
+    roundabout_exit_number: Option<i32>,
+    roundabout_turn_angle: Option<i32>,
+    instruction: Option<String>,
+    lanes: Vec<Vec<(i32, bool)>>,
+    road_name: Option<String>,
+}
+
+#[derive(Default)]
+struct AaNavNotification {
+    steps: Vec<AaNavStep>,
+    destinations: Vec<String>,
+}
+
+fn parse_aa_nav_step(buf: &[u8]) -> Option<AaNavStep> {
+    let mut step = AaNavStep::default();
+    let mut pos = 0;
+    while let Some((field, val)) = aa_pb_next(buf, &mut pos)? {
+        match (field, val) {
+            (1, AaPbVal::Bytes(mb)) => {
+                let mut mpos = 0;
+                while let Some((mf, mv)) = aa_pb_next(mb, &mut mpos)? {
+                    match (mf, mv) {
+                        (1, AaPbVal::Varint(v)) => step.maneuver_type = v as i32,
+                        (2, AaPbVal::Varint(v)) => step.roundabout_exit_number = Some(v as i32),
+                        (3, AaPbVal::Varint(v)) => step.roundabout_turn_angle = Some(v as i32),
+                        _ => {}
+                    }
+                }
+            }
+            (2, AaPbVal::Bytes(tb)) => {
+                let mut tpos = 0;
+                while let Some((tf, tv)) = aa_pb_next(tb, &mut tpos)? {
+                    if let (1, AaPbVal::Bytes(sb)) = (tf, tv) {
+                        let s = clean_aa_str(sb);
+                        if !s.is_empty() {
+                            step.instruction = Some(s);
+                        }
+                    }
+                }
+            }
+            (3, AaPbVal::Bytes(lb)) => {
+                let mut dirs = Vec::new();
+                let mut lpos = 0;
+                while let Some((lf, lv)) = aa_pb_next(lb, &mut lpos)? {
+                    if let (1, AaPbVal::Bytes(db)) = (lf, lv) {
+                        let mut shape = 0i32;
+                        let mut rec = false;
+                        let mut dpos = 0;
+                        while let Some((df, dv)) = aa_pb_next(db, &mut dpos)? {
+                            match (df, dv) {
+                                (1, AaPbVal::Varint(v)) => shape = v as i32,
+                                (2, AaPbVal::Varint(v)) => rec = v != 0,
+                                _ => {}
+                            }
+                        }
+                        dirs.push((shape, rec));
+                    }
+                }
+                if !dirs.is_empty() {
+                    step.lanes.push(dirs);
+                }
+            }
+            (4, AaPbVal::Bytes(rb)) => {
+                let mut rpos = 0;
+                while let Some((rf, rv)) = aa_pb_next(rb, &mut rpos)? {
+                    if let (1, AaPbVal::Bytes(sb)) = (rf, rv) {
+                        let s = clean_aa_str(sb);
+                        if !s.is_empty() && step.road_name.is_none() {
+                            step.road_name = Some(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(step)
+}
+
+fn parse_aa_nav_notification(buf: &[u8]) -> Option<AaNavNotification> {
+    let mut out = AaNavNotification::default();
+    let mut pos = 0;
+    while let Some((field, val)) = aa_pb_next(buf, &mut pos)? {
+        match (field, val) {
+            (1, AaPbVal::Bytes(sb)) => out.steps.push(parse_aa_nav_step(sb)?),
+            (2, AaPbVal::Bytes(db)) => {
+                let mut dpos = 0;
+                while let Some((df, dv)) = aa_pb_next(db, &mut dpos)? {
+                    if let (1, AaPbVal::Bytes(ab)) = (df, dv) {
+                        let s = clean_aa_str(ab);
+                        if !s.is_empty() {
+                            out.destinations.push(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Map Android Auto `ManeuverType.Enum` (`0..=50`, `NavigationManeuver.type` in `0x8006`)
+/// to `(carplay_maneuver_type, driving_side, exit_angle)`.
+fn map_aa_rich_maneuver(
+    aa_type: i32,
+    exit_num: Option<i32>,
+    turn_angle: Option<i32>,
+) -> (u8, Option<u8>, Option<i16>) {
+    match aa_type {
+        3 | 25 => (13, None, None),                        // KEEP_LEFT, FORK_LEFT
+        4 | 26 => (14, None, None),                        // KEEP_RIGHT, FORK_RIGHT
+        5 | 13 | 15 | 27 => (49, None, None),              // TURN/ON_RAMP_SLIGHT_LEFT, ON_RAMP_NORMAL_LEFT, MERGE_LEFT
+        6 | 14 | 16 | 28 => (50, None, None),              // TURN/ON_RAMP_SLIGHT_RIGHT, ON_RAMP_NORMAL_RIGHT, MERGE_RIGHT
+        7 => (1, None, None),                              // TURN_NORMAL_LEFT
+        8 => (2, None, None),                              // TURN_NORMAL_RIGHT
+        9 | 17 => (47, None, None),                        // TURN/ON_RAMP_SHARP_LEFT
+        10 | 18 => (48, None, None),                       // TURN/ON_RAMP_SHARP_RIGHT
+        11 | 19 => (4, Some(0), None),                     // U_TURN_LEFT, ON_RAMP_U_TURN_LEFT
+        12 | 20 => (4, Some(1), None),                     // U_TURN_RIGHT, ON_RAMP_U_TURN_RIGHT
+        21 | 23 => (22, None, None),                       // OFF_RAMP_SLIGHT/NORMAL_LEFT
+        22 | 24 => (23, None, None),                       // OFF_RAMP_SLIGHT/NORMAL_RIGHT
+        43 => (6, Some(1), Some(0)),                       // ROUNDABOUT_ENTER_CW (LHT)
+        45 => (6, Some(0), Some(0)),                       // ROUNDABOUT_ENTER_CCW (RHT)
+        32..=35 | 44 | 46 => {
+            let lht = matches!(aa_type, 32 | 33 | 44);
+            let mt = match exit_num {
+                Some(n) if (1..=19).contains(&n) => 27 + n as u8,
+                _ => 6,
+            };
+            let ang = match turn_angle {
+                Some(a) if (0..=360).contains(&a) => {
+                    let rel = if lht { a - 180 } else { 180 - a };
+                    Some(rel.clamp(-180, 180) as i16)
+                }
+                _ => Some(0),
+            };
+            (mt, Some(u8::from(lht)), ang)
+        }
+        39..=42 => (12, None, None),                       // DESTINATION / STRAIGHT / LEFT / RIGHT
+        _ => (0, None, None),                              // UNKNOWN, DEPART, NAME_CHANGE, STRAIGHT, FERRY_*
+    }
+}
+
+fn aa_lane_shape_angle(shape: i32) -> Option<i16> {
+    match shape {
+        1 => Some(0),    // STRAIGHT
+        2 => Some(-45),  // SLIGHT_LEFT
+        3 => Some(45),   // SLIGHT_RIGHT
+        4 => Some(-90),  // NORMAL_LEFT
+        5 => Some(90),   // NORMAL_RIGHT
+        6 => Some(-135), // SHARP_LEFT
+        7 => Some(135),  // SHARP_RIGHT
+        8 => Some(-180), // U_TURN_LEFT
+        9 => Some(180),  // U_TURN_RIGHT
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct AaTurnDistance {
+    distance_value: Option<i32>,
+    display_text: Option<String>,
+    unit: Option<i32>,
+}
+
+#[derive(Default)]
+struct AaStepDistance {
+    distance: AaTurnDistance,
+    time_to_step_seconds: Option<i64>,
+}
+
+#[derive(Default)]
+struct AaDestDistance {
+    distance: AaTurnDistance,
+    eta_text: Option<String>,
+    time_to_arrival_seconds: Option<i64>,
+}
+
+#[derive(Default)]
+struct AaNavDistanceEvent {
+    step_distance: Option<AaStepDistance>,
+    destination_distances: Vec<AaDestDistance>,
+    current_road: Option<String>,
+}
+
+fn parse_aa_turn_distance(buf: &[u8]) -> Option<AaTurnDistance> {
+    let mut d = AaTurnDistance::default();
+    let mut pos = 0;
+    while let Some((field, val)) = aa_pb_next(buf, &mut pos)? {
+        match (field, val) {
+            (1, AaPbVal::Varint(v)) => d.distance_value = Some(v as i32),
+            (2, AaPbVal::Bytes(sb)) => {
+                let s = clean_aa_str(sb);
+                if !s.is_empty() {
+                    d.display_text = Some(s);
+                }
+            }
+            (3, AaPbVal::Varint(v)) => d.unit = Some(v as i32),
+            _ => {}
+        }
+    }
+    Some(d)
+}
+
+fn parse_aa_nav_distance_event(buf: &[u8]) -> Option<AaNavDistanceEvent> {
+    let mut ev = AaNavDistanceEvent::default();
+    let mut pos = 0;
+    while let Some((field, val)) = aa_pb_next(buf, &mut pos)? {
+        match (field, val) {
+            (1, AaPbVal::Bytes(sb)) => {
+                let mut sd = AaStepDistance::default();
+                let mut spos = 0;
+                while let Some((sf, sv)) = aa_pb_next(sb, &mut spos)? {
+                    match (sf, sv) {
+                        (1, AaPbVal::Bytes(db)) => sd.distance = parse_aa_turn_distance(db)?,
+                        (2, AaPbVal::Varint(v)) => sd.time_to_step_seconds = Some(v as i64),
+                        _ => {}
+                    }
+                }
+                ev.step_distance = Some(sd);
+            }
+            (2, AaPbVal::Bytes(db)) => {
+                let mut dd = AaDestDistance::default();
+                let mut dpos = 0;
+                while let Some((df, dv)) = aa_pb_next(db, &mut dpos)? {
+                    match (df, dv) {
+                        (1, AaPbVal::Bytes(tb)) => dd.distance = parse_aa_turn_distance(tb)?,
+                        (2, AaPbVal::Bytes(eb)) => {
+                            let s = clean_aa_str(eb);
+                            if !s.is_empty() {
+                                dd.eta_text = Some(s);
+                            }
+                        }
+                        (3, AaPbVal::Varint(v)) => dd.time_to_arrival_seconds = Some(v as i64),
+                        _ => {}
+                    }
+                }
+                ev.destination_distances.push(dd);
+            }
+            (3, AaPbVal::Bytes(rb)) => {
+                let mut rpos = 0;
+                while let Some((rf, rv)) = aa_pb_next(rb, &mut rpos)? {
+                    if let (1, AaPbVal::Bytes(sb)) = (rf, rv) {
+                        let s = clean_aa_str(sb);
+                        if !s.is_empty() {
+                            ev.current_road = Some(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(ev)
+}
+
+fn parse_display_number(s: &str) -> Option<f64> {
+    let mut num = String::new();
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            num.push(ch);
+        } else if (ch == '.' || ch == ',') && seen_digit && !seen_dot {
+            seen_dot = true;
+            num.push('.');
+        } else if seen_digit {
+            break;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn aa_turn_distance_to_meters(d: &AaTurnDistance) -> Option<u32> {
+    let disp_m = d.display_text.as_deref().and_then(parse_display_number).and_then(|val| {
+        let m = match d.unit.unwrap_or(0) {
+            1 => val,
+            2 | 3 => val * 1000.0,
+            4 | 5 => val * M_PER_MILE,
+            6 => val * 0.3048,
+            7 => val * M_PER_YARD,
+            _ => return None,
+        };
+        Some(m.round().clamp(0.0, f64::from(u32::MAX)) as u32)
+    });
+    match (d.distance_value.filter(|&v| v >= 0).map(|v| v as u32), disp_m) {
+        (Some(dv), Some(dm)) => {
+            let tol = (dm / 4).max(900);
+            if dv.abs_diff(dm) <= tol {
+                Some(dv)
+            } else {
+                Some(dm)
+            }
+        }
+        (Some(dv), None) => Some(dv),
+        (None, Some(dm)) => Some(dm),
+        (None, None) => None,
+    }
+}
+
+/// Parse localized Android Auto `DestinationDistance.estimated_time_of_arrival` strings
+/// (`"16:53"`, `"4:53 PM"`, `"4:53\u{202f}PM"`, `"16.53"`, or ISO-8601 `"2026-12-24T16:53:00+01:00"`)
+/// into 24-hour `(hour, minute)`.
+fn parse_eta_hhmm(raw: &str) -> Option<(u8, u8)> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && (bytes[10] == b'T' || bytes[10] == b' ') {
+        s = &s[11..];
+    }
+    let sep_idx = s.find(':').or_else(|| s.find('.'))?;
+    let before = &s[..sep_idx];
+    let after = &s[sep_idx + 1..];
+    let h_digits: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if h_digits.is_empty() || h_digits.len() > 2 {
+        return None;
+    }
+    let m_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if m_digits.len() != 2 {
+        return None;
+    }
+    let mut hh: u8 = h_digits.parse().ok()?;
+    let mm: u8 = m_digits.parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let tail = after[2..].to_ascii_lowercase();
+    let has_word = |w: &str| {
+        tail.match_indices(w).any(|(idx, _)| {
+            let prev_ok = tail[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphabetic());
+            let next_ok = tail[idx + w.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic());
+            prev_ok && next_ok
+        })
+    };
+    let is_pm = has_word("pm") || tail.contains("p.m") || raw.contains("오후") || raw.contains("下午");
+    let is_am = has_word("am") || tail.contains("a.m") || raw.contains("오전") || raw.contains("上午");
+    if is_pm && (1..=11).contains(&hh) {
+        hh += 12;
+    } else if is_am && hh == 12 {
+        hh = 0;
+    }
+    Some((hh, mm))
 }
 
 /// The micom UART, from its own thread: one write per frame, a short gap between frames, and
@@ -3288,5 +4088,167 @@ mod tests {
         assert_eq!(fa.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0xD4, 0x03, 0xF0, 0x00]));
         assert_eq!(fa.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x02, 0x43, 0x46, 0x00]));
         assert_eq!(fa.can[1], (0x63E, [0x00, 0x00, 0xD4, 0x03, 0x96, 0x00, 0xFF, 0xFF]));
+    }
+
+    #[test]
+    fn android_auto_rich_0x8006_and_0x8007_populate_zielinformationen_lanes_and_multistep_list() {
+        fn pb_var(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn pb_tag_var(out: &mut Vec<u8>, field: u32, v: u64) {
+            pb_var(out, u64::from(field) << 3);
+            pb_var(out, v);
+        }
+        fn pb_tag_bytes(out: &mut Vec<u8>, field: u32, b: &[u8]) {
+            pb_var(out, (u64::from(field) << 3) | 2);
+            pb_var(out, b.len() as u64);
+            out.extend_from_slice(b);
+        }
+        fn to_hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+
+        // Build 0x8006 NavigationNotification:
+        // - steps[0]: TURN_NORMAL_RIGHT (8) onto "Bahnhofstrasse", 2 lanes (STRAIGHT not rec, STRAIGHT+NORMAL_RIGHT rec)
+        // - steps[1]: ROUNDABOUT_ENTER_AND_EXIT_CCW_WITH_ANGLE (35), exit 2, angle 270 (-90 left -> 0x69)
+        // - steps[2]: DESTINATION (39) -> 0x71
+        // - destinations[0]: "Zürich HB"
+        let mut step0 = Vec::new();
+        {
+            let mut man = Vec::new();
+            pb_tag_var(&mut man, 1, 8); // TURN_NORMAL_RIGHT
+            pb_tag_bytes(&mut step0, 1, &man);
+
+            // Lane 0: STRAIGHT (1), rec=false
+            let mut l0 = Vec::new();
+            let mut d0 = Vec::new();
+            pb_tag_var(&mut d0, 1, 1);
+            pb_tag_var(&mut d0, 2, 0);
+            pb_tag_bytes(&mut l0, 1, &d0);
+            pb_tag_bytes(&mut step0, 3, &l0);
+
+            // Lane 1: STRAIGHT (1) rec=false + NORMAL_RIGHT (5) rec=true
+            let mut l1 = Vec::new();
+            let mut d1a = Vec::new();
+            pb_tag_var(&mut d1a, 1, 1);
+            pb_tag_var(&mut d1a, 2, 0);
+            pb_tag_bytes(&mut l1, 1, &d1a);
+            let mut d1b = Vec::new();
+            pb_tag_var(&mut d1b, 1, 5);
+            pb_tag_var(&mut d1b, 2, 1);
+            pb_tag_bytes(&mut l1, 1, &d1b);
+            pb_tag_bytes(&mut step0, 3, &l1);
+
+            let mut ri = Vec::new();
+            pb_tag_bytes(&mut ri, 1, "Bahnhofstrasse".as_bytes());
+            pb_tag_bytes(&mut step0, 4, &ri);
+        }
+        let mut step1 = Vec::new();
+        {
+            let mut man = Vec::new();
+            pb_tag_var(&mut man, 1, 35); // ROUNDABOUT_ENTER_AND_EXIT_CCW_WITH_ANGLE
+            pb_tag_var(&mut man, 2, 2);  // exit 2
+            pb_tag_var(&mut man, 3, 270); // 180 - 270 = -90 deg (0x69)
+            pb_tag_bytes(&mut step1, 1, &man);
+        }
+        let mut step2 = Vec::new();
+        {
+            let mut man = Vec::new();
+            pb_tag_var(&mut man, 1, 39); // DESTINATION
+            pb_tag_bytes(&mut step2, 1, &man);
+        }
+        let mut dest0 = Vec::new();
+        pb_tag_bytes(&mut dest0, 1, "Zürich HB".as_bytes());
+
+        let mut n6 = Vec::new();
+        pb_tag_bytes(&mut n6, 1, &step0);
+        pb_tag_bytes(&mut n6, 1, &step1);
+        pb_tag_bytes(&mut n6, 1, &step2);
+        pb_tag_bytes(&mut n6, 2, &dest0);
+
+        // Build 0x8007 NavigationNextTurnDistanceEvent:
+        // - step_distance: 650 m (display_text="650", unit=1 METERS)
+        // - destination_distances[0]: 12450 m (display_text="12,5", unit=3 KILOMETERS_P1),
+        //   eta_text="16:53", time_to_arrival_seconds=900
+        let mut n7 = Vec::new();
+        {
+            let mut td = Vec::new();
+            pb_tag_var(&mut td, 1, 650);
+            pb_tag_bytes(&mut td, 2, b"650");
+            pb_tag_var(&mut td, 3, 1);
+            let mut sd = Vec::new();
+            pb_tag_bytes(&mut sd, 1, &td);
+            pb_tag_var(&mut sd, 2, 45);
+            pb_tag_bytes(&mut n7, 1, &sd);
+
+            let mut dtd = Vec::new();
+            pb_tag_var(&mut dtd, 1, 12450);
+            pb_tag_bytes(&mut dtd, 2, b"12,5");
+            pb_tag_var(&mut dtd, 3, 3); // KILOMETERS_P1
+            let mut dd = Vec::new();
+            pb_tag_bytes(&mut dd, 1, &dtd);
+            pb_tag_bytes(&mut dd, 2, b"16:53");
+            pb_tag_var(&mut dd, 3, 900);
+            pb_tag_bytes(&mut n7, 2, &dd);
+        }
+
+        let mut h = Hud::new_for_car("", "auto", "Ioniq 5");
+        h.car_tz_file.clear();
+        h.now_utc = || 15 * 3600 + 38 * 60; // 15:38 UTC (16:38 CET)
+        h.on_aa_nav_packet("S\t1\n");
+        h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&n6)));
+        h.on_aa_nav_packet(&format!("N7\t{}\n", to_hex(&n7)));
+
+        // Legacy T/D arriving afterwards must be ignored once rich 0x8006/0x8007 is active.
+        h.on_aa_nav_packet("T\t1\t4\t0\t0\tWrongLegacyRoad\n");
+
+        let f = h.frames().expect("Gen3 rich AA frames");
+        // 1. Zielinformationen destination name (0x6E7 F4 UTF-16LE "Zürich HB")
+        assert_eq!(f.dest, Some(text_destination("Zürich HB")));
+        // 2. Zielinformationen 0x4E8: 12.4 km (12450 m -> whole 12, tenths 4 -> byte0=0x41), ETA 16:53, metric 0x60
+        assert_eq!(f.can[3], (0x4E8, [0x41, 16, 53, 0xFF, 12, 0, 0x60, 0]));
+        // 3. Multi-step TBT list on 0x6E7 F2: 3 icons [0x43 right, 0x69 roundabout left, 0x71 dest] + "Bahnhofstrasse"
+        assert_eq!(f.list, Some(text_list(&[0x43, 0x69, 0x71], "Bahnhofstrasse")));
+        // 4. Lane guidance on 0x680/0x681: 2 lanes (lane 0 grey straight, lane 1 highlighted straight+right 0x10/0x12)
+        let lanes = f.lanes.expect("Gen3 AA lane guidance");
+        assert_eq!(&lanes[..5], &[0xF1, 2, 0, 0x03, 0x05]);
+        assert_eq!(&lanes[19..25], &[0x01, 0x00, 0x00, 0x10, 0x12, 0x00]);
+
+        // 5. Fallback ETA via car_tz_file + time_to_arrival_seconds when eta_text is omitted,
+        //    plus display_text-only distance `{2: "5,2", 3: 3}` (no field 1 distance_value).
+        let tz_tmp = std::env::temp_dir().join(format!("iap2bt-cartz-{}", std::process::id()));
+        std::fs::write(&tz_tmp, "60\n").unwrap(); // CET = UTC+60 min
+        h.car_tz_file = tz_tmp.to_string_lossy().into_owned();
+        let mut n7_no_eta_str = Vec::new();
+        {
+            let mut dtd = Vec::new();
+            pb_tag_bytes(&mut dtd, 2, b"5,2");
+            pb_tag_var(&mut dtd, 3, 3); // KILOMETERS_P1 -> 5200 m
+            let mut dd = Vec::new();
+            pb_tag_bytes(&mut dd, 1, &dtd);
+            pb_tag_var(&mut dd, 3, 900); // +15 min from 15:38 UTC + 60 min CET = 16:53!
+            pb_tag_bytes(&mut n7_no_eta_str, 2, &dd);
+        }
+        h.on_aa_nav_packet(&format!("N7\t{}\n", to_hex(&n7_no_eta_str)));
+        let _ = std::fs::remove_file(&tz_tmp);
+        let f2 = h.frames().unwrap();
+        assert_eq!(f2.can[3], (0x4E8, [0x21, 16, 53, 0xFF, 5, 0, 0x60, 0]));
+
+        // 6. Rerouting (0x8003 state=3) shows 0x4CC 0x0A spinner while preserving Zielinformationen destination!
+        h.on_aa_nav_packet("S\t3\n");
+        let fr = h.frames().unwrap();
+        assert_eq!(fr.can[0], (0x4CC, [0x0A, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+        assert_eq!(fr.dest, Some(text_destination("Zürich HB")));
+
+        // 7. ETA string parser handles 12h AM/PM (including Android narrow NBSP \u{202f}), 24h, and ISO-8601.
+        assert_eq!(parse_eta_hhmm("4:53\u{202f}PM"), Some((16, 53)));
+        assert_eq!(parse_eta_hhmm("12:05 AM"), Some((0, 5)));
+        assert_eq!(parse_eta_hhmm("12:30 PM"), Some((12, 30)));
+        assert_eq!(parse_eta_hhmm("16:53 Uhr"), Some((16, 53)));
+        assert_eq!(parse_eta_hhmm("2026-12-24T08:15:00+01:00"), Some((8, 15)));
     }
 }

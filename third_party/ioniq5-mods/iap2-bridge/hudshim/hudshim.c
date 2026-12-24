@@ -38,6 +38,9 @@
 #ifndef SHIM_LOG
 #define SHIM_LOG "/run/iap2bt/hud-shim.log"
 #endif
+#ifndef SHIM_TZ
+#define SHIM_TZ "/run/iap2bt/car_tz"
+#endif
 #ifndef SHIM_TTY
 #define SHIM_TTY "/dev/ttyS1"
 #endif
@@ -56,6 +59,47 @@ static int logfd = -1;
 static unsigned shown, unparsed, owned_now;
 static unsigned long dropped, passed;
 static time_t last_summary;
+static int last_tz_min = -99999;
+
+/* Capture the head unit's displayed local clock from HU_TIME_01 (CAN 0x012F:
+ * AA 04 00 0B 01 2F 08 <b0> <HH> <MM> <SS> <b4> <YY> <DD> <b7> <xor>) so iap2bt can compute local
+ * arrival times when a phone reports only remaining travel seconds and no UTC offset. */
+static void note_car_clock(const uint8_t *f, size_t len) {
+    if (len != 16 || f[1] != 0x04 || f[2] != 0x00 || f[3] != 0x0B ||
+        f[4] != 0x01 || f[5] != 0x2F || f[6] != 0x08)
+        return;
+    uint8_t hh = f[8], mm = f[9], ss = f[10], yy = f[12];
+    if (yy < 20 || yy > 99 || hh >= 24 || mm >= 60 || ss >= 60)
+        return;
+    time_t now = time(NULL);
+    if (now < 1577836800) /* system UTC clock not yet set (< 2020-01-01) */
+        return;
+    int car_sod = (int)hh * 3600 + (int)mm * 60 + (int)ss;
+    int utc_sod = (int)(now % 86400);
+    if (utc_sod < 0)
+        utc_sod += 86400;
+    int diff = car_sod - utc_sod;
+    if (diff > 50400)
+        diff -= 86400;
+    else if (diff < -43200)
+        diff += 86400;
+    int tz_min = ((diff + (diff >= 0 ? 450 : -450)) / 900) * 15;
+    if (tz_min < -720 || tz_min > 840)
+        return;
+    int prev = __atomic_load_n(&last_tz_min, __ATOMIC_RELAXED);
+    if (tz_min == prev)
+        return;
+    if (!__atomic_compare_exchange_n(&last_tz_min, &prev, tz_min, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    int tfd = open(SHIM_TZ, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (tfd >= 0) {
+        char tb[24];
+        int tn = snprintf(tb, sizeof tb, "%d\n", tz_min);
+        if (tn > 0)
+            syscall(SYS_write, tfd, tb, (size_t)tn);
+        close(tfd);
+    }
+}
 
 /* 3gen (IONIQ 5/6, EV6): 0x4CC/0x4E8/0x63E/0x640/0x641/0x642 + TP 0x6E7/0x680/0x681
  * 2D classic (Inster):   0x115/0x123/0x1E7/0x1E8/0x507/0x3CA + TP 0x49B/0x4E1/0x4CF
@@ -245,9 +289,9 @@ EXPORT ssize_t write(int fd, const void *buf, size_t n) {
     size_t ends[MAX_BUF / 5], k = frames(b, n, ends, sizeof ends / sizeof *ends), start = 0;
     const uint8_t *first_nav = NULL;
     for (size_t i = 0; i < k; start = ends[i++]) {
-        if (nav_frame(b + start, ends[i] - start)) {
+        note_car_clock(b + start, ends[i] - start);
+        if (!first_nav && nav_frame(b + start, ends[i] - start)) {
             first_nav = b + start;
-            break;
         }
     }
     if (!first_nav)

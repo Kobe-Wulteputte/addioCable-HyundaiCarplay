@@ -426,7 +426,7 @@ fn spawn_aa_nav_reader(sock_path: &str, tx: mpsc::UnboundedSender<String>) {
     }
     log!("hud(aa): listening on {path} for Android Auto navigation updates");
     tokio::spawn(async move {
-        let mut buf = [0u8; 1024];
+        let mut buf = vec![0u8; 16384];
         loop {
             match sock.recv(&mut buf).await {
                 Ok(n) if n > 0 => {
