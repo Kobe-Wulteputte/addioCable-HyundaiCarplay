@@ -54,6 +54,7 @@ enum Lang {
     Fr,
     It,
     Sv,
+    Tr,
 }
 
 impl Lang {
@@ -65,6 +66,7 @@ impl Lang {
             "fr" | "fr_fr" | "fr-fr" | "francais" | "français" | "french" => Some(Self::Fr),
             "it" | "it_it" | "it-it" | "italiano" | "italian" => Some(Self::It),
             "sv" | "sv_se" | "sv-se" | "svenska" | "swedish" => Some(Self::Sv),
+            "tr" | "tr_tr" | "tr-tr" | "turkce" | "türkçe" | "turkish" => Some(Self::Tr),
             "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "english" => Some(Self::En),
             _ => None,
         }
@@ -77,6 +79,7 @@ impl Lang {
             Self::Fr => "fr",
             Self::It => "it",
             Self::Sv => "sv",
+            Self::Tr => "tr",
         }
     }
 }
@@ -427,6 +430,21 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Rattvärme",
             "Batteriförkonditionering",
             "Tysta hastighetsvarning",
+        ),
+        Lang::Tr => (
+            "Araç ana ekranı",
+            "IONIQ Tools'u aç",
+            "Batarya",
+            "Menzil",
+            "Batarya sıcaklığı",
+            "Dış sıcaklık",
+            "12 V akü",
+            "Kilometre sayacı",
+            "Koltuklar (sürücü · yolcu)",
+            "Kontroller",
+            "Direksiyon ısıtma",
+            "Batarya ön ısıtma",
+            "Hız sınırı uyarısını sustur",
         ),
         Lang::En => (
             "Car home screen",
@@ -1283,6 +1301,10 @@ fn run(
                                                 "Hastighetsvarning",
                                                 "Ljud av skickat till fordonsinställningarna.",
                                             ),
+                                            Lang::Tr => (
+                                                "Hız sınırı uyarısı",
+                                                "Susturma komutu araç ayarlarına gönderildi.",
+                                            ),
                                             Lang::En => (
                                                 "Speed-limit warning",
                                                 "Mute sent to vehicle settings.",
@@ -1332,6 +1354,11 @@ fn run(
                                                     "Begärd — värmning startar inom ~1 min om batteriet är kallt.",
                                                 ),
                                                 (Lang::Sv, false) => ("Batteriförkonditionering", "Stoppad."),
+                                                (Lang::Tr, true) => (
+                                                    "Batarya ön ısıtma",
+                                                    "İstendi — batarya soğuksa ~1 dk içinde ısıtma başlar.",
+                                                ),
+                                                (Lang::Tr, false) => ("Batarya ön ısıtma", "Durduruldu."),
                                                 (Lang::En, true) => (
                                                     "Battery pre-conditioning",
                                                     "Requested — heating starts within ~1 min if pack is cold.",

@@ -551,13 +551,14 @@ impl Frames {
         self.car_lines_lang("en")
     }
 
-    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`).
+    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`, `tr`).
     pub fn car_lines_lang(&self, lang: &str) -> Vec<(&'static str, String)> {
         let (chg_word, off_word, heat_word, vent_word) = match lang {
             "de" => ("lädt", "Aus", "Heizung", "Belüftung"),
             "fr" => ("en charge", "arrêt", "chauffage", "ventilation"),
             "it" => ("in carica", "off", "riscald.", "ventilaz."),
             "sv" => ("laddar", "av", "värme", "ventilation"),
+            "tr" => ("şarj oluyor", "kapalı", "ısıtma", "havalandırma"),
             _ => ("charging", "off", "heating", "ventilation"),
         };
         let mut v = Vec::new();

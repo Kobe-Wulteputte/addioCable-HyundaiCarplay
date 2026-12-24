@@ -320,7 +320,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `cmd-temp` / `cmd-all` / `cmd-off` | No | Controls permitted with `vs-on`: `cmd-temp` allows dual-zone set temperatures; `cmd-all` enables full HVAC, blower, AUTO, A/C, SYNC, defrost, vents, seat heating/ventilation, heated steering wheel & Car Volume sliders; `cmd-off` returns to read-only |
 | `vs-classic` / `vs-ultra` | No | `vs-classic` (default): rock-solid bottom-dock Climate & Car Page with zero re-pairing; `vs-ultra`: opt-in Full CarPlay Ultra theme (`Climate` & `Vehicle` apps; requires *Forget This Car* once on first activation) |
 | `dock-bottom` / `dock-default` | No | Pin the CarPlay dock along the bottom edge or restore the classic vertical side dock (reconnect CarPlay) |
-| `lang-en` / `lang-de` / `lang-fr` / `lang-it` / `lang-sv` | No | Set language (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**) for CarPlay's Vehicle / Car Page, Car Notices, and on-screen diagnostic pop-ups (automatically synced with **IONIQ Control**) |
+| `lang-en` / `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` | No | Set language (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**) for CarPlay's Vehicle / Car Page, Car Notices, and on-screen diagnostic pop-ups (automatically synced with **IONIQ Control**) |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
 See [usb-control/README.md](usb-control/README.md) for details.
@@ -384,7 +384,7 @@ If you use **addioCable standalone**, you can configure the same options offline
 | `corners-on` / `corners-off` | Edge-to-edge square CarPlay corners (removes the 4 black rounded corner triangles) or stock iOS rounded corners |
 | `dock-bottom` / `dock-default` | Pin horizontal bottom dock or classic vertical side dock |
 | `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | Sync CarPlay Day/Night mode with the car's GUI theme *(default)*, stock ambient light sensor, or pinned Dark / Light |
-| `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, **Svenska**, or **English** |
+| `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**, or **English** |
 
 Full protocol and CAN/D-Bus documentation: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
 

@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.20 — 2026-12-24 — Turkish (`Türkçe`) Language Support & `IONIQ Tools v2.7.6`
+
+- **Turkish (`Türkçe`) language support** *(requested by `@formalistanbul` in `ioniqApp#13`)*:
+  - CarPlay's **Vehicle / Car Page**, live battery/seat status labels, **Car Notices** (battery pre-conditioning & speed-limit mute), and on-screen diagnostic pop-ups are now localized into **Türkçe** (`lang-tr` USB marker or automatically synced when **Türkçe** is selected in **IONIQ Control → Settings**).
+- **Bundles [`IONIQ Tools v2.7.6`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.7.6)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages (adding full **Türkçe** translation across **IONIQ Control**, the **Split-Screen EV Dashboard**, the touch keyboard, and system pop-ups).
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/iap2vs.rs`, `build/iap2-bridge/climate_can.rs`: Added `Lang::Tr` (`"tr"` / `"türkçe"`) localization for `car_rows()`, `car_lines_lang("tr")`, and `Notice` messages.
+- `scripts/collect_logs.sh`, `usb-control/payload.sh`: Added `tr*` D-Bus `"Logs Ready"` pop-up localization and `lang-tr` offline USB marker syncing `/rw_data/om/iap2/lang.conf` and `/rw_data/ioniqapp/settings.conf`.
+</details>
+
+---
+
 ## v1.2.19 — 2026-12-24 — Reliable USB Log Saving on exFAT Drives, CN7_PE Climate CAN Cleanup & `IONIQ Tools v2.7.5`
 
 - **Fixes empty / zero-filled diagnostic log files when unplugging an exFAT USB stick** *(`#2`, reported by `@Adrixop95` on 2024 EU Hyundai Elantra `CN7_PE` `260820`)*:

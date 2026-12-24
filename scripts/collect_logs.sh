@@ -345,6 +345,10 @@ show_popup() {
 				_T="addioCable + IONIQ Tools - Loggar klara"
 				_B="Båda diagnosrapporterna sparade på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet."
 				;;
+			tr*)
+				_T="addioCable + IONIQ Tools - Günlükler Hazır"
+				_B="Her iki tanılama raporu da USB'ye kaydedildi (parolalar ve kişisel veriler gizlendi). USB belleği çıkarabilirsiniz."
+				;;
 			*)
 				_T="addioCable + IONIQ Tools - Logs Ready"
 				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
@@ -367,6 +371,10 @@ show_popup() {
 			sv*)
 				_T="addioCable - Loggar klara"
 				_B="Diagnosrapport sparad på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet nu."
+				;;
+			tr*)
+				_T="addioCable - Günlükler Hazır"
+				_B="Tanılama raporu USB'ye kaydedildi (parolalar ve kişisel veriler gizlendi). USB belleği şimdi çıkarabilirsiniz."
 				;;
 			*)
 				_T="addioCable - Logs Ready"
