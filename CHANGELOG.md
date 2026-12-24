@@ -4,6 +4,28 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.27 — 2026-12-24 — Eliminate Remaining 3–4s `CYW88359` Wi-Fi Freezes (TX-Only A-MPDU Off, Full RX A-MPDU Kept), Instant First-Boot CarPlay Opening & [`IONIQ Tools v2.8.4`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.4)
+
+- **Eliminates remaining 3–4 second Wireless CarPlay audio & screen freezes on built-in Broadcom `CYW88359` Wi-Fi radios** *(`#34`, reported with follow-up `v1.2.24` log by `@Fikatje` on 2021 Kia EV6 `260128` + iPhone 15 Pro / iOS 27.3)*:
+  - Follow-up kernel logs on `v1.2.24` showed that even with the smaller 8-frame burst window, the Broadcom `CYW88359` chip's **outgoing (`Car → Phone` TX)** frame-bundling engine (`wlc_ampdu_tx`) still periodically deadlocked its Block-Ack state (`wlc_ampdu_dotxstatus: bail: bad ini or ba_state (-1)`), freezing CarPlay for ~3.9 seconds until the chip's watchdog reset the queue.
+  - Because `Phone → Car` (**RX**) carries 99%+ of Wireless CarPlay & Android Auto traffic (10–20 Mbps 60 fps H.264 video, 48 kHz lossless audio, Siri/navigation audio, and album art), while `Car → Phone` (**TX**) is tiny (< 150 kbps of touch taps, audio clock sync, TCP acknowledgements, and call microphone audio), `addioCable` now turns **off outgoing (`TX`) frame bundling (`wl ampdu_txaggr 0`)** while keeping **incoming (`RX`) frame bundling at full 5 GHz speed (`wl ampdu_rxaggr 1`)**.
+  - Sending `Car → Phone` packets individually prevents the `CYW88359` chip from ever opening the buggy outgoing Block-Ack sessions and delivers touch & audio-clock packets immediately with zero bundling delay.
+- **Keeps classic Bluetooth phonebook/message sync paused throughout Wireless CarPlay & Android Auto** *(`#34`)*:
+  - If the head unit's `BluetoothHMI` app restarted or refreshed in the background after CarPlay had already connected, it silently re-enabled Bluetooth auto-connect (`setAutoConnectable(true)`) and dialed classic Bluetooth `HFP` + `PBAP` phonebook + `MAP` messages over the shared Wi-Fi/Bluetooth antenna mid-drive.
+  - `iap2bt` now checks `vbtd`'s `AutoConnectable` state every 5 seconds during active wireless projection and immediately re-locks it (`setAutoConnectableAttribute(false)` + `StartAutoConnect(0)`) if `BluetoothHMI` ever flips it back on.
+- **Bundles [`IONIQ Tools v2.8.4`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.4)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`#34`, `ioniqApp#17`)*:
+  - **Fixes a 5–10 second delay opening CarPlay right after starting the car when Fast Boot is ON**: prevents `Fast Boot` from starving background head-unit apps past `ApplicationManager`'s 10-second watchdog (which previously caused background app restarts that delayed CarPlay's screen switch and restarted `BluetoothHMI` ~70 s after boot).
+  - **Richer CAN & battery pre-conditioning diagnostics** in `IONIQ-Tools-USB-Collect-Logs` (`ioniqApp#17`, `@sarukeevy`).
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in` (`ampdu_txaggr_off_wanted`, `apply_wl_ap_pre`, `chanim_apply`), `usb-control/payload.sh`, `scripts/collect_logs.sh`: Verified via disassembly of Gen5W_L `/usr/sbin/wl` (`wl_ampdu_aggr` at `0x0e8a43`) that `wl -i wlan0 ampdu_txaggr 0` (`ampdu_aggr` `{ conf_TID_bmap=0x00ff, enab_TID_bmap=0x0000 }`) disables SoftAP TX A-MPDU initiator (`ADDBA` TX / `wlc_ampdu_cleanup_tid_ini`) across `TID 0..7` independently of RX responder aggregation (`wl -i wlan0 ampdu_rxaggr 1`). Applied both pre-SoftAP and post-SoftAP (surviving `dhd_open -> dhd_preinit_ioctls`), logged `txaggr`/`rxaggr` in `iap2-bridge-boot.log` and `collect_logs.sh`, and added `ampdu-txaggr-on` / `ampdu-txaggr-off` USB A/B markers.
+- `third_party/ioniq5-mods/iap2-bridge/src/main.rs`: Added `vbtd_autoconnect_needs_reenforce()` and `ensure_vbtd_autoconnect_paused()` polled every 5 s (`25 * 200 ms` on `hud_tick`) while `tun.is_some() || aa_was_active` across all wireless modes (`CarPlay`, `AndroidAuto`, `Both`) so `UiFlowGap.qml:4486` (`BluetoothManagerQML.setAutoConnectable(true)`) or a restarted `BluetoothHMI` cannot re-enable Classic BT `StartAutoConnect` / `PBAP` / `MAP` paging mid-projection.
+</details>
+
+---
+
 ## v1.2.26 — 2026-12-24 — `260820` Kia EV6 USB Wi-Fi (`vbtd-63`) Support, Right-Hand-Drive Motorway Exit TBT Fix & [`IONIQ Tools v2.8.3`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.3)
 
 - **Supports non-Wi-Fi Kia EV6 units running `260820` firmware (`vbtd-63` `8de06ef7…`) with a USB Wi-Fi adapter** *(`#49`, reported with preflight log by `@mad-it` on Kia EV6 MY24 `260820`)*:

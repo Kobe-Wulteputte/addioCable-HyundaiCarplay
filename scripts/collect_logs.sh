@@ -529,7 +529,7 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/PM/wme_apsd/scansuppress/ampdu_mpdu/ampdu_ba_wsize/txbf/frameburst/chanim_stats/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/PM/wme_apsd/scansuppress/ampdu_mpdu/ampdu_ba_wsize/ampdu_txaggr/ampdu_rxaggr/txbf/frameburst/chanim_stats/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
@@ -542,6 +542,8 @@ redact_file() {
 		wl -i wlan0 scansuppress 2>&1 || true
 		wl -i wlan0 ampdu_mpdu 2>&1 || true
 		wl -i wlan0 ampdu_ba_wsize 2>&1 || true
+		wl -i wlan0 ampdu_txaggr 2>&1 || true
+		wl -i wlan0 ampdu_rxaggr 2>&1 || true
 		wl -i wlan0 txbf 2>&1 || true
 		wl -i wlan0 frameburst 2>&1 || true
 		wl -i wlan0 chanim_stats 2>&1 | head -n 6 || true

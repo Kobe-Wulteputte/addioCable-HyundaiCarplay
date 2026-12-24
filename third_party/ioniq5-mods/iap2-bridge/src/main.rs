@@ -742,6 +742,45 @@ async fn set_vbtd_autoconnect_paused(
     }
 }
 
+/// True when `vbtd` auto-connect must be (re-)paused during active wireless projection:
+/// either `paused` has not succeeded yet, or `BluetoothHMI` (`UiFlowGap.qml:4486`
+/// `setAutoConnectable(true)`, e.g. on app restart or settings navigation) flipped `vbtd`'s
+/// `AutoConnectable` attribute back to `true`.
+fn vbtd_autoconnect_needs_reenforce(paused: bool, adapter_autoconnectable: Option<bool>) -> bool {
+    !paused || adapter_autoconnectable == Some(true)
+}
+
+async fn ensure_vbtd_autoconnect_paused(
+    conn: &Connection,
+    adapters: &[vbtd::Obj],
+    paused: &mut bool,
+    reason: &str,
+) {
+    if bt_autopause_disabled() {
+        return;
+    }
+    if !*paused {
+        set_vbtd_autoconnect_paused(conn, adapters, paused, true, reason).await;
+        return;
+    }
+    let mut current_attr = None;
+    for a in adapters.iter().filter(|o| o.has("getAutoConnectableAttribute")) {
+        if let Some(v) = vbtd::attr_bool(conn, a, "getAutoConnectableAttribute").await {
+            current_attr = Some(v);
+            if v {
+                break;
+            }
+        }
+    }
+    if vbtd_autoconnect_needs_reenforce(*paused, current_attr) {
+        log!(
+            "vbtd: AutoConnectable drifted back to true ({reason}) - re-pausing background BT paging"
+        );
+        *paused = false;
+        set_vbtd_autoconnect_paused(conn, adapters, paused, true, reason).await;
+    }
+}
+
 /// Returns `Some(true)` only when a `Device` is BOTH bonded (`Paired != false`) and BT-connected,
 /// so `connect_after_bt=1` never fires `ConnectSPP` mid-PIN-exchange on a phone being paired.
 async fn device_ready_for_auto_spp(conn: &Connection, d: &vbtd::Obj) -> Option<bool> {
@@ -1590,6 +1629,7 @@ async fn run(mut c: conf::Conf) {
     let mut aid = 0u64;
     let mut aa_was_active = false;
     let mut aa_poll_ticks = 0u8;
+    let mut bt_guard_ticks = 0u8;
     let mut aa_no_sta_ticks = 0u8;
     let mut aa_sta_seen = false;
     let mut aa_verify_probed_ms = 0u64;
@@ -2701,6 +2741,20 @@ async fn run(mut c: conf::Conf) {
             }
             _ = hud_tick.tick() => {
                 hud.tick();
+                bt_guard_ticks = bt_guard_ticks.wrapping_add(1);
+                if bt_guard_ticks % 25 == 0 && (tun.is_some() || aa_was_active) {
+                    ensure_vbtd_autoconnect_paused(
+                        &conn,
+                        &adapters,
+                        &mut vbtd_autoconnect_paused,
+                        if tun.is_some() {
+                            "Wireless CarPlay tunnel active (periodic guard)"
+                        } else {
+                            "Wireless Android Auto active (periodic guard)"
+                        },
+                    )
+                    .await;
+                }
                 if c.mode.has_aa() {
                     aa_poll_ticks = aa_poll_ticks.wrapping_add(1);
                     if aa_same_peer_verify.is_none() {
@@ -3984,5 +4038,14 @@ mod tests {
         ));
         // Neither tool succeeded: fail open (false = do not tear down)
         assert!(!super::parse_ap_no_stations(None, Some((false, ""))));
+    }
+
+    #[test]
+    fn vbtd_autoconnect_guard_detects_unpaused_or_drifted_adapter_state() {
+        assert!(super::vbtd_autoconnect_needs_reenforce(false, Some(false)));
+        assert!(super::vbtd_autoconnect_needs_reenforce(false, None));
+        assert!(super::vbtd_autoconnect_needs_reenforce(true, Some(true)));
+        assert!(!super::vbtd_autoconnect_needs_reenforce(true, Some(false)));
+        assert!(!super::vbtd_autoconnect_needs_reenforce(true, None));
     }
 }

@@ -256,7 +256,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat p2p-on p2p-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-dark theme-light; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-dark theme-light; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -888,7 +888,9 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if has_marker apsd-on; then : > /rw_data/om/iap2/apsd_on; open_smack /rw_data/om/iap2/apsd_on; consume_marker apsd-on; log "apsd-on with deploy"; fi
 	if has_marker apsd-off; then rm -f /rw_data/om/iap2/apsd_on; consume_marker apsd-off; log "apsd-off with deploy"; fi
 	if has_marker ampdu-stock; then : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-stock; log "ampdu-stock with deploy (bulk 48/64 A-MPDU & TXBF)"; fi
-	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (low-latency 8/16 A-MPDU)"; fi
+	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (low-latency RX A-MPDU + TX A-MPDU off)"; fi
+	if has_marker ampdu-txaggr-on; then : > /rw_data/om/iap2/ampdu_txaggr_on; open_smack /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-on; log "ampdu-txaggr-on with deploy"; fi
+	if has_marker ampdu-txaggr-off; then rm -f /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-off; log "ampdu-txaggr-off with deploy"; fi
 	if has_marker p2p-on; then : > /rw_data/om/iap2/p2p_on; open_smack /rw_data/om/iap2/p2p_on; consume_marker p2p-on; log "p2p-on with deploy"; fi
 	if has_marker p2p-off; then rm -f /rw_data/om/iap2/p2p_on; consume_marker p2p-off; log "p2p-off with deploy"; fi
 	if [ -f "$usb_root/vs-classic" ]; then rm -f /rw_data/om/iap2/vs_ultra /rw_data/om/iap2/vs_apps; : > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-classic" "$usb_root/vs-classic.done"; log "vs-classic with deploy (Classic CarPlay Climate & Car Page)"; fi
@@ -1137,9 +1139,23 @@ if has_marker ampdu-stock; then
 fi
 
 if has_marker ampdu-lowlat; then
-	rm -f /rw_data/om/iap2/ampdu_stock
+	rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on
 	consume_marker ampdu-lowlat
-	log "ampdu-lowlat: Broadcom low-latency projection A-MPDU/TXBF profile enabled (default: 8/16, txbf=0) - rebooting"
+	log "ampdu-lowlat: Broadcom low-latency projection profile enabled (default: ampdu_txaggr=0, ampdu_rxaggr=1, 8/16, txbf=0) - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker ampdu-txaggr-on; then
+	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/ampdu_txaggr_on; open_smack /rw_data/om/iap2/ampdu_txaggr_on
+	consume_marker ampdu-txaggr-on
+	log "ampdu-txaggr-on: SoftAP TX A-MPDU initiator re-enabled - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker ampdu-txaggr-off; then
+	rm -f /rw_data/om/iap2/ampdu_txaggr_on
+	consume_marker ampdu-txaggr-off
+	log "ampdu-txaggr-off: SoftAP TX A-MPDU initiator disabled while keeping RX A-MPDU on (default) - rebooting"
 	reboot_hu; exit 0
 fi
 
