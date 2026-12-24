@@ -13,6 +13,7 @@
 //! way out. Live telemetry is read directly from SocketCAN (`can0` by default) with zero eMMC
 //! flash wear (cached in `/run/iap2bt/ev-soc`, persisted to `ev_soc_file` only on first valid fix
 //! or >= 5% step), falling back to `ev_soc_file` when SocketCAN is disabled or unavailable.
+//! The battery presets of the IONIQ 5 also keep the SoH there (`ev-soh`), written when it changes.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -42,9 +43,15 @@ const CHARGING: &str = r#"{"model_id":12582922,"vehicle_parameters":{"vehicle_en
 const CONSUMPTION: &str = r#"{"model_id":12582921,"vehicle_parameters":{"vehicle_auxiliary_power_w":400.0,"vehicle_consumption_values_wh_per_m":[0.2254000186920166,0.18230000734329224,0.19320000410079957,0.21390001773834227,0.1721000075340271,0.1721000075340271,0.18310000896453857,0.2052000045776367,0.2266000032424927,0.25840001106262206],"vehicle_altitude_gain_consumption_wh_per_m":6.42,"vehicle_altitude_loss_consumption_wh_per_m":4.33}}"#;
 /// range from the charge when the config gives none: 77.4 kWh at the model's 0.18 Wh/m
 const WH_PER_KM: u32 = 180;
-/// Energy out of the 72.6 kWh pack of an IONIQ 5 per 100 % on the display: 66-70 kWh, from pack V * I
-/// and the energy counters over two drives (73 -> 39 %, 3-7 degC, SoH 94.5 %).
-const IONIQ5_72KWH_USABLE_WH: u32 = 68_000;
+/// Nominal energy of the IONIQ 5 packs. These presets count with nominal * SoH. Checked on the 72.6 kWh
+/// pack: 66-70 kWh per 100 % on the display, from pack V * I and the energy counters over two drives
+/// (73 -> 39 %, 3-7 degC) at 94.5 % SoH. Any other `ev_battery_kwh` is the owner's own number and stays.
+const IONIQ5_PACKS_WH: [u32; 4] = [58_000, 72_600, 77_400, 84_000];
+/// Until the car has reported its SoH: that of the MY22 car above. Better to plan with a little too
+/// little than to arrive with less than Maps promised.
+const SOH_UNKNOWN_PCT: u8 = 94;
+/// What counts as a real SoH, from the bus and from the file.
+const SOH_PCT: std::ops::RangeInclusive<u8> = 50..=100;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
@@ -97,6 +104,9 @@ pub struct EvProfile {
     pub is_ioniq5: bool,
     /// IONIQ 5 with `ev_battery_kwh=72.6`, see `ioniq5`.
     pub is_ioniq5_72kwh: bool,
+    /// Nominal energy of a pack in `IONIQ5_PACKS_WH`: the capacity follows the SoH. `battery_wh` is then
+    /// the capacity without a known SoH.
+    pub nominal_wh: Option<u32>,
     pub imperial_dte: bool,
     pub dc_connector: u8,
     pub ac_connector: u8,
@@ -251,11 +261,21 @@ impl EvProfile {
     /// from 0x25C (57-60 kWh on that car) the higher road load would overshoot, so auto stays as it is.
     fn ioniq5(mut self) -> Self {
         self.is_ioniq5 = true;
-        if !self.auto_capacity && self.battery_wh == 72_600 {
-            self.is_ioniq5_72kwh = true;
-            self.battery_wh = IONIQ5_72KWH_USABLE_WH;
+        // Auto learns from the energy the car itself reports (0x25C), so the SoH does not come on top.
+        if !self.auto_capacity && IONIQ5_PACKS_WH.contains(&self.battery_wh) {
+            self.is_ioniq5_72kwh = self.battery_wh == 72_600;
+            self.nominal_wh = Some(self.battery_wh);
+            self.battery_wh = self.capacity_at_soh(Some(SOH_UNKNOWN_PCT));
         }
         self
+    }
+
+    /// The capacity at this state of health, in steps of 100 Wh.
+    fn capacity_at_soh(&self, soh_pct: Option<u8>) -> u32 {
+        match (self.nominal_wh, soh_pct) {
+            (Some(wh), Some(soh)) => (wh * u32::from(soh) + 5_000) / 10_000 * 100,
+            _ => self.battery_wh,
+        }
     }
 
     pub fn from_params(
@@ -322,6 +342,7 @@ impl EvProfile {
             is_2d,
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
+            nominal_wh: None,
             imperial_dte,
             dc_connector: dc_connector.unwrap_or(1),
             ac_connector: ac_connector.unwrap_or(4),
@@ -830,7 +851,8 @@ impl EvModels {
         let Some(cap_wh) = max_wh.filter(|&w| w >= 20_000 && w != self.battery_wh) else {
             return self.charging.to_vec();
         };
-        let dc_w = if self.explicit_peak_dc || (self.auto_capacity && !self.is_2d) {
+        // A preset moves with the SoH, but it is still the same pack: its peak power stays.
+        let dc_w = if self.explicit_peak_dc || !self.auto_capacity || !self.is_2d {
             self.peak_dc_w
         } else {
             default_peak_dc_w(cap_wh, self.is_2d)
@@ -879,6 +901,8 @@ pub struct EvTelemetry {
     pub battery_temp_c: Option<f32>,
     pub bms_energy_wh: Option<u32>,
     pub learned_capacity_wh: Option<u32>,
+    /// State of health of the pack, cut to whole percent. Scales the battery presets.
+    pub soh_pct: Option<u8>,
     pub hvac_on: Option<bool>,
     pub hvac_run_field: Option<u8>,
     pub hvac_blower: Option<u8>,
@@ -972,7 +996,7 @@ impl EvTelemetry {
                 .map(|w| ((w + 250) / 500) * 500)
                 .unwrap_or(profile.battery_wh)
         } else {
-            profile.battery_wh
+            profile.capacity_at_soh(self.soh_pct)
         }
     }
 
@@ -1175,6 +1199,16 @@ impl EvTelemetry {
                         self.outside_from_31c = true;
                     }
                 }
+                // BMS_26_500MS_2, `xEV_Bms_GDS_SOH` in the head unit software. d0-1 / d2-3 = highest /
+                // lowest cell voltage in mV, d7 = SoH in % (94 with 94.5 % over OBD). The voltages
+                // tell a real frame from one the BMS has not filled yet.
+                0x057 | 0x0140_5502 if self.is_ioniq5 && data.len() >= 8 => {
+                    let high_mv = u16::from_le_bytes([data[0], data[1]]);
+                    let low_mv = u16::from_le_bytes([data[2], data[3]]);
+                    if low_mv >= 2_000 && high_mv <= 4_500 && low_mv <= high_mv && SOH_PCT.contains(&data[7]) {
+                        self.soh_pct = Some(data[7]);
+                    }
+                }
                 0x2B6 | 0x0AC2_B501 if data.len() >= 5 => {
                     let v = (data[4] >> 2) & 0x07;
                     if v != 7 {
@@ -1326,6 +1360,19 @@ pub fn read_soc(path: &str) -> Option<f64> {
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
+/// The last SoH lies next to `ev_soc_file`, so a start does not have to wait for the first frame.
+fn soh_file(soc_file: &str) -> Option<String> {
+    let p = std::path::Path::new(soc_file);
+    p.file_name()?;
+    Some(p.with_file_name("ev-soh").to_str()?.to_string())
+}
+
+pub fn read_soh(profile: &EvProfile, soc_file: &str) -> Option<u8> {
+    profile.nominal_wh?;
+    let soh = read_soc(&soh_file(soc_file)?)? as u8;
+    SOH_PCT.contains(&soh).then_some(soh)
+}
+
 pub fn parse_raw_can_packet(pkt: &[u8]) -> Option<(u32, &[u8])> {
     if pkt.len() < 16 {
         return None;
@@ -1461,7 +1508,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
     if is_2d {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     } else {
-        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D]);
+        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x0140_5502]);
     }
     // Exact OEM AppHomeScreen::Initialize_raw_socket filter masks:
     // 0x1FFF_FFFF for 29-bit CAN-FD sub-frame IDs, 0x0000_07FF for 11-bit IDs.
@@ -1548,8 +1595,10 @@ pub async fn follow_live(
 
     let mut tel = EvTelemetry {
         is_ioniq5: profile.is_ioniq5,
+        soh_pct: read_soh(&profile, &soc_file),
         ..Default::default()
     };
+    let mut last_soh = tel.soh_pct;
     let mut aux = AuxPower::default();
     // Outlives a reopened socket, so a dead interface counts as quiet too.
     let mut last_frame: Option<Instant> = None;
@@ -1635,6 +1684,16 @@ pub async fn follow_live(
                                                         if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) || aux_changed {
                                                             set_cluster_imperial(tel.clu_imperial);
                                                             dirty = true;
+                                                            if let Some(soh) = tel.soh_pct.filter(|_| tel.soh_pct != last_soh) {
+                                                                last_soh = tel.soh_pct;
+                                                                log!("ev: can {} -> SoH {soh} %", can_iface.trim());
+                                                                if profile.nominal_wh.is_some() {
+                                                                    log!("ev: battery {} Wh at this SoH", tel.effective_capacity_wh(&profile));
+                                                                    if let Some(p) = soh_file(&soc_file) {
+                                                                        write_soc_atomic(&p, f64::from(soh));
+                                                                    }
+                                                                }
+                                                            }
                                                             if !had_soc && tel.soc_pct.is_some() {
                                                                 if tel.range_km.is_some() {
                                                                     urgent = true;
@@ -2103,6 +2162,7 @@ mod tests {
             is_2d,
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
+            nominal_wh: None,
             imperial_dte,
             dc_connector,
             ac_connector,
@@ -2895,7 +2955,7 @@ mod tests {
         let cold = [210.0, 1.75, 0.452];
 
         let ne = from(Some(72.6), false).ioniq5();
-        assert_eq!((ne.battery_wh, ne.peak_dc_w), (68_000, 235_000));
+        assert_eq!((ne.battery_wh, ne.peak_dc_w), (68_200, 235_000));
         for (t, want) in [
             (Some(-10.0), cold),
             (Some(5.0), cold),
@@ -2910,24 +2970,126 @@ mod tests {
         // SoC on the display times the usable energy, not 0x25C
         let mut tel = EvTelemetry { soc_pct: Some(50.0), ..Default::default() };
         assert!(tel.apply_can_frame(false, false, 0x25C, &[0, 0, 0, 0, 0x4C, 0x39])); // 29.3 kWh
-        assert_eq!(tel.effective_capacity_wh(&ne), 68_000);
-        assert_eq!(tel.effective_energy_wh(&ne, 50_000, false), 34_000);
+        assert_eq!(tel.effective_capacity_wh(&ne), 68_200);
+        assert_eq!(tel.effective_energy_wh(&ne, 50_000, false), 34_100);
         // Apple Maps gets the charging model for the same capacity, still with 235 kW
         let models = EvModels::for_profile(&ne);
-        assert_eq!(models.charging_bytes_for_max_wh(Some(68_000)), models.charging.to_vec());
-        assert!(charging_model_json(68_000, 235_000).as_bytes() == &models.charging[..models.charging.len() - 1]);
+        assert_eq!(models.charging_bytes_for_max_wh(Some(68_200)), models.charging.to_vec());
+        assert!(charging_model_json(68_200, 235_000).as_bytes() == &models.charging[..models.charging.len() - 1]);
 
-        // Everything else as before: auto and other packs on the IONIQ 5, 72.6 kWh on other cars, Inster
+        // The common road load: auto and other packs on the IONIQ 5, 72.6 kWh on other cars, Inster
         for (p, wh) in [
             (from(None, false).ioniq5(), 77_400),
-            (from(Some(77.4), false).ioniq5(), 77_400),
-            (from(Some(58.0), false).ioniq5(), 58_000),
+            (from(Some(77.4), false).ioniq5(), 72_800),
+            (from(Some(58.0), false).ioniq5(), 54_500),
             (from(Some(72.6), false), 72_600),
         ] {
             assert_eq!(p.battery_wh, wh);
             assert!(near(road(&p, Some(5.0)), common), "{p:?}");
         }
         assert!(near(road(&from(None, true), Some(5.0)), [121.5, 1.45, 0.423]));
+    }
+
+    /// `0x057` of a MY22 IONIQ 5 with 94.5 % over OBD
+    const SOH_94: [u8; 8] = [0x9B, 0x0E, 0x96, 0x0E, 0, 0, 0, 0x5E];
+
+    #[test]
+    fn soh_comes_from_0x057_only_with_real_cell_voltages() {
+        let frame = |high_mv: u16, low_mv: u16, soh: u8| {
+            let (h, l) = (high_mv.to_le_bytes(), low_mv.to_le_bytes());
+            [h[0], h[1], l[0], l[1], 0, 0, 0, soh]
+        };
+        let ne = || EvTelemetry { is_ioniq5: true, ..Default::default() };
+        for id in [0x057, 0x8000_0057, 0x0140_5502, 0x8140_5502] {
+            let mut tel = ne();
+            assert!(tel.apply_can_frame(false, false, id, &SOH_94));
+            assert_eq!(tel.soh_pct, Some(94));
+            assert!(!tel.apply_can_frame(false, false, id, &SOH_94), "the same value again is no change");
+        }
+
+        let mut tel = ne();
+        assert!(tel.apply_can_frame(false, false, 0x057, &SOH_94));
+        for bad in [
+            frame(3_739, 3_734, 0),
+            frame(3_739, 3_734, 49),
+            frame(3_739, 3_734, 101),
+            frame(3_739, 3_734, 0xFF),
+            frame(0, 0, 100),
+            frame(0xFFFF, 0xFFFF, 100),
+            frame(3_734, 3_739, 100),
+        ] {
+            assert!(!tel.apply_can_frame(false, false, 0x057, &bad), "{bad:?}");
+        }
+        assert!(!tel.apply_can_frame(false, false, 0x057, &SOH_94[..7]));
+        assert_eq!(tel.soh_pct, Some(94));
+        tel.forget_live_climate(); // a sleeping car does not lose it
+        assert_eq!(tel.soh_pct, Some(94));
+
+        // Not checked on other models
+        assert!(!EvTelemetry::default().apply_can_frame(false, false, 0x057, &SOH_94));
+    }
+
+    #[test]
+    fn ioniq5_presets_follow_the_soh_and_keep_their_peak_power() {
+        let from = |kwh| EvProfile::from_params(kwh, None, "metric", false).ioniq5();
+        let tel = |soh_pct| EvTelemetry { soc_pct: Some(50.0), soh_pct, ..Default::default() };
+        for (kwh, dc_w, caps) in [
+            (58.0, 180_000, [54_500, 54_500, 58_000, 49_300, 40_600]),
+            (72.6, 235_000, [68_200, 68_200, 72_600, 61_700, 50_800]),
+            (77.4, 235_000, [72_800, 72_800, 77_400, 65_800, 54_200]),
+            (84.0, 235_000, [79_000, 79_000, 84_000, 71_400, 58_800]),
+        ] {
+            let p = from(Some(kwh));
+            let models = EvModels::for_profile(&p);
+            for (soh, wh) in [None, Some(94), Some(100), Some(85), Some(70)].into_iter().zip(caps) {
+                let t = tel(soh);
+                assert_eq!(t.effective_capacity_wh(&p), wh, "{kwh} {soh:?}");
+                assert_eq!(t.effective_energy_wh(&p, 50_000, false), wh / 2, "{kwh} {soh:?}");
+                let st = status_value(&p, &t, None, Some(200));
+                assert_eq!(st["batteryMaxWh"].as_u64(), Some(u64::from(wh)));
+                assert_eq!(st["batteryPercentE3"].as_u64(), Some(50_000), "the charge stays what the cluster shows");
+                // Apple Maps: still the same pack, `default_peak_dc_w` would go down to 100 or 85 kW
+                let chg = models.charging_bytes_for_max_wh(Some(wh));
+                assert_eq!(&chg[..chg.len() - 1], charging_model_json(wh, dc_w).as_bytes(), "{kwh} {soh:?}");
+            }
+        }
+        // Google Maps: field 1.4 holds the capacity
+        let (ne, t) = (from(Some(72.6)), tel(Some(85)));
+        let model = encode_aa_energy_model_live(&ne, 30_850, t.effective_capacity_wh(&ne), Some(&t));
+        let mut want = Vec::new();
+        pb_wrapped_u64(&mut want, 4, 61_700);
+        assert!(model.windows(want.len()).any(|w| w == want));
+
+        // Auto, an own number and the other models: no change
+        for p in [
+            from(None),
+            from(Some(70.0)),
+            EvProfile::from_params(Some(77.4), None, "metric", false),
+            EvProfile::from_params(Some(49.0), None, "metric", true),
+        ] {
+            assert_eq!(t.effective_capacity_wh(&p), p.battery_wh, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn the_soh_file_lies_next_to_the_charge_file() {
+        let dir = std::env::temp_dir().join(format!("ev-soh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let soc_file = dir.join("ev-soc").to_str().unwrap().to_string();
+        let soh_path = dir.join("ev-soh");
+        assert_eq!(soh_file(&soc_file).as_deref(), soh_path.to_str());
+        assert_eq!(soh_file(""), None);
+
+        let ne = EvProfile::from_params(Some(72.6), None, "metric", false).ioniq5();
+        assert_eq!(read_soh(&ne, &soc_file), None);
+        for (text, want) in [("94.0\n", Some(94)), ("100.0\n", Some(100)), ("0.0\n", None), ("255\n", None), ("", None)] {
+            std::fs::write(&soh_path, text).unwrap();
+            assert_eq!(read_soh(&ne, &soc_file), want, "{text:?}");
+        }
+        std::fs::write(&soh_path, "94.0\n").unwrap();
+        let auto = EvProfile::from_params(None, None, "metric", false).ioniq5();
+        assert_eq!(read_soh(&auto, &soc_file), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
