@@ -53,6 +53,8 @@ const SOH_UNKNOWN_PCT: u8 = 94;
 /// What counts as a real SoH, from the bus and from the file.
 const SOH_PCT: std::ops::RangeInclusive<u8> = 50..=100;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
+/// 12 V battery voltage for the IONIQ Tools split panel, only there while the CAN bus is live.
+const TMP_12V_FILE: &str = "/run/iap2bt/ev-12v";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
 pub const AA_EV_FORCE_PATH: &str = "/run/iap2bt/aa.ev_force";
@@ -911,6 +913,8 @@ pub struct EvTelemetry {
     /// `outside_temp_c` came from `0x31C` (0.5 C steps), so `0x226` (1 C steps) no longer sets it.
     pub outside_from_31c: bool,
     pub battery_temp_c: Option<f32>,
+    /// Voltage of the 12 V system at the DC/DC converter, from `0x0942_5502` byte 1.
+    pub aux_battery_v: Option<f64>,
     pub bms_energy_wh: Option<u32>,
     pub learned_capacity_wh: Option<u32>,
     /// State of health of the pack, cut to whole percent. Scales the battery presets.
@@ -1036,12 +1040,14 @@ impl EvTelemetry {
     fn forget_live_climate(&mut self) -> bool {
         let known = self.outside_temp_c.is_some()
             || self.battery_temp_c.is_some()
+            || self.aux_battery_v.is_some()
             || self.hvac_on.is_some()
             || self.aux_w.is_some()
             || self.battery_heater_w > 0;
         self.outside_temp_c = None;
         self.outside_from_31c = false;
         self.battery_temp_c = None;
+        self.aux_battery_v = None;
         self.hvac_on = None;
         self.hvac_run_field = None;
         self.hvac_blower = None;
@@ -1088,6 +1094,7 @@ impl EvTelemetry {
         let is_canfd_29 = matches!(
             id,
             0x0BC2_FA02
+                | 0x0942_5502
                 | 0x0C83_2001
                 | 0x0EC3_B501
                 | 0x0EC3_B502
@@ -1125,13 +1132,22 @@ impl EvTelemetry {
                     if data[7] <= 200 {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
                         self.has_disp_soc = true;
-                        if id == 0x2FC && data[7] > 0 {
+                        if data[7] > 0 {
+                            // The can0 copy of a frame has 0 for what it leaves out, so a 0 only counts as a
+                            // temperature after one near 0.
                             let tc = data[2] as i8;
-                            if (-40..=85).contains(&tc) && (tc != 0 || self.battery_temp_c.is_some()) {
+                            if (-40..=85).contains(&tc) && (tc != 0 || self.battery_temp_c.is_some_and(|c| c.abs() <= 2.0)) {
                                 self.battery_temp_c = Some(f32::from(tc));
                             }
                         }
                         self.refresh_learned_capacity();
+                    }
+                }
+                // 0x257 of the IONIQ 6, about once a second: 0.1 V steps, 0 in the can0 copy. 0x0BC2_FA02 byte 6
+                // has the 12 V battery itself (0.6 V lower), but only comes when the charge changes.
+                0x0942_5502 if data.len() >= 8 => {
+                    if (60..=160).contains(&data[1]) {
+                        self.aux_battery_v = Some(f64::from(data[1]) / 10.0);
                     }
                 }
                 0x0C83_2001 if data.len() >= 8 => {
@@ -1510,6 +1526,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
         0x0AC2_B501,
         0x0C83_2501,
         0x0942_5A02,
+        0x0942_5502,
         0x0E03_8001,
         0x0E03_8301,
         0x0E03_8401,
@@ -1779,6 +1796,12 @@ pub async fn follow_live(
                                         if tel.soc_pct.is_some() {
                                             had_soc = true;
                                             disk_fallback_deadline = None;
+                                        }
+                                        match tel.aux_battery_v {
+                                            Some(v) => write_soc_atomic(TMP_12V_FILE, v),
+                                            None => {
+                                                let _ = std::fs::remove_file(TMP_12V_FILE);
+                                            }
                                         }
                                         if let Some(soc) = tel.soc_pct {
                                             write_soc_atomic(TMP_SOC_FILE, soc);
@@ -2283,6 +2306,28 @@ mod tests {
         assert!(!tel.apply_can_frame(false, false, 0x2000_02FC, &[0, 0, 0, 0, 0, 0, 0, 80]));
         assert!(!tel.apply_can_frame(false, false, 0x410, &[0, 0, 72]));
         assert_eq!(tel.soc_pct, Some(50.0));
+    }
+
+    #[test]
+    fn real_ioniq6_battery_temp_and_12v() {
+        // IONIQ 6 drive, 2026-12-24: each frame comes on can0 (some values left out) and on can1
+        let mut tel = EvTelemetry::default();
+        assert!(tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, 0xAB]));
+        assert_eq!((tel.soc_pct, tel.battery_temp_c), (Some(85.5), Some(14.0)));
+        assert!(!tel.apply_can_frame(false, false, 0x8942_5502, &[0, 0, 0, 0x2A, 0, 0, 0, 0]));
+        assert!(tel.apply_can_frame(false, false, 0x8942_5502, &[0, 0x8D, 0x39, 0x22, 0x7D, 0x07, 0, 0x8D]));
+        assert_eq!(tel.aux_battery_v, Some(14.1));
+        // Neither a can0 copy nor a sudden 0 C wipes what is known
+        tel.apply_can_frame(false, false, 0x8942_5502, &[0, 0, 0, 0x19, 0, 0, 0, 0]);
+        tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0, 0, 0, 0, 0, 0xAA]);
+        assert_eq!((tel.battery_temp_c, tel.aux_battery_v), (Some(14.0), Some(14.1)));
+        // Close to freezing 0 C is real
+        for (raw, want) in [(1u8, 1.0), (0, 0.0), (0xFF, -1.0)] {
+            tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, raw, 0, 0, 0, 0, 0xAA]);
+            assert_eq!(tel.battery_temp_c, Some(want));
+        }
+        assert!(tel.forget_live_climate());
+        assert_eq!((tel.battery_temp_c, tel.aux_battery_v), (None, None));
     }
 
     #[test]
