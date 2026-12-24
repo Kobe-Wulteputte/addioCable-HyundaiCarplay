@@ -4,6 +4,20 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.28 — 2026-12-24 — Bundle [`IONIQ Tools v2.8.5`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.5) (Fix Split-Screen EV Dashboard Not Loading Since `v2.8.3`)
+
+- **Bundles [`IONIQ Tools v2.8.5`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.5)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`ioniqApp#18`, diagnosed & reported by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
+  - **Fixes the Split-Screen EV Dashboard staying black on `Energy` or stuck on Hyundai's loading spinner on `Compass`, `Clock`, and `EV`** since `v2.8.3` (`v1.2.26` / `v1.2.27` AIO bundles) by replacing the 9 remaining `QHMI_PHEVText` references with self-contained Qt Quick `Text` labels using `AssistantWindow`'s universal brand font (`AW_FONT_R_NORMAL` / `HKMC_FONT_R`).
+  - **Fixes live power & full-height vertical centering on `Compass`, `Clock`, and `EV`** by guarding both remaining `ElectricityUseWidgetModelAW` lookups when `ElectricityUseWidgetModelAW` is absent on non-**Energy** cards and falling back cleanly to the live CAN values.
+
+<details>
+<summary>Technical details</summary>
+
+- `IONIQ-AIO-USB-*.zip` (`ioniqApp` `v2.8.5` `ui/IoniqSplitPanel.qml`): Replaced all 9 `QHMI_PHEVText` instances (`fontSize:`) with plain `Text` (`font.family: root.fontR; font.pixelSize:`), guarded `ElectricityUseWidgetModelAW` in `tick()` and `fullSize` / `area.y`, added strict numeric guard in `kw(v, w)` + immediate `root.tick()` on `read()`, and live-verified rendering and polling on the Gen5W_L VM across `Compass` and `Clock`.
+</details>
+
+---
+
 ## v1.2.27 — 2026-12-24 — Eliminate Remaining 3–4s `CYW88359` Wi-Fi Freezes (TX-Only A-MPDU Off, Full RX A-MPDU Kept), Instant First-Boot CarPlay Opening & [`IONIQ Tools v2.8.4`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.4)
 
 - **Eliminates remaining 3–4 second Wireless CarPlay audio & screen freezes on built-in Broadcom `CYW88359` Wi-Fi radios** *(`#34`, reported with follow-up `v1.2.24` log by `@Fikatje` on 2021 Kia EV6 `260128` + iPhone 15 Pro / iOS 27.3)*:
