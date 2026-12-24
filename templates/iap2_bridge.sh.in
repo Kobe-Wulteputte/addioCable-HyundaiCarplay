@@ -350,7 +350,16 @@ wpa_st(){ wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null; }
 # live AP supplicant - never to "down" alone, or the keeper would kill a working AP over and over.
 ap_on_air(){
   st=$(wpa_st)
-  if [ -n "$st" ]; then echo "$st" | awk -F= '$1=="mode"&&$2=="AP"{m=1} $1=="wpa_state"&&$2=="COMPLETED"{c=1} END{exit !(m&&c)}'
+  if [ -n "$st" ]; then
+    echo "$st" | awk -F= '$1=="mode"&&$2=="AP"{m=1} $1=="wpa_state"&&$2=="COMPLETED"{c=1} END{exit !(m&&c)}' || return 1
+    if [ -d "$USB_WIFI" ]; then
+      # On cfg80211 USB Wi-Fi drivers, a wedged Realtek chip (EV6 direct port without hub) can report
+      # wpa_state=COMPLETED freq=5180 while iw dev wlan0 info stays stuck on channel 1 (2412 MHz).
+      _wf=$(echo "$st" | awk -F= '$1=="freq"{print $2; exit}')
+      _if=$(iw dev wlan0 info 2>/dev/null | sed -n 's/.*(\([0-9][0-9]*\) MHz).*/\1/p' | head -1)
+      [ -z "$_wf" ] || [ -z "$_if" ] || [ "$_wf" = "$_if" ] || return 1
+    fi
+    return 0
   else iw dev wlan0 info 2>/dev/null | grep -q 'type AP' && [ -n "$(ap_pids)" ]; fi
 }
 ap_ssid(){ s=$(wpa_st | sed -n 's/^ssid=//p' | head -1); [ -n "$s" ] && echo "$s" || iw dev wlan0 info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -1; }
@@ -626,7 +635,7 @@ chan_mon(){
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
 # Three failed restarts in a row on 5 GHz -> back to the proven 2.4 GHz config.
 ap_keeper(){
-  LOG=$APLOG; n=0; fails=0; bt_restarts=0; dhcp_restarts=0; st_seen=0
+  LOG=$APLOG; n=0; fails=0; bt_restarts=0; dhcp_restarts=0; st_seen=0; st_ever=0
   L "keeper start: $(ap_brief) conf $(cat "$R/ap_conf" 2>/dev/null)"
   while :; do
     sleep 5
@@ -637,7 +646,12 @@ ap_keeper(){
     [ -d "$USB_WIFI" ] || { [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }; }
     # Devices associated with the AP, logged when the count changes: shows whether a phone ever joined.
     st_now=$(iw dev wlan0 station dump 2>/dev/null | grep -c '^Station')
+    [ "${st_now:-0}" -gt 0 ] 2>/dev/null && st_ever=1
     [ "$st_now" = "$st_seen" ] || { L "stations on the AP: $st_now"; st_seen=$st_now; }
+    if [ -d "$USB_WIFI" ] && [ "$st_ever" = 0 ] && [ ! -e "$R/usb-failed-popup" ] && grep -q 'aa_wifi_join_failed' "$R/state" 2>/dev/null; then
+      L "USB Wi-Fi: phone reported Wi-Fi join failed with 0 stations ever seen on wlan0 (silent RF)"
+      usb_wifi_failed
+    fi
     if ! ap_on_air; then
       n=$((n+1)); L "AP not on air ($(ap_brief)) - restart #$n"
       evict_oem_wifi; ap_start >> "$LOG" 2>&1
@@ -834,7 +848,7 @@ ap_up(){
     fi
   fi
   if [ -d "$USB_WIFI" ]; then
-    usb_active && ap_on_air && [ -n "$(ap_chan)" ] || return 1
+    usb_active && ap_on_air && [ -n "$(ap_chan)" ] || { usb_wifi_failed; return 1; }
   fi
   ap_finish
 }
@@ -1891,6 +1905,7 @@ dltkeeper)
   dlt_keeper; exit 0
   ;;
 hudshimearly)
+  [ ! -e "${SPI_NOK_FILE:-/tmp/spi_validation_NOK}" ] || exit 0
   UP=1; LOG=$OM/iap2-hudshim.log; : > "$LOG"; hudshim_early; sync 2>/dev/null; exit 0
   ;;
 hudshimwait)
@@ -1924,6 +1939,7 @@ audio|audio_off)   # only the media audio fix: audio = install/refresh, audio_of
   audio_summary
   ;;
 boot)   # start at boot, early part - see "start at boot" above. Must stay quick: the launcher waits.
+  [ ! -e "${SPI_NOK_FILE:-/tmp/spi_validation_NOK}" ] || exit 0
   rotate_boot_history
   UP=1; LOG=$BOOTLOG; : > "$LOG"
   L "==== start at boot: early part (before AppProjection and vbtd start)  build $VBTD_PATCHED_SHA ===="

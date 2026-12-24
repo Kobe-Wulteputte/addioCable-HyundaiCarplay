@@ -45,18 +45,35 @@ On the EV6 an Archer T3U plugged straight into the car's USB port is not
 reliable. It enumerates (2357:012d, 480 Mb/s), but often its chip never
 answers the driver: the first register read (chip id, `0xfc`) times out
 (`-110`) and the driver gives up without creating `wlan0`. Other times `wlan0`
-appears but the chip never runs: the AP reports itself on air, nothing can see
-it, the traffic counters stay at 0 and `iw scan` fails with
-`Operation not permitted (-1)`. Once stuck, only a power cut revives the chip;
-a driver reload or a USB port reset does not. The same adapter started 25 times
-out of 25 on another host, so it is not faulty.
+appears but the chip never runs: `wpa_supplicant` reports the AP on air on
+5180 MHz while `iw` stays stuck on channel 1 (2412 MHz) or the RF stays
+completely silent on 5180 MHz (the phone answers Bluetooth WPP, scans for
+~36 s, and sends back `WifiConnectStatus` `status=-11`), the traffic counters
+stay at 0 and `iw scan` fails with `Operation not permitted (-1)`. Once stuck,
+only a power cut revives the chip; a driver reload or a USB port reset does
+not. The same adapter started 25 times out of 25 on another host, so it is not
+faulty.
 
-Put a USB hub between the car and the adapter (powered is best, but an
-unpowered one also worked). With the hub the EV6 came up every time. When the
-adapter is connected but does not start, addioCable logs it and shows a
-pop-up ("Wi-Fi adapter did not start") asking to replug it or use a hub. The
-hub also lets the install or log stick share the car's single USB port with the
-adapter.
+Why a hub fixes it (even an unpowered one): the front USB-A data port does not
+wire straight to the SoC's xHCI root port. It sits behind an automotive USB
+host charger emulator and High-Speed data switch (`usb_ctl.ko` -> Maxim
+`MAX20037` at `i2c-7` `0x30`, configured in BC1.2 CDP handshake mode `SETUP_3 =
+0x4C` with cable-drop compensation, plus `lge_usb_adapter.ko` USB2 PHY SBI
+pre-emphasis tuning for the dashboard harness and CarPlay OTG dual-role mux).
+Plugged straight in, the T3U's dual-mode USB 3.0/2.0 `RTL8812BU` combo PHY
+negotiates across the `MAX20037` CDP `D+`/`D-` handshake switch and wedges its
+internal 8051 MAC/RF bring-up. A USB hub terminates the car's CDP link once on
+its upstream port and presents a clean, short-trace Standard Downstream Port
+(SDP) to the adapter.
+
+Put a USB hub between the car and the adapter (powered is best, and an
+unpowered passive hub also works because the `MAX20037` buck rail itself
+supplies up to 2.4 A). With the hub the EV6 came up every time. When the
+adapter is connected directly and fails to bind, gets stuck on the wrong
+channel, or stays invisible on RF (`WifiConnectStatus` failure with 0
+associated stations), addioCable logs it and shows a pop-up ("Wi-Fi adapter
+did not start") asking to replug it or use a hub. The hub also lets the
+install or log stick share the car's single USB port with the adapter.
 
 ## Supported-unit test plan
 

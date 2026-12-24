@@ -122,12 +122,13 @@ setsid(){ echo "spawned $*" >> events; }
 usb_enter "$1"
 echo "returned early=$USB_EARLY" >> events
 SH
-for case in present absent bootrun wiredboot; do
-    : > events; rm -f adapter om/iap2/wiredboot om/iap2-usb-watch.log
-    case "$case" in present|bootrun|wiredboot) touch adapter ;; esac
+for case in present absent bootrun wiredboot spi_nok; do
+    : > events; rm -f adapter om/iap2/wiredboot om/iap2-usb-watch.log spi_nok
+    case "$case" in present|bootrun|wiredboot|spi_nok) touch adapter ;; esac
     [ "$case" != wiredboot ] || touch om/iap2/wiredboot
+    [ "$case" != spi_nok ] || touch spi_nok
     mode=boot; [ "$case" != bootrun ] || mode=bootrun
-    sh boot.sh "$mode"
+    SPI_NOK_FILE=spi_nok sh boot.sh "$mode"
     sleep 0.3
     case "$case" in
         present) grep -qx 'returned early=1' events && ! grep -q spawned events
@@ -136,8 +137,8 @@ for case in present absent bootrun wiredboot; do
                  [ "$(grep -c tick events)" = 3 ]
                  grep -q 'background watcher takes over' om/iap2-usb-watch.log ;;
         bootrun) grep -qx 'returned early=1' events ;;
-        wiredboot) ! grep -q returned events && ! grep -q spawned events ;;
+        wiredboot|spi_nok) ! grep -q returned events && ! grep -q spawned events && [ ! -e om/iap2-usb-watch.log ] ;;
     esac
 done
-rm -f om/iap2/wiredboot
-echo 'USB boot path checks passed (4 cases)'
+rm -f om/iap2/wiredboot spi_nok
+echo 'USB boot path checks passed (5 cases)'

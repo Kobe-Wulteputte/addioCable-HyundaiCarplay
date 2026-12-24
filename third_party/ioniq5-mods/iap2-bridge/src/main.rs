@@ -1966,6 +1966,9 @@ async fn run(mut c: conf::Conf) {
                             }
                             match proto {
                                 aa::SppProto::AndroidAuto if aa::is_stray_connect_status(&rec.data) => {
+                                    if aa::connect_status_code(&rec.data).is_some_and(|n| n != 0) {
+                                        state("aa_wifi_join_failed");
+                                    }
                                     log!("late WifiConnectStatus on ch={pch} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", aa::connect_status_text(&rec.data), hex(&rec.data, 32));
                                     continue;
                                 }
@@ -1995,9 +1998,55 @@ async fn run(mut c: conf::Conf) {
                     }
                 }
 
+                // In Both mode (or AA-only mode), a WPP frame arriving after the prior WPP session's
+                // 15 s post-info idle window closed (e.g. Android 17's ~36 s WifiConnectStatus(status=-11)
+                // when a direct-port EV6 USB Wi-Fi adapter has silent RF) has pending_uipc_ch == None
+                // and aa_sess == None: handle it as Android Auto instead of falling through to Apple
+                // iAP2 resync and blasting FF 55 02 00 EE 10 at the Android phone.
+                if c.mode.has_aa()
+                    && aa_sess.is_none()
+                    && aa::classify_bytes(&rec.data) == Some(aa::SppProto::AndroidAuto)
+                {
+                    if let Some(m) = active_bt_mac.as_deref() {
+                        phone_cache.record(m, aa::SppProto::AndroidAuto);
+                    }
+                    if aa::is_stray_connect_status(&rec.data) {
+                        if aa::connect_status_code(&rec.data).is_some_and(|n| n != 0) {
+                            state("aa_wifi_join_failed");
+                        }
+                        log!(
+                            "late WifiConnectStatus on ch={} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)",
+                            rec.layer_specific,
+                            aa::connect_status_text(&rec.data),
+                            hex(&rec.data, 32)
+                        );
+                        continue;
+                    }
+                    if tun.is_none() && !aa_was_active {
+                        if let Some(mut old) = session.take() {
+                            let _ = old.wr.shutdown().await;
+                        }
+                        aid += 1;
+                        state("aa_wpp_start");
+                        let s = aa::Session::spawn(
+                            aid,
+                            rec.layer_specific,
+                            c.aa_sock.clone(),
+                            c.tx_fifo.clone(),
+                            aa_end_tx.clone(),
+                        );
+                        s.send_rx(rec.data);
+                        aa_sess = Some(s);
+                    }
+                    continue;
+                }
+
                 if !c.mode.has_carplay() {
                     if aa_sess.is_none() && !aa_was_active {
                         if aa::is_stray_connect_status(&rec.data) {
+                            if aa::connect_status_code(&rec.data).is_some_and(|n| n != 0) {
+                                state("aa_wifi_join_failed");
+                            }
                             log!("late WifiConnectStatus on ch={} after the WPP session ended ({}, bytes {}) - ignored (a new session would reset the live Android Auto session)", rec.layer_specific, aa::connect_status_text(&rec.data), hex(&rec.data, 32));
                             continue;
                         }
@@ -2282,7 +2331,10 @@ async fn run(mut c: conf::Conf) {
                 }
                 aa_sess = None;
                 log!("AA WPP session #{} ended (handover_sent={})", end.aid, end.handover_sent);
-                if end.handover_sent {
+                if end.wifi_join_failed {
+                    state("aa_wifi_join_failed");
+                }
+                if end.handover_sent || end.wifi_join_failed {
                     if active_bt_mac.is_none() {
                         active_bt_mac = infer_active_mac(&conn).await;
                     }

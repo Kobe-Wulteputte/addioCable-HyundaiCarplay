@@ -424,6 +424,7 @@ fn tcp_table_has_established(table: &str, port: u16) -> bool {
 pub struct SessionEnd {
     pub aid: u64,
     pub handover_sent: bool,
+    pub wifi_join_failed: bool,
 }
 
 pub struct Session {
@@ -578,12 +579,12 @@ async fn run_session(
         }
         Wait::TimedOut => {
             crate::log!("AA session #{aid}: AP still not on air after {} s - not starting WPP (it would stall); the car-side dial retries", t.network_wait.as_secs());
-            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false, wifi_join_failed: false });
             return;
         }
         Wait::Shutdown => {
             crate::log!("AA session #{aid}: shutdown requested while waiting for the AP");
-            let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+            let _ = end_tx.send(SessionEnd { aid, handover_sent: false, wifi_join_failed: false });
             return;
         }
     }
@@ -601,7 +602,7 @@ async fn run_session(
                 tokio::select! {
                     _ = &mut shutdown_rx => {
                         crate::log!("AA session #{aid}: shutdown requested while waiting for {aa_sock}");
-                        let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+                        let _ = end_tx.send(SessionEnd { aid, handover_sent: false, wifi_join_failed: false });
                         return;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -611,7 +612,7 @@ async fn run_session(
     }
     let Some(mut sock) = stream else {
         crate::log!("AA session #{aid}: could not connect to {aa_sock}");
-        let _ = end_tx.send(SessionEnd { aid, handover_sent: false });
+        let _ = end_tx.send(SessionEnd { aid, handover_sent: false, wifi_join_failed: false });
         return;
     };
 
@@ -621,6 +622,7 @@ async fn run_session(
     let overall_deadline = tokio::time::Instant::now() + t.overall;
     let mut post_info_deadline: Option<tokio::time::Instant> = None;
     let mut handover_sent = false;
+    let mut wifi_join_failed = false;
 
     loop {
         tokio::select! {
@@ -673,8 +675,14 @@ async fn run_session(
                     break;
                 }
                 if is_connect_status {
+                    let code = connect_status_code(&data);
                     crate::log!("AA session #{aid}: WifiConnectStatus received ({}) - closing WPP RFCOMM session", connect_status_text(&data));
-                    handover_sent = true;
+                    if code.is_some_and(|n| n != 0) {
+                        wifi_join_failed = true;
+                        handover_sent = false;
+                    } else {
+                        handover_sent = true;
+                    }
                     break;
                 }
                 if post_info_deadline.is_some() {
@@ -685,7 +693,7 @@ async fn run_session(
     }
 
     let _ = sock.shutdown().await;
-    let _ = end_tx.send(SessionEnd { aid, handover_sent });
+    let _ = end_tx.send(SessionEnd { aid, handover_sent, wifi_join_failed });
 }
 
 #[cfg(test)]
@@ -719,6 +727,10 @@ mod tests {
         assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]), Some(5));
         let minus_one = [0x00, 0x0d, 0x00, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
         assert_eq!(connect_status_code(&minus_one), Some(-1));
+        let minus_eleven = [0x00, 0x0b, 0x00, 0x06, 0x08, 0xf5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(connect_status_code(&minus_eleven), Some(-11));
+        assert_eq!(classify_bytes(&minus_eleven), Some(SppProto::AndroidAuto));
+        assert!(is_stray_connect_status(&minus_eleven));
         assert_eq!(connect_status_code(&[0x00, 0x02, 0x00, 0x06]), None);
         assert_eq!(connect_status_code(&[0x00, 0x04, 0x00, 0x06, 0x10, 0x00]), None);
         assert!(connect_status_text(&[0x00, 0x04, 0x00, 0x06, 0x08, 0x05]).contains("did not join"));
@@ -784,6 +796,28 @@ mod tests {
         assert_eq!(got, CONNECT_STATUS, "WifiConnectStatus must reach the receiver");
         let end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv()).await.unwrap().unwrap();
         assert!(end.handover_sent);
+        assert!(!end.wifi_join_failed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wpp_flags_nonzero_connect_status_as_wifi_join_failed() {
+        let (dir, listener, fifo, _reader) = wpp_harness("joinfail").await;
+        let (rx_tx, rx_rx) = mpsc::unbounded_channel();
+        let (_shut_tx, shut_rx) = oneshot::channel();
+        let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+        let sock = dir.join("aa.sock").to_str().unwrap().to_string();
+        tokio::spawn(run_session(4, 13, sock, fifo, rx_rx, shut_rx, end_tx, short_timing()));
+        let (mut aaw, _) = listener.accept().await.unwrap();
+        aaw.write_all(&INFO_RESPONSE).await.unwrap();
+        let minus_eleven = [0x00, 0x0b, 0x00, 0x06, 0x08, 0xf5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        rx_tx.send(minus_eleven.to_vec()).unwrap();
+        let mut got = [0u8; 15];
+        tokio::time::timeout(Duration::from_secs(2), aaw.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(got, minus_eleven);
+        let end = tokio::time::timeout(Duration::from_secs(2), end_rx.recv()).await.unwrap().unwrap();
+        assert!(!end.handover_sent);
+        assert!(end.wifi_join_failed);
         let _ = std::fs::remove_dir_all(dir);
     }
 

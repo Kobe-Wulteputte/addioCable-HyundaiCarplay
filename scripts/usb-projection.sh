@@ -31,6 +31,10 @@ usb_enter(){
     case "$1" in
         hudshimearly|hudshimwait) exit 0 ;;
         boot)
+            # After a warm Linux /sbin/reboot, esinit times out waiting for MICOM SPI
+            # (/tmp/spi_validation_NOK, pcb_version=0) and micommanager resets the SoC into the
+            # real boot a few seconds later: leave /rw_data untouched during that transient pass.
+            [ ! -e "${SPI_NOK_FILE:-/tmp/spi_validation_NOK}" ] || exit 0
             usb_enabled || exit 0
             # Adapter already plugged in: the fast start-at-boot path, as for a built-in radio.
             # The early part binds the patched vbtd and the audio shim before vbtd.service and the
