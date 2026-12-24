@@ -22,7 +22,7 @@ Check **Software Version**:
 | **Hyundai IONIQ 5** | `260128` / `260820` | Verified | Verified | Gen3 cluster + HUD (CarPlay & Android Auto, km & miles) | **Verified** |
 | **Hyundai Inster (EU)** | `260128` / `260820` | Verified | Working | 2D cluster (auto-detected) | **Verified** |
 | **Kia EV6 (Wi-Fi-equipped trims)** | `260128` / `260820` | Verified | Working | Gen3 cluster + HUD + Apple Maps EV Routing | **Verified** |
-| **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** | `260128` / `260820` | Verified | Working | 2D cluster (auto-detected via `CANService` / `VBTConfig`) | **Verified** |
+| **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** | `260128` / `260820` | Verified | Verified | 2D cluster (auto-detected via `CANService` / `VBTConfig`) | **Verified** |
 | **Other Linux Gen5W_L cars** with matching software & Wi-Fi chip | `260128` / `260820` | Supported | Supported | Auto-detected (`2d` vs `3gen` via `CANService`) | Allowed by safety check |
 | **Older or newer Gen5W_L builds** (not `260128` / `260820`) | Other | — | — | — | **Blocked by safety check** *(update car firmware or port via `docs/REPRODUCE.md`)* |
 | **[USB Wi-Fi fallback](USB-WIFI.md)** *(e.g. non-Wi-Fi Kia EV6)* | Matching pair and active `vbtd-51` or 260128 `vbtd-63` | Car-verified (EV6, 260128, iPhone XS iOS 17) | Car-verified (EV6, 260128, Archer T3U through a USB hub) | Early HUD filter skipped | **Experimental (EV6 car-verified)**. See [vbtd-63 receive-tap patch](USB-WIFI.md#vbtd-63-receive-tap-patch-ev6). |

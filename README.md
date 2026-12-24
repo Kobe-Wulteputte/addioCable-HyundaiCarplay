@@ -48,7 +48,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | Feature | Status | Notes |
 |---|:---:|---|
 | **Wireless Apple CarPlay** | **Working** | Connects automatically when you start the car (verified on IONIQ 6, IONIQ 5, Inster, Kia EV6, EU Elantra `CN7_PE` & AU i30 Sedan N `CN7N_PE`) |
-| **Wireless Android Auto** | **Working (new)** | 5 GHz 80 MHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup |
+| **Wireless Android Auto** | **Working (new)** | 5 GHz Wi-Fi & 60 FPS video; choose CarPlay, Android Auto, or **Both** during setup (verified on IONIQ 5, Kia EV6 & AU i30 Sedan N `CN7N_PE`) |
 | **Switching between multiple phones** | **Working** | Tap the projection icon next to any paired phone in **Settings -> Device Connections -> Phone Connection** |
 | **Music & audio quality** | **Working** | Glitch-free AAC-LC 48 kHz media, 48 kHz stereo Siri / Nav TTS / AltAudio prompts, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
