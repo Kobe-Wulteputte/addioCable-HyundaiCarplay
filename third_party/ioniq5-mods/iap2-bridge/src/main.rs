@@ -1407,12 +1407,13 @@ async fn run(mut c: conf::Conf) {
             .flatten();
         let init_tel = ev::EvTelemetry {
             soc_pct: live,
+            soh_pct: ev::read_soh(&ev_profile, &c.ev_soc_file),
             ..Default::default()
         };
         let st = ev::status_value(&ev_profile, &init_tel, c.ev_soc, c.ev_range);
         log!(
             "ev: EV routing on - battery {} Wh, plugs {}, can {}, charge {}, status {st}",
-            ev_profile.battery_wh,
+            init_tel.effective_capacity_wh(&ev_profile),
             ev_profile.plugs,
             c.ev_can_iface,
             match (c.ev_soc, live) {

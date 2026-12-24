@@ -208,6 +208,8 @@ Whenever you want Wireless CarPlay/Android Auto back, create an empty file named
      | **IONIQ 6 / IONIQ 5 / EV6 Long Range (77.4 kWh)** | `ev_battery_kwh=77.4` *(auto on E-GMP)* | `235 kW` |
      | **2025+ E-GMP Long Range (84 kWh)** | `ev_battery_kwh=84.0` | `235 kW` |
 
+     On the **IONIQ 5** the presets `58.0`, `72.6`, `77.4` and `84.0` follow the battery's state of health (SoH) that the car reports, so an aged pack is not planned with the capacity of a new one (94 % until the car has reported it). Any other number is used as entered.
+
      Optional regional plug override (omit in Europe/UK/AU where CCS2 + Type 2 is default):
      - **North America (CCS1 + J1772):** `ev_plugs=Combo1:235000,J1772:10900` *(or `180000` on 53/58 kWh)*
      - **North America (NACS / Supercharger):** `ev_plugs=TeslaSupercharger:235000,J1772:10900` *(alias `NACS` also works)*
