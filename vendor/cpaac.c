@@ -266,6 +266,19 @@ static void *next(const char *name)
 	return p;
 }
 
+/* glibc 2.25 do_sym(RTLD_NEXT, name) drops DL_LOOKUP_RETURN_NEWEST, resolving multi-versioned
+ * ALSA *_near functions to their pre-0.9.0rc4 @ALSA_0.9 pass-by-value compat symbols
+ * (unsigned int val in %edx) instead of @@ALSA_0.9.0rc4 pass-by-pointer (unsigned int *val in %rdx).
+ * Resolve ALSA_0.9.0rc4 explicitly via dlvsym, falling back only to libasound's single-versioned
+ * __snd_pcm_* internal alias (never unversioned dlsym). */
+static void *next_alsa_rc4(const char *name, const char *internal_name)
+{
+	void *p = dlvsym(RTLD_NEXT, name, "ALSA_0.9.0rc4");
+	if (!p && internal_name) p = dlsym(RTLD_NEXT, internal_name);
+	if (!p) L("no original %s@ALSA_0.9.0rc4", name);
+	return p;
+}
+
 /* ---- format advertisement ---- */
 typedef int32_t (*AddFmtFn)(void **arr, uint32_t type, const void *audio_type, uint64_t in, uint64_t out);
 typedef int32_t (*AddLatFn)(void **arr, uint32_t type, const void *audio_type, uint32_t rate, uint32_t size,
@@ -4399,7 +4412,7 @@ EXPORT int snd_pcm_hw_params_set_rate_near(snd_pcm_t *pcm, void *params, unsigne
 {
 	typedef int (*SetRateNearFn)(snd_pcm_t *, void *, unsigned int *, int *);
 	static SetRateNearFn real;
-	if (!real) real = (SetRateNearFn)next("snd_pcm_hw_params_set_rate_near");
+	if (!real) real = (SetRateNearFn)next_alsa_rc4("snd_pcm_hw_params_set_rate_near", "__snd_pcm_hw_params_set_rate_near");
 	if (!real) return -38;
 	int r = real(pcm, params, val, dir);
 	if (r == 0 && val) pcm_rate_record(pcm, *val);
@@ -4653,7 +4666,7 @@ static int alsa_cfg(const char *key, long *out) { return conf_get(CPAAC_RUNDIR "
 EXPORT int snd_pcm_hw_params_set_period_time_near(snd_pcm_t *pcm, void *params, unsigned int *val, int *dir)
 {
 	static HwTimeFn real;
-	if (!real) real = (HwTimeFn)next("snd_pcm_hw_params_set_period_time_near");
+	if (!real) real = (HwTimeFn)next_alsa_rc4("snd_pcm_hw_params_set_period_time_near", "__snd_pcm_hw_params_set_period_time_near");
 	if (!real) return -38;
 	unsigned int want = val ? *val : 0;
 	long ov;
@@ -4666,7 +4679,7 @@ EXPORT int snd_pcm_hw_params_set_period_time_near(snd_pcm_t *pcm, void *params, 
 EXPORT int snd_pcm_hw_params_set_buffer_time_near(snd_pcm_t *pcm, void *params, unsigned int *val, int *dir)
 {
 	static HwTimeFn real;
-	if (!real) real = (HwTimeFn)next("snd_pcm_hw_params_set_buffer_time_near");
+	if (!real) real = (HwTimeFn)next_alsa_rc4("snd_pcm_hw_params_set_buffer_time_near", "__snd_pcm_hw_params_set_buffer_time_near");
 	if (!real) return -38;
 	unsigned int want = val ? *val : 0;
 	long ov;

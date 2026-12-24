@@ -1426,6 +1426,7 @@ async fn run(mut c: conf::Conf) {
         if c.ev_soc.or(live).is_some() {
             vehicle.push_status(&st);
         }
+        ev::set_aa_ev_forced(c.ev_pinned);
         ev::write_aa_ev_snapshot(
             ev::AA_EV_BIN_PATH,
             &ev_profile,

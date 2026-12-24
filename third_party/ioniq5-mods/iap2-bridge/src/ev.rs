@@ -55,6 +55,7 @@ const SOH_PCT: std::ops::RangeInclusive<u8> = 50..=100;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
+pub const AA_EV_FORCE_PATH: &str = "/run/iap2bt/aa.ev_force";
 pub const AA_EV_MAGIC: u32 = 0x4141_4556; // "AAEV"
 pub const AA_EV_VERSION: u16 = 1;
 pub const AA_EV_FLAG_READY: u8 = 0x01;
@@ -810,10 +811,21 @@ pub fn write_aa_ev_snapshot(
     }
 }
 
+pub fn set_aa_ev_forced(forced: bool) {
+    if forced {
+        if std::fs::write(AA_EV_FORCE_PATH, b"1\n").is_ok() {
+            set_open_permissions_and_smack(AA_EV_FORCE_PATH);
+        }
+    } else {
+        let _ = std::fs::remove_file(AA_EV_FORCE_PATH);
+    }
+}
+
 /// Remove `/run/iap2bt/aa_ev.bin` and mark Android Auto EV advertisement disabled when `ev=0`
 /// or a non-EV powertrain (ICE/HEV/PHEV) is detected.
 pub fn clear_aa_ev_snapshot(path: &str) {
     let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(AA_EV_FORCE_PATH);
     if std::fs::write(AA_EV_DISABLED_PATH, b"1\n").is_ok() {
         set_open_permissions_and_smack(AA_EV_DISABLED_PATH);
     }

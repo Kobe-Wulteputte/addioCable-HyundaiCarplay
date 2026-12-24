@@ -42,6 +42,7 @@
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
 #define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
 #define AAW_EV_DISABLED_FILE CPAAC_RUNDIR "/aa.ev_disabled"
+#define AAW_EV_FORCE_FILE    CPAAC_RUNDIR "/aa.ev_force"
 #define AAW_EV_BIN_FILE      CPAAC_RUNDIR "/aa_ev.bin"
 
 #define AA_EV_MAGIC            0x41414556u
@@ -1526,7 +1527,7 @@ static int aa_ev_enabled(void)
 	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
 	if (access(AAW_NO_EV_FLAG, F_OK) == 0) return 0;
 	if (access(AAW_EV_DISABLED_FILE, F_OK) == 0) return 0;
-	if (access(AAW_EV_BIN_FILE, F_OK) == 0) return 1;
+	if (access(AAW_EV_FORCE_FILE, F_OK) == 0) return 1;
 	return !aa_self_is_non_ev();
 }
 

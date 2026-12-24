@@ -138,9 +138,11 @@ where
                 };
             }
         }
-        if exe.ends_with("/AppNavi")
+        if exe.ends_with("/ApplicationManager")
+            || exe.ends_with("/AppNavi")
             || exe.ends_with("/AppProjection")
             || exe.ends_with("/AppHomeScreen")
+            || exe.ends_with("/BluetoothHMI")
         {
             if args.iter().any(|a| a == "-vv:85" || a == "-pvv:0x55") {
                 flag_2d = Some("auto: -vv:85");
@@ -197,9 +199,11 @@ where
 {
     for args in cmdlines {
         let Some(exe) = args.first() else { continue };
-        if exe.ends_with("/AppProjection")
+        if exe.ends_with("/ApplicationManager")
+            || exe.ends_with("/AppProjection")
             || exe.ends_with("/AppHomeScreen")
             || exe.ends_with("/AppNavi")
+            || exe.ends_with("/BluetoothHMI")
         {
             for a in &args[1..] {
                 if let Some(et) = a.strip_prefix("-et:") {
@@ -3092,6 +3096,18 @@ mod tests {
         assert_eq!(
             detect_non_ev_powertrain_from_cmdlines(vec![cmd(&["/app/bin/AppHomeScreen", "-et:16"])]),
             Some("-et:16 (PHEV)")
+        );
+        // Fast-boot race (#44): ApplicationManager (creates /tmp/session_appmgr.env) is running
+        // with -et:<N> before iap2bt starts, even before AppHomeScreen / AppProjection spawn.
+        assert_eq!(
+            detect_non_ev_powertrain_from_cmdlines(vec![cmd(&[
+                "/app/bin/ApplicationManager",
+                "-cv:12",
+                "-vv:18",
+                "-et:0",
+                "-pvv:0x12",
+            ])]),
+            Some("-et:0 (ICE)")
         );
     }
 
