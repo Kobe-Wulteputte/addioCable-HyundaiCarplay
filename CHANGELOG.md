@@ -1,615 +1,616 @@
 # Changelog
 
-## 2026-12-24 (`v1.2.17`: Kia EV6 direct-port USB Wi-Fi silent-RF & stuck-channel detection, `Both`-mode late `WifiConnectStatus` routing, and transient warm-reboot `spi_validation_NOK` guard (`#46`, reported by `@Blittz98`))
+All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Android Auto for Hyundai/Kia Gen5W_L) are listed below in plain language, newest first. Low-level engineering notes are tucked into expandable **Technical details** sections under each release.
 
-- **Kia EV6 Direct-Port USB Wi-Fi Forensic Diagnosis (`MAX20037` CDP + `RTL8812BU`), Stuck-Channel & Silent-RF Detection (`templates/iap2_bridge.sh.in`, `docs/USB-WIFI.md`, `tests/usb-failed.sh`, reported by `@Blittz98` on 2023 Kia EV6 UK `260128` + Google Pixel 10 Pro XL in Issue #46):**
-  - **Hardware root cause confirmed:** Disassembly of the Gen5W_L USB controller stack (`usb_ctl.ko` + `lge_usb_adapter.ko`) and `@Blittz98`'s controlled 3-attempt A/B/A trace (direct -> USB hub -> direct) confirmed why the TP-Link Archer T3U (`2357:012d`, `RTL8812BU`) requires a USB hub on the EV6 even though VBUS supplies up to 2.4 A: the dashboard USB-A data port sits behind a Maxim **`MAX20037`** automotive USB host charger emulator and High-Speed `D+`/`D-` analog switch (`i2c-7` @ `0x30`, initialized by `usb_ctl.ko` in BC1.2 CDP handshake mode `SETUP_3 = 0x4C` with cable-drop compensation) plus `lge_usb_adapter.ko` Apollo Lake USB2 PHY SBI pre-emphasis (`0x4100 = 0xfc09f891`). Plugged directly in, the T3U's dual-mode USB 3.0/2.0 `RTL8812BU` combo PHY negotiates across the `MAX20037` CDP switch and either times out (`-110`) on chip-id register `0xfc` or creates a "zombie" `wlan0` where `wpa_supplicant` reports `COMPLETED` on `5180 MHz` (`ch 36`) while `iw` stays stuck on `channel 1 (2412 MHz)` or the 5 GHz RF stays completely silent on air (the Pixel 10 Pro XL completes Bluetooth WPP in `0.4 s`, scans for `36 s`, and returns `WifiConnectStatus(status=-11)`). A USB hub (powered or unpowered) terminates the car's `MAX20037` CDP link once on its upstream port and presents a clean Standard Downstream Port (SDP) to the adapter, bringing Wireless Android Auto up in `24 s`.
-  - **Stuck-channel & silent-RF pop-up detection:** `ap_on_air()` now verifies on `cfg80211` USB Wi-Fi units that `iw dev wlan0 info`'s operating frequency matches `wpa_cli`'s `freq=`, `ap_up()` triggers `usb_wifi_failed` when `ap_on_air` fails, and `ap_keeper()` triggers the once-per-boot `"Wi-Fi adapter did not start — connect it through a USB hub (needed on the Kia EV6)"` pop-up when the phone reports `aa_wifi_join_failed` (`WifiConnectStatus` `status != 0`) while `0` stations have ever associated on `wlan0`.
-- **Fix `Both`-Mode Late `WifiConnectStatus` Falling Through to Apple `iAP2` Resync (`third_party/ioniq5-mods/iap2-bridge/src/main.rs`, `src/aa.rs`):**
-  - When a phone takes longer than `WPP_POST_INFO_IDLE` (`15 s`) to finish scanning and sends a late `WifiConnectStatus` (e.g. Android 17's `~36 s` `000b000608f5ffffffffffffffff01` = `status=-11`) on the still-open RFCOMM channel in `Both` mode (`pending_uipc_ch == None`, `aa_sess == None`), `iap2bt` previously skipped the AA-only `!c.mode.has_carplay()` guard and routed the frame into an Apple `iAP2` resync session (`starting iAP2 session #1` + `6.5 s` of `FF 55 02 00 EE 10` detect retries). `Both` mode now classifies late WPP frames before the `iAP2` path, ignores stray `WifiConnectStatus` cleanly, and records `aa_wifi_join_failed` when `status != 0` without holding a 15 s `:5288` handover cooldown on failed joins.
-- **Skip Transient Warm-Reboot `spi_validation_NOK` Pass Before MICOM Resets the SoC (`templates/iap2_bridge.sh.in`, `scripts/usb-projection.sh`, `tests/usb-startup.sh`):**
-  - After a Linux warm `/sbin/reboot`, `esinit` times out waiting `3.0 s` for MICOM SPI (`[ -e /tmp/spi_validation_NOK ]`, leaving `pcb_version=0` and `/tmp/vbtd -> /app/bin/vbtd-51` even on `vbtd-63` EV6 boards) right before `micommanager_userspace` triggers a MICOM power reset (`status[34]`) at `up ~12 s`. Early `boot` and `hudshimearly` now exit `0` immediately when `/tmp/spi_validation_NOK` is present so `/rw_data` eMMC is never written during the transient power-cut window, `boot.trial` / `hudshim.trial` are not falsely incremented, and `/rw_data/om/b/vbtd-51.patched` preserves the cached `vbtd-63` binary across warm reboots.
-
-## 2026-12-24 (`v1.2.16`: Populate cluster "Target Information" / "Zielinformationen" (destination name, remaining distance & ETA), multi-step turn preview, and lane guidance on Android Auto (`#45`, reported by `@AragornZH`))
+---
 
-- **Android Auto Instrument Cluster Destination Info ("Zielinformationen" / "Target Information"), Lane Guidance & Multi-Step Preview (`vendor/aawireless.c`, `third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `src/main.rs`, `hudshim/hudshim.c`, reported by `@AragornZH` on 2022 Hyundai IONIQ 5 `260128` + Samsung Galaxy S25+ in Issue #45):**
-  - **Root cause:** Stock Gen5W_L `libreceiver-lib.so` (`Controller::sendVersionRequest` @ `0xf2e73`) requests GAL protocol **`1.5`** (`00 01 00 01 00 05`), one minor version below Android Auto's **`PDK >= 1.6`** modern instrument-cluster gate, and `NavigationStatusEndpoint::routeMessage` (`0xe5510`) only dispatches `0x8003..0x8005` while dropping `0x8006`/`0x8007`. Under `PDK < 1.6`, Android Auto sends only legacy flat next-turn events (`0x8004`/`0x8005`), which carry no destination name, no remaining distance to destination, and no arrival time/ETA — leaving `0x4E8` (`0x1E7` on 2D) and `0x6E7` `F4` destination text unset and the cluster's **"Target Information" / "Zielinformationen"** page blank.
-  - **Fix:**
-    1. Upgraded outgoing GAL `VERSION_REQUEST` on control channel `0` from `1.5` to **`1.6`** (`_ZN13MessageRouter24queueOutgoingUnencryptedEhPvm`, opt-out `/run/iap2bt/aa.pdk15`), unlocking rich cluster navigation without activating any `4.3+` / `5.0+` display or audio transport gates.
-    2. Interposed `NavigationStatusEndpoint::routeMessage` to decode `0x8006` (`NavigationNotification`), `0x8007` (`NavigationNextTurnDistanceEvent`), and `0x8003` `NAV_STATE_REROUTING` (`3`, which stock `NavigationStatusEnum_IsValid` `<= 2` previously dropped) and forward them over `/run/iap2bt/aa_nav.sock` to `iap2bt`.
-    3. `iap2bt` (`src/hud.rs`) now renders **Destination Name** (`0x6E7` / `0x49B` `F4` UTF-16LE), **Remaining Distance to Destination & local ETA** (`0x4E8` on Gen3, `0x1E7` on Classic2D — parsed directly from `DestinationDistance.estimated_time_of_arrival` 24h/12h/ISO strings, or computed from `time_to_arrival_seconds` + the head unit's live `0x012F` `HU_TIME_01` local clock offset published by `libhudshim.so` to `/run/iap2bt/car_tz`), **3-step upcoming maneuver preview** (`0x6E7` `F2`), **Gen3 multi-lane guidance arrows** (`0x680` / `0x681` `F1`), and **rerouting spinner** (`0x4CC` / `0x115` `0x0A`), while preserving legacy `0x8004`/`0x8005` fallback compatibility.
-
-## 2026-12-24 (`v1.2.15`: Fix silent Android Auto audio on wired & wireless AA (`snd_pcm_hw_params_set_rate_near` `@ALSA_0.9` vs `@@ALSA_0.9.0rc4` ABI) and ICE/HEV/PHEV fast-boot `-et:` detection (`#44`, `#42`, reported by `@baiileyp` and `@blfarkas`))
-
-- **Fix Silent Android Auto Audio (Media, Navigation TTS & Assistant) on Both Wired & Wireless Sessions (`vendor/cpaac.c`, reported by `@baiileyp` on 2022 Hyundai i30 Sedan N `260820` in Issue #44 and `@blfarkas` on 2021 Hyundai IONIQ 5 `260128` in Issue #42):**
-  - **Root cause (`v1.2.9` regression in `fb1b575`):** `libcpaac.so` exported `snd_pcm_hw_params_set_rate_near` (added in `v1.2.9` to record CarPlay ALSA output rates) and resolved the underlying `libasound.so.2` function with unversioned `dlsym(RTLD_NEXT, "snd_pcm_hw_params_set_rate_near")`. On Gen5W_L's glibc 2.25 (`libc.so.6` `do_sym` @ `0x11ed42`), `RTLD_NEXT` drops `DL_LOOKUP_RETURN_NEWEST` and returns the base symbol version index `2` — `snd_pcm_hw_params_set_rate_near@ALSA_0.9` (`0x65630`), which uses the pre-0.9.0rc4 **pass-by-value** ABI (`unsigned int val` in `%edx`, returning the rate or `0` on `-EINVAL`) instead of the modern `@@ALSA_0.9.0rc4` (`0x5fb40`) **pass-by-pointer** ABI (`unsigned int *val` in `%rdx`, returning `0` on success) imported by GStreamer `libgstalsa.so` (`alsasink` -> `aa_mixer` / `tts_mixer` / `noti_mixer`) and `libAAPMediaFramework.so` (`Microphone::pcmOpen`). Calling `@ALSA_0.9` truncated the caller's 64-bit stack pointer `&rate` into a multi-GHz integer sample rate, leaving `SNDRV_PCM_HW_PARAM_RATE` unset or returning a non-zero clamped rate treated as an ALSA error by `gst_alsasink_prepare` (and triggering `AppProjection` teardown `SIGTRAP` `a_nSigNum[5]`), while CarPlay audio kept working because `libCarPlayMediaFramework.so` `DeviceALSA` calls single-versioned `snd_pcm_hw_params_set_rate`.
-  - **Fix:** Added `next_alsa_rc4()` using `dlvsym(RTLD_NEXT, ..., "ALSA_0.9.0rc4")` (with fallback only to `libasound`'s single-versioned `__snd_pcm_hw_params_set_*` internal symbol at `0x5fb40`/`0x60150`/`0x60bf0`, never unversioned `dlsym`) for `snd_pcm_hw_params_set_rate_near`, `snd_pcm_hw_params_set_period_time_near`, and `snd_pcm_hw_params_set_buffer_time_near`.
-- **Fix Non-EV (`-et:0` ICE / `-et:16` PHEV / `-et:24` HEV) Fast-Boot Powertrain Detection & Android Auto EV Sensor Advertisement (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `src/ev.rs`, `src/main.rs`, `vendor/aawireless.c`, found in `@baiileyp`'s Issue #44 logs):**
-  - On fast boot, `iap2bt` starts immediately after `ApplicationManager` creates `/tmp/session_appmgr.env` (`up ~9.0 s`), before `AppHomeScreen`, `AppProjection`, or `AppNavi` have spawned. `detect_non_ev_powertrain_from_cmdlines()` (and `detect_profile_from_cmdlines()`) now also inspect `ApplicationManager` and `BluetoothHMI`, which `AppLauncher` starts first with the same `-et:<N>` and `-vv:` / `-pvv:` flags, so `iap2bt` immediately disables EV routing on ICE/HEV/PHEV vehicles without waiting for later HMI apps.
-  - Hardened `aa_ev_enabled()` in `vendor/aawireless.c` so `AppProjection`'s own `/proc/self/cmdline` `-et:` check (`!aa_self_is_non_ev()`) always gates Android Auto `FUEL_TYPE_ELECTRIC` `SensorSource` advertisement unless `ev=1` is explicitly pinned in `extra.conf` (`/run/iap2bt/aa.ev_force`).
-
-## 2026-12-24 (`v1.2.14`: IONIQ 5 EV routing battery presets follow live BMS State of Health (`0x057` / `0x01405502`) (`#43`, `#22`, contributed by `@Mightyjust`))
-
-- **IONIQ 5 EV Battery Presets Scale with BMS State of Health (`src/ev.rs`, `src/main.rs`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `scripts/collect_logs.sh`, `README.md`, contributed by `@Mightyjust` in PR #43):**
-  - On the **IONIQ 5**, the four nominal pack presets (`58.0`, `72.6`, `77.4`, and `84.0` kWh) now scale usable capacity as `nominal * SoH` (rounded to 100 Wh steps), replacing the fixed `68.0 kWh` special case measured at `94.5 %` SoH on a `72.6 kWh` pack (`68.2 kWh` at `94 %` SoH, within the measured `66–70 kWh` usable window).
-  - Live SoH is decoded from `BMS_26_500MS_2` (`0x057` / `0x01405502`) byte 7 (`xEV_Bms_GDS_SOH`, whole `%` in `50..=100`, confirmed against `TmsRemoteApp` `0x137f30`/`0x1380a0`: `payload_u64 >> 56` with `0xFF` uninitialized sentinel), gated on plausible cell high/low voltages in bytes 0–3 (`2000..=4500 mV`, `low <= high`), persisted across boots in `/rw_data/om/ev-soh` only when `soh_pct` changes (defaulting conservatively to `94 %` until the first valid frame arrives), cleaned up on uninstall, and included in `collect_logs.sh` summaries.
-  - Peak DC charging power (`235 kW` / `180 kW`) stays locked to the nominal pack preset when capacity scales with SoH so Apple Maps does not drop to `100 kW` on aged `72.6 kWh` packs (`<= 70 kWh`). Auto-capacity (`0x25C`), custom `ev_battery_kwh` values, and other vehicle models remain unchanged.
-
-## 2026-12-23 (`v1.2.13`: Kia EV6 `vbtd-63` standalone patch, reproducible CI-built USB Wi-Fi fallback, and Android Auto WPP / `:5288` reliability fixes (`#28`, contributed by `@arvkmr`))
-
-- **Pop-up when a USB Wi-Fi adapter is connected but does not start; EV6 needs a USB hub (`templates/iap2_bridge.sh.in`, `scripts/usb-projection.sh`, `tests/usb-failed.sh`, `docs/USB-WIFI.md`):** on the Kia EV6 an Archer T3U plugged straight into the car's port often never starts: the driver's first register read times out (`-110`, "Chip id is undefined") and no `wlan0` appears, or `wlan0` appears with the chip not running (AP "on air" but invisible, zero traffic, scans fail with `-1`). Only a power cut revives it; a driver reload or USB port reset does not (traced with a debug build of the driver, 2026-12-23). Through a USB hub it started every time. When the adapter is present but its driver fails, addioCable now logs it and shows one pop-up per boot (IONIQ Tools' pop-up when installed) asking to replug it or use a USB hub, and the docs say the EV6 needs the hub.
-
-- **Preflight accepts an update over a running USB install (`scripts/preflight.sh`, `tests/usb-wifi.sh`):** when the car booted with the adapter plugged in, the fast boot path runs the bridge's patched daemon as a real file at `/tmp/vbtd` instead of the stock symlink, and preflight refused the update with "USB Wi-Fi requires a supported active Bluetooth daemon" (EV6, 2026-12-23; the unit was left untouched). Preflight now accepts a real `/tmp/vbtd` only when it is exactly one of the bridge's patched copies (`vbtd-63` 260128, `vbtd-51` 260128/260820) and treats it as that daemon; any other file there is still refused.
-
-- **Android Auto: log the phone's Wi-Fi connect result (`src/aa.rs`, `src/main.rs`):** `WifiConnectStatus` carries the phone's result for joining the car's Wi-Fi (0 = joined). It is now decoded and logged, also for a late one that iap2bt ignores, so a phone that never joins says why. On the EV6 after an uninstall and reinstall (2026-12-23) the phone sent it ~22 s after `WifiInfoResponse` instead of 0.7 s, and no device ever associated with the AP.
-- **USB Wi-Fi AP keeper logs associated stations (`templates/iap2_bridge.sh.in`):** `stations on the AP: N` whenever the count changes. It no longer logs "station wpa_supplicant back - evicting" every 5 s on USB units, where it never evicted: the OEM supplicant is left alone there because the car's own Wi-Fi scan uses it (tried evicting it; the AP did not become visible and the scan broke). `tests/ap-evict.sh` pins both behaviours.
-- **Log collection includes the last three boots and the saved AP config (`scripts/collect_logs.sh`):** a collect stick on a single-port car replaces the adapter, so the boot worth reading is usually an earlier one.
-
-- **USB Wi-Fi drivers are built from source in CI (`third_party/usb-wifi`, `scripts/build-usb-wifi-drivers.sh`, `scripts/package-usb-wifi.sh`, `.github/workflows/release.yml`):** release builds no longer fetch prebuilt `.ko` files or loader scripts from another repository. The loader and selector now live in `third_party/usb-wifi/package` (GPL-3.0-or-later, like the rest of addioCable), and a new CI step compiles every module from hash-pinned upstream GPLv2 sources (morrownr 8821au/88x2bu, rtl8851bu, Linux 4.1.27 mac80211/rt2x00) in an Ubuntu 22.04 container with no network, plus the unmodified RT5572 firmware from linux-firmware `20250613`. The build fails unless all 11 files match `package/etc/SHA256SUMS` byte for byte; they do, so releases carry exactly the modules tested in the car. Releases still publish `usb-wifi-source.tar.gz` (recipe plus source archives). The loader's unused NDG status-loop code (`publish`, `identify_radio`) and the bench-only `usb-wifi.sh bind-test` action are removed.
-- **Removed the external NDG Bluetooth provider path (`scripts/ndg63.sh`, `tests/ndg63.sh`, `USB_NDG63` in `usb-projection.sh`, `iap2_bridge.sh.in`, `preflight.sh`, `payload.sh`):** the `vbtd-63` receive-tap patch is now the only EV6 path, the same standalone shape as `vbtd-51`. An existing install picks this up on its next deploy: staging builds `usb-wifi/` afresh, so an old `ndg63.sh` is not carried over.
-- **Removed one-off EV6 bench tools and `todo.md`:** `scripts/ev6-bind-test.sh`, `make-ev6-test.sh`, `ev6-profile-check.sh`, `make-profile-check.sh` and `examples/profile_check.rs`. Their findings are folded into `docs/USB-WIFI.md`.
-
-- **Android Auto "still healthy" check now needs a live :5288 connection (`src/aa.rs`):** the receiver writes `/run/iap2bt/aa.active` when a session is established and removes it on a normal teardown, but not when AppManager kills AppProjection. On the EV6 (2026-12-23, first boot after an IONIQ-AIO install) AppManager SIGTERMed AppProjection every ~10 s (caused by IONIQ Tools Fast Boot's fallback path), and the stale file made iap2bt answer every phone retry with "session is still healthy" for the rest of the boot. `aa_active` now also requires an ESTABLISHED TCP socket on local port 5288 (`/proc/net/tcp` or `tcp6`).
-
-- **Removed the BlueZ Android Auto bench transport (`examples/bluez_aa.rs`, `scripts/make-bluez-bench.sh`, `scripts/bluez-aa-bench.sh`, the `bluez-aa` Cargo feature):** it was a manual bench for carrying the Android Auto Bluetooth handshake over a system BlueZ stack before the EV6 had a `vbtd-63` data path. The `vbtd-63` receive-tap patch now does that on the car, no USB package ever shipped the bench, and nothing in `iap2bt` used the feature. CI runs `cargo test --locked --all-targets`.
-
-- **A late `WifiConnectStatus` no longer tears down a live Android Auto session; WPP waits for DHCP (`src/aa.rs`, `src/main.rs`):** EV6 logs (2026-12-23, after the 15 s WPP wait) showed the phone's `WifiConnectStatus` arriving 0.2 s after the Android Auto TCP session was ESTABLISHED, i.e. after our WPP session had closed. iap2bt treated it as a new channel's first bytes and opened a new receiver session; the receiver then started a new WPP and logged `force_teardown_aa`, and the phone stayed on "Android Auto is available". A lone `WifiConnectStatus` with no session open is now ignored (`is_stray_connect_status`) in the Android Auto-only and Both-mode first-bytes paths. Separately, WPP is now also held until our DHCP server listens on UDP 67 (`aa_network_ready`): WPP had finished at 26 s but DHCP only came up at 31 s, and the phone's address came at 46 s after DHCP retries - the real cause of the slow joins on the last two drives.
-
-- **WPP waits for the phone to join the AP (`src/aa.rs`):** after `WifiInfoResponse` the session closed the RFCOMM channel after 4 s of silence. On the EV6 (2026-12-23) the phone took 8 s to join the AP, so its `WifiConnectStatus` arrived after the close and it redid WPP from the start (~4 s lost). The session now waits up to 15 s of silence for `WifiConnectStatus`, and the 25 s overall cap no longer cuts off that phase (it still bounds the exchange up to `WifiInfoResponse`). The timings are injectable (`WppTiming`); end-to-end tests drive the real session loop against a fake receiver and FIFO.
-
-- **Android Auto waits for the AP before WPP (`src/aa.rs`, `src/main.rs`):** a phone-opened Android Auto channel connected to the receiver at once, and the receiver starts WPP on connect. If our AP was not on air yet, the car's AA stack took the phone's `WifiVersionResponse` and never sent `WifiStartRequest`, and that boot never connected (EV6, 2026-12-23: IONIQ Tools' Fast Boot slowed the AP to 28.7 s, WPP began at 26.6 s). The car-side dial was already gated on the AP; a phone-opened session now waits for the same readiness (`aa_network_ready`: AP on air and wlan0 IPv4) for up to 45 s, then gives up instead of starting a WPP that would stall.
-
-- **USB Wi-Fi boots as fast as a built-in radio (`scripts/usb-projection.sh`, `templates/iap2_bridge.sh.in`, `tests/usb-startup.sh`):** EV6 logs (2026-12-23) showed the adapter present 5 s after boot but iap2bt not starting until ~106 s: the USB worker waited for AppProjection (~45 s), then ran the driver, a debug-then-restart AP probe, DHCP, the shim and UI binds and a vbtd **restart** (dropping the phone's Bluetooth link) one after another. The Android Auto handshake itself took 4.5 s. With the adapter plugged in at boot, the USB path now takes the native start-at-boot route: the boot unit (ordered before `vbtd.service` and the launcher) binds the patched vbtd and the audio shim first, so nothing is restarted, and `bootrun` starts iap2bt at once from the saved config and brings the AP up from the saved AP config, loading the USB driver instead of bcmdhd and starting the AP keeper. Without an adapter at boot the background watcher still takes over. The first boot after an install still does the full AP setup (there is no saved config yet).
-- **vbtd profile before the OEM symlink exists:** `select_vbtd_profile` now uses the firmware's own rule from `/etc/setup_bt_patchram.sh` (PCB 11/12 run `vbtd-63`, other boards `vbtd-51`) when `/tmp/vbtd` is not made yet, and the stock this boot patched (`/run/iap2bt/vbtd.stock`) on re-entry, instead of guessing from which binaries exist (both ship on every unit).
-
-- **Dual-mode: an unknown Android phone is no longer probed as an iPhone first (`src/main.rs`):** in `Both` mode with the phone's type not yet known, the car-side dialer alternates which service it tries first, and vbtd's `ConnectSPP` returns `Ok(0)` before SDP confirms the service exists. A guessed iAP2 dial therefore labelled the phone's own Android Auto channel as CarPlay: about 6 s of iAP2 detect, a failed bring-up (`session_failed`, shown as a failure on the phone), then Android Auto (EV6 logs, 2026-12-22). A guessed dial no longer labels the inbound channel (`outbound_label`); the channel takes the deferred path, where iAP2 peers send `FF 55` at once and 400 ms of silence means Android Auto.
-- **Reverted the TX FIFO read+write open from 9b25dd9 (`src/aa.rs`, `src/main.rs`):** the car logs showed the first-frame `ENXIO` it targeted cleared on the next 100 ms retry, so it fixed nothing, and the install built with it never brought Android Auto up. The FIFO is opened write-only again, as in the build that connected.
-
-- **Install without a USB Wi-Fi adapter connected (`scripts/usb-wifi.sh`, `scripts/preflight.sh`, `tests/usb-wifi.sh`, `docs/USB-WIFI.md`):**
-  - Preflight used to refuse a unit with no built-in radio unless exactly one supported adapter was on the bus during the install, so a car with a single USB port could not take the stick and the adapter together. It now verifies the driver package (pinned manifest hash) and reports the adapter as informational: none or several connected no longer refuses; a connected supported adapter is still checked.
-  - `usb-wifi.sh stage` copies every driver and firmware file in the pinned manifest instead of only the connected adapter's family, so whichever supported adapter is plugged in later starts at boot. New `verify` and `status` actions work without an adapter. Boot: the worker no longer gives up 30 s after boot. It polls every second for 30 s, then every 5 s while start at boot is on, so an adapter plugged in after the install reboot (single-port cars) starts within about 5 s; until then stock services are untouched. Previously a late adapter was ignored until the next boot, silently.
-  - New `/rw_data/om/iap2-usb-watch.log` (collected by the log stick) records what the boot watcher saw, with uptime: adapter state changes, when it started, or why it stopped.
-
-- **EV6 standalone wireless projection — port the tested `vbtd-51` receive-tap patch to `vbtd-63` (`build/iap2-bridge/mkpatch_mac.py`, `vbtd_patch_vbtd63.inc`, `make_bundle.sh`, `gen_iap2_bridge.py`, `templates/iap2_bridge.sh.in`, `scripts/preflight.sh`, `tests/usb-wifi.sh`):**
-  - The stock 260128 EV6 runs `vbtd-63`, which had no receive-tap patch. Added a third `mkpatch` profile for `vbtd-63` (stock `c56b68fd…`, patched `d5f69219…`); every patch point was resolved from the daemon's own dynamic symbol table and confirmed by disassembly, and all `vbtd-51` values were cross-checked against the same binary. `VBTSppReceivedDataCfm` is 853 bytes in both daemons so the cave layout is identical.
-  - `select_vbtd_profile` recognises the `vbtd-63` stock by sha and caches the resolved stock path; `patch_vbtd` records it so `unbind_vbtd` restores `/tmp/vbtd -> /app/bin/vbtd-63` (not `vbtd-51`) on teardown. `preflight.sh` accepts a `vbtd-63` unit and reports `bluetooth: vbtd-63 patch`, and the bridge runs the same patch path as `vbtd-51`.
-  - Verified: patched control flow lands in the cave and returns to `BrcmSpp_uipc_cback+6`, `open_kick` calls the real `UIPC_Open_Client` and returns, and stock vs patched `vbtd-63` start up identically under amd64 emulation with the rootfs's own libraries. **Car-verified 2026-12-23** on a 260128 PCB 12 EV6 with an Archer T3U through a USB hub: wireless Android Auto up ~37 s after a cold boot through the fast boot path (and back 1.5 s after a projection restart), media audio, wireless Apple CarPlay (iPhone XS, iOS 17), and a live `off` that restored `/tmp/vbtd -> /app/bin/vbtd-63` and restarted Bluetooth on the stock daemon.
-- **CI & USB Wi-Fi Fast-Boot Polish (`scripts/usb-projection.sh`, `tests/usb-workers.sh`, `tests/usb-wifi.sh`, `templates/iap2_bridge.sh.in`):**
-  - Defaulted `OM` in `scripts/usb-projection.sh` and set `OM=om` in `tests/usb-workers.sh` (plus `REAL_SHA256` in `tests/usb-wifi.sh`) so Ubuntu `dash` `/bin/sh` passes in CI.
-  - Guarded `apply_wl_ap_pre()` and `ap_up_saved()`'s `wl COUNTRY` call with `[ ! -d "$USB_WIFI" ]` so USB Wi-Fi cached 5 GHz boots skip Broadcom-only `wl`/`wlcmd` ioctls (saving ~2.3 s on cold boot).
-
-## 2026-12-23 (`v1.2.12`: Bundle `IONIQ Tools v2.7.3` in AIO installer with in-app `Classic` / `Ultra` CarPlay Climate Style toggle (`#40`))
-
-- **All-in-One (`IONIQ-AIO-USB-*.zip`) Updated to `IONIQ Tools v2.7.3` (`docs/VEHICLE-STATE.md`, requested by `@Th0masDB` in Issue #40):**
-  - Bundled [`IONIQ Tools v2.7.3`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.7.3), adding a dedicated **CarPlay Climate Style (`Classic` | `Ultra`)** row in **IONIQ Control -> CarPlay & SSH** directly beneath **CarPlay Climate & Car Page (`Off` | `View` | `Temp` | `Full`)** so users can switch between Classic bottom-dock climate and Full CarPlay Ultra (`Climate` & `Vehicle` apps + `Settings -> Themes`) right on the head unit screen without USB marker files (`vs-classic` / `vs-ultra`), while keeping climate permission levels (`Off` / `View` / `Temp` / `Full`) and UI style (`Classic` / `Ultra`) independently configurable.
-
-## 2026-12-23 (`v1.2.11`: Broadcom `CYW88359` SoftAP A-MPDU / WMM U-APSD / P2P / CIM stability fixes, `no-vht` & `band-24` markers, and `flight-recorder` log bundling (`#34`))
-
-- **Broadcom `CYW88359` (`4359b1`) SoftAP Periodic A-MPDU Freeze & Disconnect Fixes (`templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `scripts/flight_watch.sh`, `scripts/collect_logs.sh`, reported by `@Fikatje` on 2021 Kia EV6 EU `260128` + iPhone 15 Pro iOS 27.3 in Issue #34):**
-  - **Root causes decoded from `@Fikatje`'s `v1.2.9` `EVENT_LOG_TAG_WL_ERROR` (`tag=56`) firmware traces:**
-    1. After `v1.2.6` halted `vbtd` background Bluetooth paging (`setAutoConnectableAttribute(false)`), a second periodic Wi-Fi MAC stall remained every ~60–75 s (`2.9–5.2 s` complete blackout: `MQ ERROR: suspend dma ... not done`, `wlc_ampdu_watchdog` tearing down stalled Block-Ack queues on `TID 6` `AC_VO`, `TID 4` `AC_VI`, and `TID 0` `AC_BE`, and `wlc_ampdu_dotxstatus: bail: bad ini (0) or ba_state (-1)`).
-    2. Without `p2p_disabled=1` in `5g-wpa_ap.conf` / `wpa_ap.conf`, `wpa_supplicant` initialized Wi-Fi Direct P2P, created a virtual `p2p-dev-wlan0` interface on 2.4 GHz listen channel `6` (`81:6`) sharing `phy0`, and injected P2P Group Owner IEs (`50:6F:9A:09`) into CarPlay SoftAP beacons/associations.
-    3. `apply_5g_bw_cap()` ran `wl -i wlan0 down` while `mpc=1` (Minimum Power Consumption) shut off the `CYW88359` core clock, causing `wl -i wlan0 bw_cap 5g 0x3` to fail (`Error: clock not active`) and leave `bw_cap=0x7`, while SoftAP WMM U-APSD (`wme_apsd=1`) and `scansuppress=0` remained active.
-    4. `chanim_apply()` called `iap2bt wlcmd wlan0 'chanim_mode 0'` (Android `SIOCDEVPRIVATE+1`), which `bcmdhd.ko` silently ignored (`Unknown PRIVATE command chanim_mode - ignored` in `dmesg`, returning `reply='OK'`) and left `CHANIM mode: detect only.` (`1`) active.
-  - **Fix:**
-    1. Added `p2p_disabled=1` to generated and cached `5g-wpa_ap.conf` / `wpa_ap.conf` configs (opt-out: `p2p-on`) so `p2p-dev-wlan0` and P2P GO IEs are never active on the CarPlay/AA SoftAP.
-    2. Replaced `apply_5g_bw_cap()` with `apply_wl_ap_pre()` across both 5 GHz and 2.4 GHz SoftAP startup: forces `wl -i wlan0 mpc 0` *before* `wl down` (keeping the radio clock active so `bw_cap 5g 0x3` / `0x1` / `0x7` applies reliably), disables SoftAP WMM U-APSD (`wl -i wlan0 wme_apsd 0`, opt-out `apsd-on`) to prevent `AC_VO`/`AC_VI` U-APSD trigger-frame A-MPDU queue hangs with iOS, and enables `wl -i wlan0 scansuppress 1`.
-    3. Updated `chanim_apply()`, `chan_mon()`, and `flight_watch.sh` to invoke `/usr/sbin/wl -i wlan0` directly (`WLC_GET_VAR`/`WLC_SET_VAR`) instead of `iap2bt wlcmd`, genuinely setting `CHANIM mode: disabled.` (`0`) and eliminating `dmesg` private-command warnings.
-    4. Added `no-vht` / `vht-on` (pin 5 GHz AP to 20 MHz single-channel `ch 149`) and `band-24` / `band-5` (switch AP between 2.4 GHz `ch 6` and 5 GHz) USB markers in `usb-control/payload.sh`, and bundled `flight-recorder.log`, `flight-telemetry.tsv`, and `wl chanim_stats` directly into `addioCable-bugreport.txt`.
-
-## 2026-12-23 (`v1.2.10`: Multi-stage CarPlay rapid-teardown circuit breaker (`SETUP` + `startSession`), atomic `start_vs`/`stop_vs` FIFO & `/tmp/CANService` lifecycle, and `8:3` bottom-dock overlap documentation (`#40`))
-
-- **Multi-Stage Rapid-Teardown Circuit Breaker & Effective Feature Sync (`vendor/cpaac.c`, reported by `@Th0masDB` on EU 2023 IONIQ 5 `260128` in Issue #40):**
-  - Extended rapid-teardown detection to measure session duration from **session-level `SETUP`** as well as `startSession` (catching sessions that tear down before `startSession`) and added a 3-stage automatic fallback so no iPhone can ever get trapped in a `Phone Projection <-> Apple CarPlay` reconnect loop:
-    1. **Stage 1 (Ultra -> Classic `vehicleStateProtocol`):** After 2 rapid (`< 8 s`) teardowns while `cpaac.ultra` is active, falls back automatically to Classic `vehicleStateProtocol`.
-    2. **Stage 2 (`cornerMasks` + `dock`/`viewAreas` -> Rounded Corners):** After 2 rapid (`< 8 s`) teardowns with both `cornerMasks` (`masks=1`) and `dock`/`viewAreas` active (e.g. legacy `IONIQ Tools v2.6.3` `masks=1` + `viewarea=1` + `cmd-all`), disables `cornerMasks` while keeping Classic CarPlay Climate & Dock active.
-    3. **Stage 3 (`vehicleStateProtocol` / `viewAreas` -> Standard CarPlay):** After 2 further rapid (`< 8 s`) teardowns, falls back cleanly to standard Wireless CarPlay (`enabledFeatures: [iAPChannel]`) for the session, resetting automatically whenever the feature is toggled off and back on.
-  - Synchronized `ds_wanted()` with `vs_effective()` and `ultra_effective()`, and raised `/info` (`10`) and `SETUP` (`16`) binary-plist diagnostic dump limits in `cpaac.log` so mid-drive feature re-toggles are always captured.
-- **Race-Free `start_vs` / `stop_vs` Lifecycle (`templates/iap2_bridge.sh.in`, Issue #40):**
-  - `start_vs` now invokes `stop_vs` (terminating both `$R/vs.pid` and any stray `pidof iap2vs` instances and waiting for exit before launching the new daemon) and stages `/tmp/CANService` atomically via `/tmp/CANService.new -> mv -f`, preventing dual-reader races on `/run/iap2bt/cpvs.up` and `ETXTBSY` during live `View` / `Temp` / `Full` toggles in **IONIQ Control**.
-- **Documented iOS 26/27 `8:3` Widescreen Horizontal Bottom-Dock Overlap (`docs/VEHICLE-STATE.md`, Issue #40):**
-  - Documented iOS 26/27's `1920 × 720` (`8:3`) horizontal bottom-dock (`viewAreaStatusBarEdge = 1`) clock/icon overlap behavior and available workarounds (`Side` dock, `1280 × 720` Split-Screen, or `vs-ultra`).
-
-## 2026-12-23 (`v1.2.9`: Fix `AudioStreamContext` `outputAlsa` (`+0x80`) mono->stereo upmix & heap OOB `SIGSEGV`, add stateful ALSA sample-rate resampler (`24/16 kHz -> 48 kHz`), and capture `aprojection_backtrace.txt` + `cpaac-prev.log` (`#2`))
-
-- **Fix CarPlay Alert/AltAudio 2× "Chipmunk" Prompts & Mid-Session `AppProjection` `SIGSEGV` + Add Stateful ALSA Resampler (`vendor/cpaac.c`, reported by `@Adrixop95` on EU 2024 Hyundai Elantra `CN7_PE` `260820` in Issue #2):**
-  - **Root causes:**
-    1. In `libCarPlayMediaFramework.so` (`260128` & `260820`, `0xaeee..0xb1c4` and `0xca9d`), `AudioStreamContext` stores `DeviceALSA *inputAlsa` (microphone capture, allocated only when `+0x28` `hasInput == 1`) at **`+0x78`** and `DeviceALSA *outputAlsa` (playback) at **`+0x80`**. `AudioStreamPrepare` in `v1.2.4..v1.2.8` read `+0x78` instead of **`+0x80`**, so output-only `101/default` (`alt48k` navigation prompts, `Opus 48000 Hz x1`) and `100/alert` (`mainAlert48k` alert prompts) saw `NULL` and **never activated mono->stereo upmixing on `outputAlsa`**.
-    2. Because `AudioStream`'s output thread (`0xd356..0xd371`) allocates `calloc(1, periodFrames * mBytesPerFrame)` (`2 * N` bytes for 1ch S16_LE) and calls `snd_pcm_writei(alt48k_pcm, buf, N)` on a 2-channel stereo (`4 bytes/frame`) ALSA handle, ALSA read **`4 * N` bytes from a `2 * N`-byte heap buffer** — causing both **2× speed "chipmunk" navigation prompts** and **heap out-of-bounds reads (`SIGSEGV` / `Signal 11` in `AppProjection`)** whenever the buffer sat within `2 * N` bytes of an unmapped page boundary.
-    3. If a 16-bit PCM stream negotiates a sample rate different from its pre-opened ALSA handle (e.g. `24000 Hz` or `16000 Hz` onto a `48000 Hz` handle), channel duplication alone does not convert sample rates.
-  - **Fix:**
-    1. Updated `AudioStreamPrepare` to resolve `outputAlsa` at **`ctx + 0x80`** (never touching `inputAlsa` at `ctx + 0x78`).
-    2. Hooked `snd_pcm_hw_params_set_rate` and `snd_pcm_hw_params_set_rate_near` alongside `snd_pcm_hw_params_set_channels` and added a stateful Q16.16 linear sample-rate resampler + mono-to-stereo upmixer in `snd_pcm_writei` / `snd_pcm_mmap_writei` (with matching `snd_pcm_delay` stream-rate scaling), handling both `1ch -> 2ch` and arbitrary `s_rate -> alsa_rate` (`24 kHz / 16 kHz -> 48 kHz`) cleanly across period boundaries.
-- **Pre-Restart `cpaac-prev.log` Snapshot & Crash Backtrace Collection (`vendor/cpaac.c`, `scripts/collect_logs.sh`, `scripts/flight_collect.sh`, `usb-control/payload.sh`, Issue #2):**
-  - When `AppProjection` restarts, `libcpaac.so` now snapshots the last 256 KB of `/run/iap2bt/cpaac.log` to `/run/iap2bt/cpaac-prev.log` before logging the new instance's `/info` dump.
-  - Fixed `scripts/collect_logs.sh` so `/log_data/backtrace/AppManager_info.txt` (updated on every foreground app switch) no longer overshadows `/log_data/backtrace/aprojection_backtrace.txt` and `AppManager_deregister.txt`; all `*backtrace*` files, `AppManager_deregister.txt`, and `cpaac-prev.log` are now automatically redacted and bundled in `addioCable-bugreport.txt` and `addioCable-logs.tar.gz`.
-
-## 2026-12-23 (`v1.2.8`: Fix CarPlay TBT imperial `yd/mi` unit detection & near-turn `0x4CC` yards encoding, add OEM `AppNavi` 10-step distance rounding (`#39`), and bundle `IONIQ Tools v2.7.2` with 3-option & 4-option ISLA support)
-
-- **CarPlay TBT Imperial (`yd` / `mi`) Unit Detection, Near-Turn `0x4CC` Yards Encoding & OEM `AppNavi` Distance Rounding (`third_party/ioniq5-mods/iap2-bridge/src/{hud.rs,ev.rs}`, reported by `@SydProom` on UK 2023 IONIQ 5 EU `260128` in Issue #39):**
-  - **Root causes:**
-    1. `hud.rs` previously shared one 1-based Android Auto `NavigationDistanceUnit` classifier (`1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards`) with CarPlay's 0-based Apple iAP2 `RouteGuidanceDisplayUnits` (`0x5201` params `9` & `12`: `0=km, 1=miles, 2=m, 3=yards, 4=feet`). On UK iPhones (`en_GB`), iOS sends `1` (**Miles**) and `3` (**Yards**), which matched `Some(1..=3) => Metric` and forced CarPlay HUD/cluster TBT into `km / m`.
-    2. Within `<= 400 m` (`near` turn-arrow mode), `0x4CC` hardcoded raw metres with unit byte `d6 = 0x00` (`metres`) instead of encoding `[mode, 0, 0, arrow, dist_le, unit, tenths<<4]` (`unit = 0x04` for yards).
-    3. Unlike Hyundai's built-in `AppNavi` (which quantizes `< 1 km` / `< 1000 yd` distances to `10`-unit steps down to `10 -> 5 -> 0`), `hud.rs` passed unrounded 1 m ticks straight to `0x4CC` / `0x63E` / `0x640` / `0x115`.
-  - **Fix:**
-    1. Separated Apple iAP2 `RouteGuidanceDisplayUnits` (`0=km, 1=mi, 2=m, 3=yd, 4=ft`, plus `*_display` string suffix/ratio cross-checking for third-party navigation apps) from Android Auto's `NavigationDistanceUnit` (`1..=7`), and added a live CAN `0x226` / `0x0882_2501` (`d5.4`) cluster distance-unit fallback in `hud_units=auto` when a phone app omits unit TLVs.
-    2. Updated Gen3 `0x4CC` near-turn frames (`<= 400 m`) to encode the resolved sub-unit (`0x04` yards / `0x02` miles in imperial, `0x00` metres in metric).
-    3. Quantized small-unit (`Meters` and `Yards`) countdowns to match OEM `AppNavi` (`10`-unit steps down to `10`, then `5`, then `0`, capped at `990` so `995..999` never blanks the 3-digit HUD).
-- **Bundled `IONIQ Tools v2.7.2` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds automatic **3-option & 4-option ISLA / Speed Limit** handling via a native `AppSetup` `tmpfs` QML USM bridge (`Q_Appsetting_TopBar_New.qml`, zero `/` writes, zero Smack denials): selects *Speed limit information* (`2`) on 4-option EU ISA vehicles (`ISLA_OptUsm2Sta`) and automatically falls back to *Off* (`3`) on 3-option ISLA vehicles (`ISLA_OptUsmSta`), stopping immediately on cluster CAN confirmation.
-
-## 2026-12-23 (`v1.2.7`: Live measured auxiliary & battery-heater power forecast for Google Maps on IONIQ 5 (`PR #37`), `72.6 kWh` IONIQ 5 usable-capacity & winter road-load calibration (`PR #38`), and bundle `IONIQ Tools v2.7.1`)
-
-- **Live Measured Auxiliary + Battery-Heater Power Forecast (`field 6` `auxiliary_drain_at_time`) on IONIQ 5 (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #37 by `@Mightyjust`):**
-  - Reads live IONIQ 5 (`NE`) 11-bit auxiliary power from CAN: total HVAC draw on `0x092` (`((d4 >> 4) | ((d5 & 0x3F) << 4)) * 20 W`), 12 V LDC converter draw on `0x257` (`d3 * 10 W`), and battery pre-conditioning heater draw on `0x25D` (`d2 * 100 W`).
-  - Smooths `climate + 12 V` over a 60 s window (`400 W` update step so Google Maps does not trigger spurious reroutes on transient spikes, `30 s` staleness fallback to static `field 7` curve), marks HVAC `ON` when `0x092 >= 150 W` even before event-driven `0x380..0x384` frames arrive, and emits `field 6` (`auxiliary_drain_at_time`) tapering from the live measured draw back to the ambient temperature curve over 15 min (and tapering active battery-heater draw over 30 min — cutting auxiliary energy prediction error during battery heating from `801 Wh` to `137 Wh` over 10 min).
-- **`72.6 kWh` IONIQ 5 Preset Usable Capacity (`68 kWh`) & Cold-Weather Road-Load Calibration (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #38 by `@Mightyjust`):**
-  - When `ev_battery_kwh=72.6` is explicitly configured on an IONIQ 5 (`NE` MY21/22), uses the measured `100 -> 0%` display-usable energy (`68.0 kWh`, keeping `235 kW` peak DC for both Google Maps and Apple Maps) together with a temperature-blended cold-weather coastdown road-load polynomial (`A = 210 N`, `B = 1.75 N*s/m`, `C = 0.452 N*s^2/m^2` at `<= 7 °C`, blending linearly back to `173 / 1.75 / 0.349` at `>= 16 °C`), improving two-drive winter consumption prediction from `26.3%` to `33.5%` vs `34.0%` actual while leaving `auto` mode and all other models/packs untouched.
-
-## 2026-12-23 (`v1.2.6`: Pause `vbtd` background Bluetooth paging during Wireless CarPlay/AA (`#34`), merge `@Mightyjust` EV Routing telemetry & Google Maps aux-power curve PRs (`#33`, `#35`), fix first-boot RHD `/info` & ventilated-seat cache sync (`#26`), add Swedish (`Svenska`, `sv`), and bundle `IONIQ Tools v2.7.1` with Live EV Split-Screen Dashboard)
-
-- **Pause `vbtd` / `BluetoothHMI` Background Bluetooth Paging During Wireless CarPlay & Android Auto (`third_party/ioniq5-mods/iap2-bridge/src/{vbtd.rs,main.rs}`, reported by `@Fikatje` on 2021 Kia EV6 EU `260128` in Issue #34):**
-  - **Root cause:** Once Wireless CarPlay transitions to its 5 GHz Wi-Fi tunnel, iOS drops Bluetooth ACL (`disableBluetooth`), leaving `vbtd` with `0` connected Bluetooth devices. When a second absent phone is paired on the head unit (`[PAIR] cnt >= 2`), `BluetoothHMI` (`UiFlowGap.qml`) and `vbtd` fire `StartAutoConnect(4)` every 1–3 minutes to page the absent phone on the shared Broadcom `BCM4359` Wi-Fi/BT combo radio — time-slicing the antenna away from 5 GHz Wi-Fi and causing a ~0.5–1 s audio + screen stutter (`margin 600 ms -> -637 ms`).
-  - **Fix:** `iap2bt` now calls `org.bluez.Adapter.Adapter.v2_0::setAutoConnectableAttribute(false)` and `StartAutoConnect(0)` (`AUTO_CONNECT_SEQUENCE_NONE`) on `vbtd` whenever a Wireless CarPlay Wi-Fi tunnel or Wireless Android Auto session is active (halting `vbtd` and `BluetoothHMI` background paging while keeping inbound connections, HFP calls, and pairing untouched), and automatically restores `setAutoConnectableAttribute(true)` on session end, UI device switch, or `iap2bt` startup recovery (`/run/iap2bt/bt_autoconnect_paused`; opt-out `/rw_data/om/iap2/no_bt_autopause`).
-- **Google Maps EV Telemetry Accuracy & Auxiliary Power Curve Fixes (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, PR #33 & PR #35 by `@Mightyjust`):**
-  - **PR #33 (`@Mightyjust`):** Stops sending invented default `20 °C` temperatures, outside-as-battery temperature fallbacks, or `OFF` climate status as live measurements before real CAN frames arrive (reporting `UNKNOWN` climate status `0` and omitting unmeasured temperatures while keeping static model curve defaults), prioritizes `0x31C` (`byte 0 / 2 - 41 °C`, 0.09 °C mean error vs OBD) over `0x226` on IONIQ 5 (`NE`), and expires stale temperature/HVAC states after 120 s of total CAN bus silence.
-  - **PR #35 (`@Mightyjust`):** Encodes Google Maps' `auxiliary_power_w` (`field 7`) as three separate repeated protobuf entries (`HVAC_OFF`, `HVAC_ON`, `HVAC_UNKNOWN`) instead of concatenating three sub-messages under one length-delimited tag (which caused protobuf's merge rule to overwrite earlier entries with the last one).
-- **First-Boot Right-Hand Drive (RHD) `/info` & Ventilated-Seat Cache Sync Fix (`vendor/cpaac.c`, `build/iap2-bridge/iap2vs.rs`, reported by `@SydProom` on UK RHD IONIQ 5 in Issue #26):**
-  - **Root cause:** On a fresh boot before `cpaac.rhd` reached `iap2vs`, `AirPlayCopyServerInfo` wrote `/run/iap2bt/cpaac.rhd` when serving `/info["rightHandDrive"] = true` but immediately attached `cpaac.vspi` generated before `cpaac.rhd` existed (`rhd = false`, mapping Siri's RHD driver seat `"seat_front_right"` to `iid 534` `passengerTargetC`, which adjusted the passenger zone and turned off `SYNC`), and `iap2vs` loaded `vs_kept` after `Profile::detect` (skipping `vs_seats` ventilation range `[-3..3]` sync when `0x496`/`0x475` matched cached bytes or arrived one seat at a time).
-  - **Fix:** `libcpaac.so` (`vs_info`) now patches the 4 driver/passenger `vehicleLayoutKey` characteristics (`IIDs 522, 536, 1028, 1032`) directly in-memory from `/info["rightHandDrive"]` on every `/info` response so `/info` and `configResponse` can never diverge even on the very first boot, and `iap2vs` loads `vs_kept` before `Profile::detect` and syncs ventilated/heated seat options immediately from single- or dual-seat USM frames.
-- **Swedish (`Svenska`, `sv`) Localization (`build/iap2-bridge/{iap2vs.rs,climate_can.rs}`, `scripts/collect_logs.sh`, `usb-control/payload.sh`):**
-  - Added full **Swedish (`Svenska`, `sv` / `lang-sv`)** localization across CarPlay's Vehicle / Car Page, Car Notices, and native head-unit diagnostic pop-ups (`en`, `de`, `fr`, `it`, `sv`), synced automatically with **IONIQ Control → Settings**.
-- **Bundled `IONIQ Tools v2.7.1` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds the new **Split-Screen Live EV Power & Efficiency Dashboard** (**IONIQ Control → Vehicle & Controls → Split-Screen EV Dashboard**: live kW + 5-min history bar graph, 30-km per-km Wh consumption bar graph with average line, tap-to-cycle units/periods, and 6 customizable EV telemetry tiles across 15 metrics for IONIQ 5/6, EV6, Niro & Inster) plus full **Swedish (`Svenska`)** UI & backend localization (`ioniqApp PR #12` by `@Gust3n`).
-
-## 2026-12-23 (`v1.2.5`: German (`Deutsch`) & multilingual CarPlay Car Page / Notices / pop-ups (`en`/`de`/`fr`/`it`), Apple Maps `0xA101` energy-axis scaling fix for short-trip SoC predictions (`#29`), hide unbridged `"Radio Disabled"` Ultra app (`#31`), refresh README/docs, and bundle `IONIQ Tools v2.6.5`)
-
-- **German (`Deutsch`) & Multilingual CarPlay Car Page, Notices, and Diagnostic Pop-ups (`build/iap2-bridge/{iap2vs.rs,climate_can.rs}`, `scripts/collect_logs.sh`, `usb-control/payload.sh`):**
-  - Added full **German (`Deutsch`, `de`)**, **French (`Français`, `fr`)**, **Italian (`Italiano`, `it`)**, and **English (`en`)** localization across CarPlay's **Vehicle / Car Page** rows & sections, live battery/seat status text (`lädt`, `Heizung`, `Belüftung`), **Car Notices** (battery pre-conditioning & speed-limit mute), and native head-unit diagnostic pop-ups.
-  - Automatically syncs with **IONIQ Control → Settings** (`/rw_data/ioniqapp/settings.conf` / `/rw_data/om/iap2/lang.conf`) or offline USB markers `lang-de`, `lang-fr`, `lang-it`, and `lang-en` (no reboot required).
-- **Apple Maps EV Routing Short-Trip Arrival SoC Accuracy Fix (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, reported by `@sjepper` on 2022 Kia EV6 77.4 kWh AWD in Issue #29):**
-  - **Root cause:** When `0x25C` learned the pack's true usable BMS capacity (`~70.4 kWh` on a `77.4 kWh` nominal E-GMP pack), outgoing `0xA101` sent `batteryWh` (`47,858 Wh`, param `22`) and `batteryMaxWh` (`70,379 Wh`, param `23`) on the `70.4 kWh` usable scale while `CHARGING_MODEL` (`vehicle_energy_axis_wh`, param `26`) stayed pinned to `77,400 Wh`. Because Apple Maps displays current SoC from `batteryPercentE3` (`68%`, param `24`) but converts predicted arrival `Wh` into arrival `%` against `vehicle_energy_axis_wh` (`47,858 / 77,400 = 61.8%`), every short route started with an artificial ~6 percentage-point drop (`68% -> 62%`) even when actual trip consumption was `1–2%`.
-  - **Fix:** `with_models_for` now scales `CHARGING_MODEL` (`vehicle_energy_axis_wh`) dynamically to match `0xA101` param `23` (`batteryMaxWh`), `effective_capacity_wh` quantizes learned usable capacity to `500 Wh` steps to eliminate `0.5%`-SoC capacity jitter, and `effective_energy_wh` aligns `batteryWh / batteryMaxWh` exactly with `batteryPercentE3 / 100_000`.
-- **Omit Unbridged `"Radio Disabled"` Media Accessory in CarPlay Ultra (`build/iap2-bridge/{patch_livi_vs.py,iap2vs.rs}`, reported by `@sjepper` in Issue #31):**
-  - Added `.without_radio()` to `VehicleState` (`iap2vs`) so CarPlay Ultra (`vs-ultra`) no longer advertises LIVI's unbridged DAB/FM `media` accessory (`mediaSourceDisabled = true`).
-- **Documentation Cleanup (`README.md`, `docs/VEHICLE-STATE.md`, `usb-control/README.md`):**
-  - Removed obsolete early-prototype warnings (`"CarPlay may disconnect after 1-2 minutes"`, bottom-dock clock overlap prior to `drawUIOutsideSafeArea = false`, and `"Experimental"` labels on car-verified features) and updated documentation for stable CarPlay Climate/Car Page, Display Corners, Vehicle GUI Theme Sync, and German (`Deutsch`) support.
-- **Bundled `IONIQ Tools v2.6.5` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds complete German (`Deutsch`) UI, touch keyboard, backend, and native pop-up localization (`332` UI strings + `101` backend messages), a 4-row non-scrolling language selector in **Settings**, and automatic `/rw_data/om/iap2/lang.conf` synchronization.
-
-## 2026-12-23 (`v1.2.4`: Fix `100/alert` & `101/default` AltAudio 48 kHz + mono->stereo ALSA upmix (`#2`), sync CarPlay light/dark theme to vehicle GUI (`#27`), safe Classic `vehicleStateProtocol` default + non-`uiSync` auto-fallback (`ioniqApp#10`), harden log redaction (`#2`), and bundle `IONIQ Tools v2.6.4` (`ioniqApp#9`, `#10`, `PR #11`))
-
-- **48 kHz Opus Default + Mono->Stereo ALSA Upmix for Alert & AltAudio (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, bracketed & reported by `@Adrixop95` on EU `CN7_PE` `260820` in Issue #2):**
-  - **Root cause (proven in `libCarPlayMediaFramework.so`):** `CarPlayMediaFrameworkOpenAudioDevices` pre-allocates `mainAlert48k` (`100/alert` -> `plug:main_mixer`) and `alt48k` (`101/default` -> `plug:noti_mixer_low`) exclusively at **48 kHz, 2-channel stereo (`S16_LE`, 4 bytes/frame)** (`GetAudioALSA` has no 16/24 kHz devices for Alert or AltAudio). Meanwhile, wireless iOS refuses PCM-only AltAudio (`alertpcm-on` -> no audio streams started) and sends voice prompts as **Opus 48 kHz mono (1ch, 2 bytes/frame)**, which `DeviceALSA::write` passed directly to `snd_pcm_writei(..., N)` on the 2-channel ALSA handle — causing ALSA to consume `2*N` mono bytes as `N/2` stereo frames (**2x speed "chipmunk" navigation TTS**).
-  - **Fix:** `100/alert` and `101/default` now advertise 48 kHz Opus by default (`OPUS_MONO_48K`, opt-out `cpaac.altopusall`), and `libcpaac.so` tracks per-handle ALSA channel counts (`snd_pcm_hw_params_set_channels` + `AudioStreamSetFormat` / `AudioStreamPrepare`) and duplicates 1-channel 16-bit PCM frames into interleaved `[L, R]` stereo in `snd_pcm_writei` / `snd_pcm_mmap_writei` whenever writing to a 2-channel ALSA device (zero overhead on 2-channel `102` AAC-LC media). Fresh `deploy` also clears any leftover diagnostic `/rw_data/om/iap2/alertpcm` flag unless explicitly requested on the stick.
-- **Sync CarPlay Light / Dark Mode to Vehicle GUI Theme (`vendor/cpaac.c`, `build/iap2-bridge/iap2vs.rs`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, requested by `@SydProom` in Issue #27):**
-  - **Root cause:** Every Gen5W_L HMI app tracks the vehicle's actual Light vs Dark GUI theme via `/tmp/GUI_THEME_DAY` and `/tmp/GUI_THEME_NIGHT`, whereas stock `AppProjection` drives `CarPlayAppFrameworkSetNightMode` in Auto mode from the raw LCD ambient light sensor (`onNotifyETCDayNightStatusEvent`), causing CarPlay to flip to dark mode much earlier at dusk than the car's own UI.
-  - **Fix:** Enabled by default (`theme=vehicle`): `libcpaac.so` hooks `CarPlayAppFrameworkSetNightMode`, sets initial `/info["nightMode"]`, and polls `/tmp/GUI_THEME_NIGHT` vs `/tmp/GUI_THEME_DAY` at 1 Hz (calling `AirPlayReceiverSessionSetNightMode` live on transitions; `iap2vs` also updates `ui_sync.set_dark` when Ultra `uiSync` is active). Configurable via `/rw_data/om/iap2/theme.conf` or USB markers `theme-vehicle` (default), `theme-sensor` (stock ambient sensor), `theme-dark`, and `theme-light`.
-- **Safe Classic `vehicleStateProtocol` Default + Automatic Non-`uiSync` / Rapid-Teardown Fallback (`vendor/cpaac.c`, `build/iap2-bridge/iap2vs.rs`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, reported by `@Anghellos` in `ioniqApp#10`):**
-  - **Root cause:** Existing Classic CarPlay pairings on iOS 26/27 do not offer `uiSync` in session `SETUP` unless *Forget This Car* was performed. Sending Ultra `Center_Display` + `Cluster_Display` (`type: 111`) and `themeInfo: DBX` in `/info` on a non-`uiSync` pairing caused iOS to `TEARDOWN` 1 second after `RECORD` in a ~9-second reconnect loop.
-  - **Fix:** `vs-on` / **IONIQ Control -> CarPlay Climate & Car Page** now defaults to Classic `vehicleStateProtocol` (zero *Forget This Car* required; opt into the experimental Ultra DBX cluster theme explicitly via `vs-ultra` / `/rw_data/om/iap2/vs_ultra`). Even when `vs-ultra` is enabled, `libcpaac.so` checks whether the phone's `SETUP` actually offered `uiSync` (plus a 2-strike `<5 s` rapid-teardown backoff), automatically falling back to Classic `vehicleStateProtocol` and stripping `themeInfo` from `/info` on non-`uiSync` pairings, and adds `viewAreas` to `Cluster_Display` and `enabledFeatures`.
-- **Hardened Privacy Redaction (`scripts/collect_logs.sh`, reported by `@Adrixop95` in Issue #2):**
-  - Masks 12-hex contiguous MACs/Device IDs (`bt_mac=...`, `0x...`), ASCII-hex MACs inside `bplist-hex:` dumps (preserving valid `bplist00` byte lengths), `wpa_supplicant` frame `hexdump(len=...):` payloads, space-separated hex MACs on `peer`/`P2P`/`BSSID` lines, WPS `uuid=`, and USB `SerialNumber=`.
-- **Bundled `IONIQ Tools v2.6.4` in `IONIQ-AIO-USB-*.zip`:**
-  - Fixes `260820` & IONIQ 6 (`0x00C2` `3DHigh` USM) EU Speed Limit / ISLA sound muting (`SetUSMInitialRequest` priming, dual `vrSetISLA(0 + 3)`, new `Mute 2s` mode, and vehicle-aware `CAN` mode — `ioniqApp#9`), keeps `IONIQ Control` open during background CarPlay/AA tile updates (`QMLPATCH_VER=3` — `ioniqApp#10`), and merges `ioniqApp PR #11` (`@arvkmr` Fast Boot fallback fix).
-
-## 2026-12-23 (`v1.2.3`: Fix Right-Hand Drive (RHD) driver/passenger CarPlay Ultra climate & seat mapping (`#26`), decouple EV Routing DC peak charging power from SoC-dependent learned capacity (`#22`), and bundle `IONIQ Tools v2.6.3` with 1-tap CarPlay Display Corners toggle (`#24`))
-
-- **Right-Hand Drive (RHD) Driver / Passenger CarPlay Ultra Climate & Seat Zone Fix (`vendor/cpaac.c`, `build/iap2-bridge/{climate_can.rs,patch_livi_vs.py,iap2vs.rs}`, reported by `@SydProom` in Issue #26):**
-  - **Root cause:** On UK / AU / JP right-hand-drive vehicles, stock `AppProjection` detects RHD (`APP_SETTING_DRIVE_TYPE_SETTINGS_VAL` / `GW_HU_PE_01`) and sets `"rightHandDrive": true` in AirPlay `/info`, so iOS places `"seat_front_right"` on the driver (right) side of the CarPlay Ultra dock & `Climate` app and `"seat_front_left"` on the passenger (left) side. Meanwhile, LIVI's `climate.rs` and `body.rs` hardcoded `driver*` (zone `518`, seat `1025`) to `"seat_front_left"` and `passenger*` (zone `532`, seat `1029`) to `"seat_front_right"`, while Hyundai/Kia DATC (`0x380`/`0x4A0`) and USM (`0x496`/`0x475`/`0x4A2`) always address driver vs passenger logically — causing temperature and seat adjustments on RHD cars to control the opposite side seat.
-  - **Fix:** `libcpaac.so` now mirrors `AppProjection`'s `rightHandDrive` setting (at `CarPlayAppFrameworkSetConfig`, `CarPlayAppFrameworkSetRightHandDrive`, and `AirPlayCopyServerInfo`) to `/run/iap2bt/cpaac.rhd`, and `iap2vs` automatically maps `driver*` to `"seat_front_right"` and `passenger*` to `"seat_front_left"` (persisting `/rw_data/om/iap2/vs_rhd` for `t=0` cold-boot `cpaac.vspi` generation, with optional manual override `/rw_data/om/iap2/rhd`).
-- **Decouple EV Routing DC Peak Charging Power from SoC-Dependent Learned Capacity (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, data reported by `@Mightyjust` in Issue #22):**
-  - On MY22 `72.6 kWh` IONIQ 5 (`NE`), `0x25C * 100 / displayed_SoC` varies from `~57.2 kWh` at 25–45% SoC to `~59.8 kWh` at 70–80% SoC, which crossed `v1.2.2`'s `58.5 kWh` `auto_usable_peak_dc_w` threshold around 62% SoC. `encode_aa_energy_model_live` now always uses `profile.peak_dc_w` (from explicit `ev_plugs`, explicit `ev_battery_kwh` pack preset such as `53`/`58 kWh` -> `180 kW` or `64 kWh` -> `100 kW`, or model default `235 kW` on 3Gen E-GMP / `85 kW` on 2D Inster) so `learned_capacity_wh` scales only the energy axis and never alters the DC charging curve mid-drive.
-- **Bundled `IONIQ Tools v2.6.3` in `IONIQ-AIO-USB-*.zip` (requested by `@SydProom` in Issue #24):**
-  - Adds a 1-tap **CarPlay Display Corners (`Rounded | Square`)** toggle under **IONIQ Control → CarPlay & SSH** (`POST /api/carplay/corners`), live-updating `/rw_data/om/iap2/corners.conf` and `/run/iap2bt/cpaac.corners` (`masks=1` + `viewarea=1`) with zero reboot.
-
-## 2026-12-23 (`v1.2.2`: Full CarPlay Ultra theme (`Climate` & `Vehicle` apps + `uiSync`, `#25`), automatic initial DATC/USM CAN state query on `iap2vs` start & connect (`#26`), EV Routing 72.6 kWh usable-capacity DC peak power & 29-bit charging flap fixes (`#22`), and bundle `IONIQ Tools v2.6.2`)
-
-- **Full CarPlay Ultra Theme (`Climate` & `Vehicle` Apps + `Settings -> Themes` + `uiSync` — `vendor/cpaac.c`, `third_party/ioniq5-mods/iap2-bridge/src/main.rs`, `build/iap2-bridge/{gen_vspi.sh,iap2vs.rs}`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/VEHICLE-STATE.md`, reported by `@kelyaenn` in Issue #25):**
-  - **Root cause:** Without negotiating an Apple CarPlay Ultra theme (`44C9FA31EC:985:19.0`), `altScreen` (`Cluster_Display` type `111`), and `uiSync` (`07D9F906-8D64-4B54-A808-A20BCA2C51C2`), iOS 26/27 stays in **CarPlay Classic** layout: `vehicleStateProtocol` only adds temperature controls to the bottom dock and never displays the **`Climate`** app, the **`Vehicle`** app (where all of `v1.2.0`'s Car Page telemetry rows, controls, Car Volume sliders, and Notifications live), or **`Settings -> Themes`**.
-  - **Full Ultra handshake (default whenever `vs-on` / `IONIQ Control -> CarPlay Ultra` is active; opt-out `vs-classic` for Classic Dock-Only Climate):**
-    - `iap2bt` dynamically advertises `Theme::parse("44C9FA31EC:985:19.0")` in iAP2 `0x1D01` Identification and `CarPlayStartSession` whenever both `/run/iap2bt/cpaac.ultra` and `/run/iap2bt/cpaac.vspi` are staged (never advertising the theme if `vehicleStateProtocol` is off).
-    - `iap2vs` builds `VehicleState` with `.with_variant("DBX")` and `ClusterContent { panel: "Cluster_Display" }`, and answers `ui_sync::UiSync` layout/palette/appearance messages on `lane 2` (`streamID 132`).
-    - `libcpaac.so` rewrites `/info` with `Center_Display` + virtual `Cluster_Display` (`type: 111`), syncs `hidDevices[*].displayUUID` to `Center_Display`, emits `uiSyncInfo = {}` + themed `displayPanels` + `LIVI_ALL_FEATURES`, dynamically accepts `altScreen` and `uiSync` in `enabledFeatures`, and intercepts stream `{type: 111}` before the stock `320.17` `AirPlayReceiverSessionSetup` (which otherwise rejects type `111`) into a lightweight ephemeral TCP drain socket.
-  - **First-time activation note:** After enabling CarPlay Ultra, *Forget This Car* once in iPhone `Settings -> General -> CarPlay` and re-pair with mobile data enabled so iOS downloads the CarPlay Ultra theme.
-- **Automatic Initial DATC Climate & USM Seat/Body CAN Request When Enabled After Boot (`build/iap2-bridge/{climate_cmd.rs,iap2vs.rs}`, `templates/iap2_bridge.sh.in`, reported by `@laserranger3000` in Issue #26):**
-  - **Root cause:** On 3Gen Gen5W_L (IONIQ 6/5), DATC climate frames (`0x0E038001..0x0E038401` / `0x380..0x384`) and USM seat/defog/wheel frames (`0x496`/`0x475`/`0x414`/`0x418`) are event-driven; `AppHomeScreen` requests an initial dump once at ~13 s boot uptime. Enabling CarPlay Ultra live via `IONIQ Control` minutes after boot without touching the physical HVAC panel left `iap2vs` with 0 climate frames (`{"on": false}` without `zonesSynced`/`ventMode`), causing CarPlay to show blank values and `Commands::ask` to refuse every write (`"no climate frames of a third-generation car"`).
-  - **Fix:** `start_vs` now always stages `/tmp/CANService` (keeping writes strictly gated on `/run/iap2bt/vs-cmd`), and `iap2vs` invokes `com.lge.car.micom` `/Can` `SetDATCInitialRequest` (`0x0180`) + `SetUSMInitialRequest` (`0x0185`) — the exact zero-argument read-only queries `AppHomeScreen` runs at boot — automatically on SocketCAN open and on new phone sessions whenever climate frames have not been heard yet.
-- **EV Routing Peak DC Charging Power & 29-bit Fast-Charge Flap Fixes (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, reported by `@karlkangur` in Issue #22 & diagnosed from `@kelyaenn`'s Issue #25 log):**
-  - Fixed `encode_aa_energy_model_live` recomputing DC peak charging power from `learned_capacity_wh` via nominal thresholds (which mapped a 2022 EU IONIQ 5 `72.6 kWh` pack's `~66 kWh` learned usable capacity to `100 kW` instead of `235 kW` and ignored explicit `ev_plugs` wattages when `ev_battery_kwh` was unset). Explicit `ev_plugs` DC wattages now always take precedence, and `auto_capacity` maps learned usable capacity via usable-Wh thresholds (`> 58.5 kWh` usable -> `235 kW` Long Range, `47..58.5 kWh` usable -> `180 kW` Standard Range).
-  - Fixed 29-bit CAN-FD (`0x09425A02`) causing `chg=true <-> chg=false` 10 Hz flapping while parked/driving unplugged when `0x0C832001` (`BMS_01_200MS`) authoritatively reports `bms_chg == false` (in both `iap2bt` EV routing and `iap2vs` Car Page battery status).
-- **Bundled `IONIQ Tools v2.6.2` & Enhanced Diagnostics (`scripts/collect_logs.sh`):**
-  - Bundles `IONIQ Tools v2.6.2` in all `IONIQ-AIO-USB-*.zip` packages and adds `iap2vs.log` + `vs_*` / `cpaac.ultra` state directly to `addioCable-bugreport.txt`.
-
-## 2026-12-23 (`v1.2.1`: Merge opt-in CarPlay square display corners `cornerMasks` (`PR #23` / `#24` by `@SydProom`), preserving `dock_info` composition, and bundle `IONIQ Tools v2.6.1` CarPlay Dock toggle)
-
-- **Opt-In CarPlay Square Display Corners (`cornerMasks` — `vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/CORNERS.md`, `scripts/test-corners.sh`, contributed by `@SydProom` in PR #23 / Issue #24):**
-  - iOS rounds the four corners of the CarPlay video frame and fills outside them with black triangles, which are noticeable on rectangular 12.3" panels in light appearance / white bezel trims (IONIQ 5). Because the Gen5W_L CarPlay Communication Plug-in (`320.17`) predates Apple's WWDC23 `cornerMasks` `/info` display key, it never tells iOS that the car handles corner clipping.
-  - Added live, opt-in `cpaac.corners` (`masks=1` sets `cornerMasks = true` on the `/info` display entry so iOS sends an edge-to-edge rectangular frame; optional follow-up steps `viewarea=1` and `feature=1`, delegating `viewAreas` to `dock_info` whenever `cpaac.dock` / `vs-on` is active so bottom-dock climate and square corners compose cleanly).
-  - **Off by default and live (no reboot):** USB markers `corners-on`, `corners-viewarea`, `corners-mask`, and `corners-off` (takes effect on next CarPlay connection), or `iap2/corners.conf` on deploy; host-verified via `scripts/test-corners.sh`.
-- **Bundled `IONIQ Tools v2.6.1` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds a 1-tap **CarPlay Dock Position (`Auto | Bottom | Side`)** toggle under **IONIQ Control → CarPlay & SSH** (live-updating `/rw_data/om/iap2/dock.conf` and `/run/iap2bt/cpaac.dock` with zero reboot).
-
-## 2026-12-23 (`v1.2.0`: Full CarPlay Ultra-Lite Car Page, Car Volume sliders, Car Notices, 11-bit + 29-bit multi-vehicle CAN telemetry & bottom-dock safe area, live Google Maps / Apple Maps EV Routing telemetry (`#22`), and bundle `IONIQ Tools v2.6.0`)
-
-- **CarPlay Ultra-Lite (`vehicleStateProtocol`) Expansion — Car Page, Car Volume, Notices, Safe Area & Multi-Vehicle CAN (`build/iap2-bridge/{iap2vs.rs,climate_can.rs,climate_cmd.rs,volume.rs,patch_livi_vs.py,gen_vspi.sh}`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/VEHICLE-STATE.md` — researched by Hurty / `ioniq5-mods`):**
-  - **Bottom-dock safe-area fix (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`):** Changed `drawUIOutsideSafeArea` to `false` so CarPlay's map/media card leaves proper room above the bottom climate bar without cropping buttons or map scale labels, and automatically activates the bottom dock (`1`) whenever `vs-on` is enabled (unless `dock-default` overrides it back to the left rail).
-  - **11-bit + 29-bit climate & vehicle telemetry + persistent `vs_kept` cache (`climate_can.rs`, `iap2vs.rs`):** Supports both 11-bit (`0x380..0x384` on IONIQ 5, EV6, Elantra, Inster) and 29-bit (`0x0E038001..0x0E038401` on IONIQ 6) climate CAN frames, plus `0x418` heated steering wheel, `0x226`/`0x08822501` outside temperature & cluster range, `0x2FC`/`0x0BC2FA02`/`0x0C832001` display/BMS battery `%` & pack temperature, `0x25C`/`0x09425A02` remaining energy `kWh` & DC charging, `0x2B7`/`0x0AC2B502` GOM range, `0x227`/`0x08822502` odometer, `0x338`/`0x0CC33503` 12 V auxiliary battery `%`, `0x326`/`0x0EC3B501`/`0x0EC3B502` AC charging, and `2D` Inster `0x55D`/`0x56A`/`0x5AE`. Event-driven slots are persisted across reboots in `/rw_data/om/iap2/vs_kept` (throttled `<= 1/5s`).
-  - **Interactive CarPlay "Car" Page (`iap2vs.rs`, `climate_cmd.rs`, `volume.rs`, `patch_livi_vs.py`):** Displays live vehicle telemetry rows (`Battery`, `Range`, `Outside`, `12 V battery`, `Odometer`) + fuel/battery & range gauges, a **"Car home screen"** button (`screentransition.request` back to OEM Home), a **"Heated steering wheel"** switch (`0x4CA` under `cmd-all`), and — when `IONIQ Tools` is installed — **"Open IONIQ Tools"**, **"Battery pre-conditioning"** switch, and **"Mute speed-limit warning"** button. Automatically adapts `Profile` per car model, EV vs ICE `-et:` powertrain, `2D` Inster, and write permission (`vs-on` / `cmd-temp` / `cmd-all`) while keeping `/run/iap2bt/cpaac.vspi` and `configResponse` byte-identical.
-  - **Car Volume sliders in CarPlay (`volume.rs`, `iap2vs.rs`):** Bridges CarPlay's **Car** (`Music`, `Navigation`, `Phone`, `Voice`, `Master`, `Mute`) volume controls directly to Gen5W_L `org.genivi.audiomanager` (`GetListMainSourceSoundVolume` + live `com.lge.car.micom.audio` signal listener + coalesced `SetVolumeSource` with a `35/45` safety ceiling under `cmd-all`).
-  - **Car Notices & Notification History (`iap2vs.rs`, `templates/iap2_bridge.sh.in`):** Exposes `/run/iap2bt/vs.notice` (`[<sf-symbol>|][<title>|]<text>`, `clear`) for native CarPlay banner notifications and maintains a 10-entry Notification History inside CarPlay's Car Page.
-- **Live CAN Telemetry for Android Auto (Google Maps) & CarPlay (Apple Maps) EV Routing (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — requested by `@karlkangur` in Issue #22):**
-  - **Live BMS remaining energy & learned usable capacity (`0x25C` / `0x09425A02`):** Uses real BMS remaining `Wh` directly when broadcast on CAN instead of a linear `SoC * nominal_kWh` estimate, and continuously refines usable pack capacity via a guarded EMA (`25..130 kWh`, `SoC >= 25%`) for accurate degradation/cold-soak range predictions in both Google Maps (`SensorSource 23/25`) and Apple Maps (`0xA101`).
-  - **Live outside temperature, pack temperature & HVAC state (`0x226`/`0x08822501`, `0x2FC`, `0x380..0x384` / `0x0E038001..0x0E038401`):** Scales aerodynamic drag by real ambient air density (`293.15 / T_K`), scales internal pack $I^2 R$ resistance when battery temperature drops below `25 °C`, and zeros out the HVAC auxiliary load curve whenever climate control is actually `OFF`.
-  - **Automatic regional connector defaults:** Automatically defaults `.USA.`, `.CAN.`, and `.KOR.` firmware regions to **`CCS1 + J1772`** (`Combo1` + `J1772`) when `ev_plugs` is not manually overridden, while keeping **`CCS2 + Type 2`** as default for `.EUR.` / `.AUS.` / ROW.
-- **Bundled `IONIQ Tools v2.6.0` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds zero-flash cold-boot disclaimer hiding with a zero-CPU startup progress bar (**fastconfirm v11**), an optional **Fast Boot ("Navigation later")** toggle (~10–18 s faster cold boot to Home via safe RAM bind-mounts), a 1-tap **CarPlay Climate & Car Page (`Off | View | Temp | Full`)** selector, and live CarPlay notices on `★` button actions.
-
-## 2026-12-23 (`v1.1.20`: Fix CarPlay Climate slider-drag disconnect & `+8 s` `AppProjection` teardown crash, add Wireless Android Auto Cluster "Now Playing" bridge, add EV pack/plug presets with auto-DC scaling, and bundle `IONIQ Tools v2.5.0`)
-
-- **Experimental CarPlay Climate (`vs-on` + `cmd-temp`/`cmd-all`) Slider-Drag Disconnect & `+8 s` Teardown `SIGSEGV` Fix (`build/iap2-bridge/{climate_cmd.rs,iap2vs.rs}`, `vendor/cpaac.c`, `docs/VEHICLE-STATE.md`):**
-  - **Root cause 1 — Rapid slider drag MICOM burst & contradicting `updateNotify` ping-pong:** Dragging a CarPlay temperature or fan slider sends 15–30 `setRequest` writes per second. Previously, `Commands::ask` reset `Goal.sent = None` on every write (firing `SetCANMicomRecv` on every step instead of coalescing at `GAP = 300 ms`), `Commands::pending` did not hold coupled neighbor characteristics (`auto`, `fanAuto`, `zonesSynced`, `maxAc`, opposite-zone temp during `SYNC`), and `iap2vs` processed CAN frames in the same loop turn as `Event::Phone`, echoing transient pre-settle DATC frames back to iOS and overflowing/desyncing the `vehicleState` data stream after 1–2 minutes. `Commands::ask` now preserves `prev_sent` across in-flight slider/stepper goals (`300 ms` coalescing while discrete button toggles fire immediately), `Commands::pending` holds all coupled HVAC characteristics until goals settle, and `iap2vs` enforces a `450 ms` post-write `updateNotify` holdoff before reconciling final DATC state.
-  - **Root cause 2 — `+8 s` `AppProjection` `SIGSEGV` on disconnect:** When Wi-Fi dropped (`tun_down_thread`) while `libAirPlay` ran `AirPlayReceiverSessionTearDown`, `g_session` remained non-NULL until `PlatformFinalize`, allowing `cpaac_teardown_wireless_session` or stale `ds_thread`/`g_vs_tx` lanes to dereference a freed `AirPlayReceiverSession` (`MirroredRingBuffer` / `AirTunesClock`). Interposed `AirPlayReceiverSessionTearDown` to clear `g_session` atomically under `g_sess_mu` *before* `libAirPlay` frees session buffers, scoped data-stream listeners and `g_vs_tx` sockets to their owning `session`, and added `CFStringGetCString` fallback (`cfstr_read`) for non-inline CoreFoundation strings.
-- **Wireless Android Auto Instrument-Cluster "Now Playing" Bridge (`vendor/aawireless.c`):**
-  - Stock `AppProjection` decodes GAL `MediaPlaybackMetadata` (`0x8003`) and `MediaPlaybackStatus` (`0x8001`), saves album art, and drives cluster Now Playing (`E_CLUSTER_OP_STATE = 2`, `0x46F` Artist ISO-TP, `0x4F4` Song Title ISO-TP), but drops cluster updates whenever `CAAPNotifyFuncBase::mbClusterUpdate` is `0` (before async `onAMReceiveAudioConnect`, across post-call/source-switch resumes, or when `PAUSED -> PLAYING` transitions without a new metadata packet).
-  - Added self-verified vtable hooks on `MediaPlaybackStatusCallback` (`mediaPlaybackStatusCallback` & `mediaPlaybackMetadataCallback`, opt-out: `/run/iap2bt/aa.no_np`) that queue `CAAPCtrlBase::sigSetClusterUpdate(true, false)` ahead of `CEventThread` during active Wireless AA `PLAYING` sessions (leaving FM/DAB cluster display untouched when AA media is paused), coalesce a single `220 ms` `sigClusterTrackInfoUpdate()` refresh on `PAUSED/STOPPED -> PLAYING` transitions, and clear the cluster cleanly on Wireless AA disconnect.
-- **EV Routing Battery Capacity & Connector Presets with Automatic DC Fast-Charge Scaling (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, `README.md`):**
-  - `EvProfile::from_params` now automatically scales default DC fast-charging curves by battery pack capacity when `ev_plugs` is omitted (`85 kW` <= 50 kWh Inster 42/49 kWh; `180 kW` <= 62 kWh Standard Range 53/58 kWh; `100 kW` <= 68 kWh Kona/Niro 64 kWh; `235 kW` > 68 kWh Long Range 72.6/77.4/84 kWh) and normalizes friendly plug aliases (`NACS`/`Tesla` -> `TeslaSupercharger`, `CCS2` -> `Combo2`, `CCS1` -> `Combo1`, `Type2` -> `Mennekes`, `CHAdeMO` -> `Chademo`) for both Apple Maps (`0xA101`) and Android Auto Google Maps (`SensorSource 23/25`).
-- **Bundled `IONIQ Tools v2.5.0` in `IONIQ-AIO-USB-*.zip`:**
-  - Adds a 1-tap **EV Routing Battery (`42..84 kWh` / `Auto` / `Off`) & Charging Plugs (`CCS2`, `CCS1`, `NACS`, `CHAdeMO`)** selector under **IONIQ Control -> CarPlay & SSH** (live-updating `/rw_data/om/iap2/extra.conf` with zero reboot) and expands the physical button mapper to **6 actions** (`Off`, `IONIQ Control`, `CarPlay / Android Auto`, `Battery Preconditioning`, `Mute Speed-Limit Warning`, `Custom Script`) mapped **independently** on both the **Console `★` (`0x17`)** and **Steering-Wheel `★` (`0x02`)** buttons.
-
-## 2026-12-23 (`v1.1.19`: Fix Wireless Android Auto `PeriodicPingChecker` wall-clock/3 s timeout disconnects & `vbtd` 2nd-phone Bluetooth paging storm (`#16`), and merge native MICOM USB reboot (`PR #20`))
-
-- **Wireless Android Auto `PeriodicPingChecker` Monotonic Clock & Wi-Fi Ping Timeout Fix (`vendor/aawireless.c` — diagnosed from `@TjanneAR`'s Issue #16 2024 IONIQ 5 EU `260128` `v1.1.17` drive logs & `liblinux-head-unit.so` disassembly):**
-  - `@TjanneAR`'s `v1.1.17` logs confirmed that `bcmdhd` firmware `HT40` (`149l / 0xd897`, `300 Mbps`, `vhtmode=0`) eliminated **all** Wi-Fi RF disassociations (`0` `WLC_E_DISASSOC_IND`, `0` `WLC_E_DEAUTH`, `glitch=0`) and kept Android Auto alive in the background on `HOME` for `2m40s`, yet three non-RF session drops (`AppManager_info` `reason[320]` / `reason[1601]`, `CAndroidAutoInterface::deinit()`) still occurred mid-drive.
-  - Disassembly of `PeriodicPingChecker` (`liblinux-head-unit.so` `0x725e0..0x73340`) uncovered two OEM wired-USB assumptions fatal over Wi-Fi:
-    1. **`gettimeofday()` (`CLOCK_REALTIME`) wall-clock jump bug (`0x725e0` -> `0x728a0`):** `PeriodicPingChecker::getTimestamp()` uses `gettimeofday()` while `Timer::set_timer()` uses `CLOCK_MONOTONIC_RAW`. Whenever GPS/DAB/cellular adjusts head-unit system time forward by `> 3 s` (`systemd[1]: Time has been changed` appeared 3 times in `@TjanneAR`'s `dmesg` during the drive), `checkTimeout()` computes `now - sent_ts > 3000 ms`, logs `"Received Ping Response but Response time is too long"`, and **skips `Timer::delete_timer()`** — causing `pingTimerHandler` to fire `handlePingNotResponse` -> `CAAPCtrl::onCBNoPingUSB()` -> `CAndroidAutoInterface::deinit()` `3.0 s` later and kill a healthy session even though the phone answered!
-    2. **Wired-USB `3000 ms` single-ping hair-trigger (`0x73270`):** Any transient `3–5 s` Android background scan or `BCM4359` Wi-Fi/BT coexistence pause exceeds the `3000 ms` wired-USB threshold and tears down the session.
-  - Interposed `_ZN19PeriodicPingChecker12getTimestampEv`, `_ZN5Timer9set_timerEPilPFviPvES1_`, and `_ZN19PeriodicPingChecker12checkTimeoutEll` to move `PeriodicPingChecker` onto **`CLOCK_MONOTONIC`** and widen the Wi-Fi ping timeout from `3000 ms` to **`15000 ms`** (`15 s`, opt-out: `/run/iap2bt/aa.stock_ping`), widened `:5288` `SO_RCVTIMEO` to `300 s` with TCP `SO_KEEPALIVE` (`15s / 5s x 4`), and added lightweight disconnect-cause logging on `setByeByeReason`, `setIOErrorStatus`, and `CAndroidAutoMain::deinit`.
-- **Halt `vbtd` 98%-Duty-Cycle Bluetooth Paging Storm for Absent Paired Phones During Wireless Android Auto (`third_party/ioniq5-mods/iap2-bridge/src/main.rs` — diagnosed from `@TjanneAR`'s Issue #16 `v1.1.17` `dlt-projection-bt-wifi.txt` & `vbtd51` disassembly):**
-  - During Wireless Android Auto, the active phone stays connected on Bluetooth HFP (`service:1 count: 1`) while disconnecting Bluetooth A2DP (`service:2 count: 0`). Because `vbtd` was never notified via `SetProjectionConnectionState`, `ConnectionStateManager::HasMaxConnectionByProjection` returned `false`, causing `vbtd` to run a continuous `5.12 s` Bluetooth baseband page + SDP search (`100 ms` pause = **98% paging duty cycle**) for `@TjanneAR`'s absent second paired iPhone (`24:D0:DF:...`, `CycleCount 21+`) across the entire drive — starving the shared Broadcom `BCM4359` Wi-Fi/BT combo radio and broadcasting 14 `BluetoothHMI` `ObserverManager` events twice every `5.2 s`.
-  - `iap2bt` now invokes `SetProjectionConnectionState(mac, 2 /* AA */, 1, 3 /* CONNECTED */)` on `vbtd` (`/lge1`, `org.bluez.Adapter.Adapter.v2_0`) when Wireless Android Auto becomes active (immediately cancelling `vbtd`'s background auto-connect paging loop while keeping HFP phone calls active) and resets `(mac, 2, 1, 1 /* DISCONNECTED */)` when Wireless AA ends, on UI `/switch`, or when CarPlay starts (opt-out: `/run/iap2bt/aa.no_vbtd_proj`).
-- **Native MICOM Hardware Reboot After USB Install/Update (`usb-control/payload.sh` — contributed by `@GooseyTheLucy` in PR #20):**
-  - Requests native MICOM reset (`com.lge.car.micom.ihu.SetHWPeripheralReset array:byte:0,0`, matching Engineering Mode and OEM firmware updates) inside `/tmp/.hu-reboot.sh` right after `sync` and lazy USB unmount, before falling back to `systemctl --no-block reboot` and `reboot -f`.
-
-## 2026-12-23 (`v1.1.18`: Fix Google Maps & Apple Maps CarPlay Cluster/HUD `CurrentManeuverList` direction/skip bugs, delta-reroute freeze, and Left-Hand-Traffic `Gen3` 3D roundabouts (`#19`))
-
-- **CarPlay Cluster/HUD Multi-Maneuver Selection for Google Maps & Apple Maps (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed from `@rsingh1987`'s Issue #19 2023 Hyundai IONIQ 6 AU RHD `260820` `ioniqApp-bugreport.txt` & `@kelyaenn`'s PR #12 Apple Maps trace):**
-  - **Root cause:** `v1.1.11` (`PR #12`) switched primary maneuver selection from `current_maneuver_list.first()` to `current_maneuver_list.last()`. While that fixed Apple Maps' TBT "next" slot on duplicate-direction pairs (`[1, 2]` where both `#1` and `#2` were right turns followed by `#3` roundabout), it introduced two regressions captured in Issue #19:
-    1. **Google Maps showed the *next* instruction instead of the *current* one:** Google Maps on CarPlay sends `current_maneuver_list = [current_turn, next_turn_preview]` (e.g. `[1, 2]` while `40 m -> 0 m` from `#1`, `[2, 3]` while `100 m -> 10 m` from `#2`, and `[3, 4]` while `500 m` from `#3` roundabout). Selecting `.last()` skipped the immediate turn and displayed the *next* turn with the current turn's distance.
-    2. **Apple Maps showed the *wrong direction* on compound `[Right, Left]` junctions:** When Apple Maps grouped a compound two-part junction as `[4, 5]` (`#4` Right turn `979 m` ahead followed immediately by `#5` Left turn), selecting `.last()` displayed **Left (`#5`)** instead of **Right (`#4`)**.
-  - **Fix (`Route::primary_and_list_base`):** Skips any leading `ProceedToRoute` (`maneuver_type == 11`) depart stub when followed by a real maneuver (e.g. `[0, 1]` at route start), **always** selects the first active maneuver (`active[0]`) as the primary `0x4CC` / `0x115` turn (`distance_to_maneuver` countdown) and near/far hysteresis key, and advances the TBT list's "next" base (`+1`, `+2`) past grouped Apple Maps sub-steps (`maneuvers[last].distance_between.is_some()` on non-Google-Maps sources) while starting at `active[0] + 1` on Google Maps.
-- **CarPlay Delta-Encoded Reroute (`state = 5 -> 1`) Freeze Fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — `#19`):**
-  - Preserved `route.current` and `route.dist_to_maneuver` across transient `state == 5` (`Rerouting`, which already renders `0x0A` on `0x4CC`/`0x115`) so delta-encoded `0x5201` updates snapping back to `state == 1` without re-sending unchanged `current_maneuver_list` / `distance_to_maneuver` TLVs immediately resume turn-by-turn guidance instead of stalling on `0x09` ("Calculating"), while clearing stale prior-route maneuvers/lanes cleanly on fresh `state == 3` route calculations or in-place `index == 0` reroute maneuver tables.
-- **Left-Hand-Traffic (`driving_side == 1`, Australia / UK / Ireland / Japan) `Gen3` 3D Roundabout View (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — `#19`):**
-  - Disassembly of OEM `AppNavi` (`Navi::CLUSTER::Turn::CInformation::SetCaseRotary`) confirmed that `Gen3` (`0x4CC`) uses near-mode **`0x21`** (clockwise 3D roundabout view with the exit angle in `d3 = arrow`) within `<= 400 m` for Left-Hand Traffic, mirroring `0x20` for Right-Hand Traffic (while keeping `0xC0 + k` for far `> 400 m` and the `F2` TBT list). Updated `roundabout_for_profile` for both CarPlay and Android Auto on `Gen3` LHT vehicles.
-
-## 2026-12-23 (`v1.1.17`: Merge experimental CarPlay Climate Control / "CarPlay Ultra-Lite" (`PR #18` by `@kelyaenn`) + pairing/teardown crash hardening, enforce 5 GHz `HT40` in `bcmdhd` firmware (`#16`), fix post-`accept()` `:5288` `SO_RCVTIMEO`, and boost Android Auto `AudioSink` `maxUnacked`)
-
-- **Experimental CarPlay Climate Control ("CarPlay Ultra-Lite" — `vehicleStateProtocol`, contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #18, plus session-teardown crash hardening):**
-  - **100% Opt-in (`vs-on`, `dock-bottom`, `cmd-temp`, `cmd-all`; off by default):** Generates `vspi.bplist` (`vehicleStateProtocolInfo`) and static `iap2vs` from pinned LIVI `livi-cp` sources (`build/iap2-bridge/gen_vspi.sh`, GPL-3.0-or-later), reads live E-GMP / 3rd-gen climate & seat heating/ventilation state passively from SocketCAN (`0x0E038001`..`0x0E038401`, `0x496`, `0x475`, `0x414`), optionally renders the CarPlay bottom dock (`dock-bottom`), and — only when `cmd-temp` or `cmd-all` is explicitly enabled — forwards CarPlay / Siri climate changes (`driver/passenger temperature`, `AUTO`, `A/C`, `MAX A/C`, `blower 1..8`, `vents`, `SYNC`, `recirculation`, `front/rear defrost`, `seat heating/ventilation`) via stock `SetCANMicomRecv` frames (`docs/VEHICLE-STATE.md`).
-  - **PairingSession `CFRetain` & Vehicle-State Lane Teardown Hardening (`vendor/cpaac.c`):** Retained `g_pairing` via CoreUtils `CFRetain`/`CFRelease` under `g_pairing_mu` (preventing a dangling-pointer `SIGSEGV` if `libAirPlay` releases the HTTP connection's `PairingSession` at `conn+0xf8` before or across reconnects) and shut down `g_vs_tx[0..1]` sockets immediately inside `AirPlayReceiverSessionPlatformFinalize` and `cpaac_teardown_wireless_session` so stale vehicle-state lane threads exit immediately on session end.
-- **Broadcom `bcmdhd` Firmware-Level 5 GHz `HT40` (`40 MHz`) Enforcement on European Units (`templates/iap2_bridge.sh.in`, `scripts/collect_logs.sh` — diagnosed from `@TjanneAR`'s Issue #16 `v1.1.16` 2024 IONIQ 5 EU `260128` logs):**
-  - `@TjanneAR`'s `v1.1.16` logs showed that even after `wpa_supplicant` v2.5 sent `vht_enabled=0, bandwidth=20 MHz` to `nl80211` in `mode=2` SoftAP (`iap2-wpa5.log` line 323), Broadcom's `bcmdhd` (`4359b1`) firmware still auto-promoted the 5 GHz SoftAP to its internal `bw_cap 5g = 0x7` / `vhtmode = 1` ceiling (`149/80` `0xe09b`, `866.5 Mbps`), causing a `glitch=60522, txop=0` DSRC 5.8 GHz interference burst and a `WLC_E_DISASSOC_IND` drop at `126 s`.
-  - Added `apply_5g_bw_cap()` before starting `wpa_supplicant` on 5 GHz: uses `/usr/sbin/wl` (with `iap2bt wlcmd` fallback) while `wlan0` is down to set `bw_cap 5g 0x3` (`20/40 MHz`) and `vhtmode 0` (`mimo_bw_cap 1`) whenever `ht40_only_wanted` is active (or `0x7` / `vhtmode 1` when `vht80-on` is requested), locking the radio out of `5795–5815 MHz` CEN DSRC toll beacons.
-- **Android Auto `:5288` Post-`accept()` `SO_RCVTIMEO = 120 s` & `AudioSink` `maxUnacked` (`1 -> 16`) Anti-Stutter Fix (`vendor/aawireless.c` — diagnosed from `@TjanneAR`'s Issue #16 `v1.1.16` logs & `liblinux-head-unit.so` / `libreceiver-lib.so` disassembly):**
-  - **Post-`accept()` `SO_RCVTIMEO = 120 s`:** Stock `TcpServer::openSession` (`0x41653`) calls `setSocketOption(SO_RCVTIMEO=5s)` on the listening socket *before* `bind(5288)` (`lport == 0`), and Linux `accept()` inherits `sk_rcvtimeo` onto accepted `:5288` client sockets. `tune_accepted_aa_client()` now sets `SO_RCVTIMEO = 120 s` directly on every accepted `:5288` client `fd` (as well as widening pre-`bind` `lport == 0` TCP `SO_RCVTIMEO` calls).
-  - **`AudioSink` `maxUnacked` (`1 -> 16`) for Spotify / Media PCM Streaming:** Disassembly of `LinuxAudioSinkBase::init` (`0x2f406`) and `CAndroidAutoMain::init` (`0x4fb57`) showed stock Gen5W_L advertises `max_unacked = 1` on uncompressed `48 kHz 16-bit Stereo PCM` (`1.536 Mbps`, ~1 packet every `10–21 ms`), forcing stop-and-wait application ACKs over Wi-Fi so any brief RF retry stalls audio delivery and underruns `alsasink`. Interposed `_ZN9AudioSink25addSupportedConfigurationEjjj` to raise `AudioSink` `max_unacked` (`+0x20`) from `1 -> 16` (opt-out: `/run/iap2bt/aa.stock_audio_unacked`).
-
-## 2026-12-22 (`v1.1.16`: Fix `CarPlayAppFrameworkRequestUI` audio-hijack to DAB/FM radio (`ioniqApp#7`), fix Wireless Android Auto background `SO_RCVTIMEO` 5 s idle disconnects (`#16`), and fix European `5W.XXX.` 5 GHz `HT40` auto-detection)
-
-- **CarPlay Shortcut & First-Tap `RequestUI` Screen-Only `Untake` Fix (`vendor/cpaac.c` — diagnosed from `@laserranger3000`'s `ioniqApp#7` 2023 IONIQ 6 EU `260820` logs & `libCarPlayAppFramework.so` disassembly):**
-  - Disassembly of `libCarPlayAppFramework.so` (`CarPlayAppFrameworkChangeModes` at `0xe327..0xecb0` and `updateScreenMode` at `0x6fec..0x7339`) exposed two inverted ABI assumptions in `v1.1.6..v1.1.15`'s `_Z28CarPlayAppFrameworkRequestUI` promotion hook:
-    1. In `CpFrameworkModeChanges` (`0x78` bytes), **`screen` is at `+0x00..+0x2F`** (`0xe7ab: screen.borrowOrUnborrowBorrowID`) and **`main_audio` is at `+0x30..+0x5F`** (`0xe983: mainAudio.borrowOrUnborrowBorrowID`) — the two 48-byte structs were swapped.
-    2. `AirPlayTransferType` is from the Head Unit (`Accessory`)'s perspective: `1` (`"take"`) commands the Head Unit to **take** a resource away from CarPlay (`-> accessory = 2`), whereas **`2` (`"untake"`)** relinquishes the resource so CarPlay (`-> controller = 1`) owns it.
-  - Because `+0x00` and `+0x30` were swapped and `type = 1` (`Take`) was written to `+0x30`, every `CarPlayAppFrameworkRequestUI("")` call while `priv->currentModes.screen` (`+0x1f0`) was `2` (`accessory` — both on first tap after boot and whenever entering CarPlay via the OEM Home Screen shortcut or `IONIQ Tools` top-bar / `★` button before `AppProjection`'s `m_carPlayUntakeScrTimer` fired) sent `screen = 0 (n/a)` and **`mainAudio = Take (1)`**, commanding iOS to surrender `mainAudio` and triggering `ApplicationManager` to fall back to `APP_DAB` (`+69 ms` `requestAudioPlay AppId[APP_DAB][77]`).
-  - Fixed `CpFrameworkModeChanges` field order (enforced with compile-time `__builtin_offsetof` assertions), updated `ChangeModes` tracking (`type == 2 || 4` vs `1 || 3`), gated promotion on `priv->screenBorrowCount` (`+0x1e8 <= 0`, never overriding active camera/popup borrows), and changed promotion to **`mc.screen.type = 2` (`kAirPlayTransferType_Untake`)** with `mc.main_audio.type = 0` (`NotApplicable`) so entering CarPlay never interrupts or hijacks active CarPlay audio.
-- **Wireless Android Auto Background `SO_RCVTIMEO` (`5 s -> 120 s`) Idle-Disconnect Fix (`vendor/aawireless.c` — diagnosed from `@TjanneAR`'s Issue #16 2024 IONIQ 5 EU `260128` `v1.1.15` logs & `liblinux-head-unit.so` disassembly):**
-  - Disassembly of `TcpServer::setSocketOption` (`0x41056`) and `TcpTransport::readBytes` (`0x5b4c0`) in `liblinux-head-unit.so` revealed why pressing `NAV` / `HOME` or interacting with the head unit outside Android Auto dropped Wireless AA `:5288` `~5–9 s` after backgrounding (`22:04:38.9` and `22:05:41.5` `mainChannelParser : [1]` -> `reason[320] Command[1201]`): stock `TcpServer::setSocketOption` arms a **`5 s` `SO_RCVTIMEO`** (`level=SOL_SOCKET, optname=20`) on the blocking `:5288` socket, and `TcpTransport::readBytes` treats **any** negative `read()` return — including `EAGAIN`/`EWOULDBLOCK` when the phone stops streaming video/touch frames while AA is backgrounded — as a fatal TCP connection error (`0x13C CHANGE_TCP_CONNECTION_ERROR`), even though `PeriodicPingChecker` already monitors GAL link liveness via `PingRequest`!
-  - `setsockopt` interposition in `vendor/aawireless.c` now widens small (`< 30 s`) `SO_RCVTIMEO` values on `:5288` TCP sockets to **`120 s`** (opt-out: `/run/iap2bt/aa.stock_rcvtimeo`), keeping backgrounded Wireless AA sessions alive across `NAV`/`HOME`/camera/menu interactions while preserving `PeriodicPingChecker` liveness detection.
-- **European `5W.XXX.` Gen5W_L 5 GHz `HT40` Auto-Detection Fix (`templates/iap2_bridge.sh.in` — diagnosed from `@TjanneAR` `260128` & `@laserranger3000` `260820` logs):**
-  - European Gen5W_L rootfs images write `5W.XXX.S5W_L.001.001.260128` / `260820` (`5W.XXX.`) in `/etc/version.txt` rather than `.EUR.`, which caused `v1.1.15`'s `ht40_only_wanted()` check to miss EU units and keep them on `149/80` (`VHT80`, overlapping the `5795–5815 MHz` CEN DSRC 2W road-toll band).
-  - `ht40_only_wanted()` now detects European head units via `/app/bin/AppEURadio` (or `/log_data/backtrace/AppEURadio`) in addition to `.EUR.` in `/etc/version.txt`, automatically migrating cached `boot-ap.conf` to `149/40` (`HT40`, `5735–5775 MHz`).
-- **Diagnostic Log Collector DLT Signal-to-Noise Improvement (`scripts/collect_logs.sh`):**
-  - Added `PRJA` / `PRJP` / `PeriodicPing` / `TcpTransport` matching to `dlt-projection-bt-wifi.txt` and filtered out `BluetoothAppEngine` / `GetExistNowPlayingList` polling spam that could crowd out `AppProjection` transitions.
-
-## 2026-12-22 (`v1.1.15`: Clean-room Google Maps EV Routing on Android Auto, European 5 GHz `HT40` DSRC toll-band interference fix, and bundle `IONIQ Tools v2.4.4`)
-
-- **Google Maps EV Routing & Live Battery Telemetry on Android Auto (`third_party/ioniq5-mods/iap2-bridge/src/{ev.rs,main.rs}`, `vendor/aawireless.c`, `templates/iap2_bridge.sh.in`):**
-  - **Clean-room GAL `SensorSource` (`6 / 23 / 25`) interposition (`vendor/aawireless.c`):** Stock `libreceiver-lib.so` validates `SensorType` only up to `22` (`TOLL_CARD`), rejecting `SensorRequest` (`0x8001`) for `23` (`VEHICLE_ENERGY_MODEL`) and `25` (`RAW_VEHICLE_ENERGY_MODEL`). Interposed `MessageRouter::queueOutgoing` and `SensorSource::routeMessage` inside `AppProjection` (active for **both Wireless `:5288` and Wired USB Android Auto**, and automatically bypassed on non-EV `-et:0`/`16`/`24` ICE/PHEV/HEV vehicles or `no_aa_ev`) to advertise `FUEL_TYPE_ELECTRIC` (`10`), regional `EVConnectorType` plugs (`CCS2 + Type 2` EU default, `CCS1 + J1772`, `CHAdeMO`, `GB/T`, `NACS`), `FUEL_LEVEL` (`6`), `VEHICLE_ENERGY_MODEL` (`23`), and `RAW_VEHICLE_ENERGY_MODEL` (`25`) in `ServiceDiscoveryResponse` (`0x0006`) and stream `0x8003` `SensorBatch` updates directly on GAL's `MessageRouter` thread.
-  - **First-principles SI `VehicleEnergyModelData` encoder (`src/ev.rs`, `src/main.rs`):** Publishes atomic, Smack-`*` tmpfs snapshots (`/run/iap2bt/aa_ev.bin`, zero eMMC wear) from live SocketCAN telemetry (`can0` + `can1`) containing speedometer-aligned battery `%`, remaining range `km`, low-battery state, and a complete base-SI `VehicleEnergyModelData` (`VehicleEnergyInfo` with `>= 100 Wh` floor guard, E-GMP / Inster coastdown road-load polynomial, PMSM + inverter regeneration/motoring loss map, pack $I^2R$ loss curve, ambient HVAC/auxiliary draw curve, scaled 11-point DC fast-charging power curve, and integrated 50/150/350 kW DC time-to-full lookup tables).
-- **European 5 GHz `HT40` (`5735–5775 MHz`) CEN DSRC Road-Toll Interference Protection (`templates/iap2_bridge.sh.in`, `usb-control/payload.sh` — diagnosed from `@TjanneAR`'s Issue #16 2024 IONIQ 5 EU `260128` Stockholm drive logs):**
-  - Across Europe (`.EUR.` firmware), 80 MHz `VHT80` on Channel 149 (`149/80 = 5735–5815 MHz`) overlaps the `5795–5815 MHz` CEN DSRC (EN 12253, 2W EIRP) road-toll beacon band on its upper 20 MHz subchannel (Channel 161), causing `bcmdhd` `chanim_stats` spikes (`glitch=31k–60k, txop=0%`) and 3–5 s Wireless Android Auto stutters or ping-timeout drops when passing toll gantries.
-  - `.EUR.` head units now default (including automatic migration of cached `boot-ap.conf`) to **40 MHz `HT40` (`149+153 = 5735–5775 MHz`)**, maintaining high-throughput 5 GHz Wi-Fi while staying `20 MHz` clear of `5795–5815 MHz` DSRC toll beacons. Added persistent USB markers `ht40-on`/`ht40-off` and `vht80-on`/`vht80-off` for manual bandwidth override in any region.
-- **Bundled `IONIQ Tools v2.4.4` in `IONIQ-AIO-USB-*.zip`:**
-  - Fixes the CarPlay / Android Auto top-bar and `★` shortcuts switching media to DAB radio (`ioniqApp#7`, restoring `AppHomeScreen`'s screen-only `reason=41`/`42` instead of MediaGate `reason=97`/`98`).
-
-## 2026-12-22 (`v1.1.14`: Extend diagnostic log privacy redaction for D-Bus/decimal MACs & navigation routes, add persistent `AltAudio` 48 kHz PCM/Opus A/B controls, and bundle `IONIQ Tools v2.4.3`)
-
-- **Diagnostic Log Privacy Hardening (`scripts/collect_logs.sh`, `src/conf.rs` — reported & synthetic-verified by `@Adrixop95` in Issue #2):**
-  - Extended `redact_stream` (`--redact-stdin`) to sanitize BlueZ/`vbtd` D-Bus object-path MACs (`/dev_XX_XX_XX_XX_XX_XX` -> `/dev_XX_XX_XX_xx_xx_XX`), hyphenated MACs (`XX-XX-XX-XX-XX-XX`), and 6-byte decimal MAC arrays (`[d0, d1, d2, xx, xx, d5]`), and formatted `Conf::bt_mac` as colon-hex in `Debug` logs.
-  - Added comprehensive navigation PII redaction across `iap2bt.log`, `cpaac-run.log`, and DLT extracts: CarPlay/Android Auto street names (`after Some(...)`, `road Some(...)`, `road=`, `CurrentRoadName`), destinations (`destination Some(...)`, `DestinationName`), street names embedded in maneuver/lane descriptions (`hud: lane set ...`, `ManeuverDescription`, `description`), and UTF-16LE ISO-TP street payloads (`0x6E7` / `0x49B` in `MMUS WRITE Data`).
-- **Persistent `AltAudio` (`101/default` & `100/alert`) 48 kHz Audio A/B Switches (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh` — `#2`):**
-  - Over Wi-Fi, when `101/default` (`AltAudio` voice prompts, e.g. Yanosik / navigation announcements) advertises `OPUS_MONO_ALL` (`16/24/48 kHz`), iOS selects `0x10000000` (`Opus 16 kHz Mono`, 8 kHz Nyquist ceiling + `48k -> 16k -> 48k` resampling), whereas Wired CarPlay uses stock `0x8000` (`48 kHz 16-bit Stereo LPCM`).
-  - Added `cpaac.altopus48` (`OPUS_MONO_48K`, offering `48 kHz Opus + 48 kHz Stereo PCM` without the `16/24 kHz` Opus bits on output-only streams) alongside `cpaac.alertpcm` (`48 kHz Stereo PCM` only), and added persistent zero-rebuild USB marker toggles (`alertpcm-on`/`alertpcm-off`, `altopus48-on`/`altopus48-off` stored in `/rw_data/om/iap2/`).
-- **Bundled `IONIQ Tools v2.4.3` in `IONIQ-AIO-USB-*.zip`:**
-  - Includes matching diagnostic log privacy redaction in `IONIQ Tools` (`backend/collect_logs.sh`).
-
-## 2026-12-22 (`v1.1.13`: Fix Wireless/Wired Android Auto `DeviceManager` `mDeviceType` permanent wedge & duplicate RFCOMM teardown race, fix USB installer black-screen reboot hang, and bundle `IONIQ Tools v2.4.2`)
-
-- **Wireless & Wired Android Auto `DeviceManager` `mDeviceType` permanent-wedge fix & reconnect hardening (`vendor/aawireless.c`, `src/main.rs` — diagnosed from `@TjanneAR`'s Issue #16 2024 Hyundai IONIQ 5 EU `260128` + Pixel 6a Android 17 logs & `liblinux-head-unit.so` disassembly):**
-  - **Restore `DeviceManager::mDeviceType` (`WIFI=1` -> `NONE=2`) on teardown:** `liblinux-head-unit.so` (`DeviceManager::setAcquirementDeviceType` at `0x5e030`) rejects **both** Wireless AA (`:5288`, `type=1`) and physical Wired USB AA (`type=0`) unless `getDeviceType() == 2` (`DEVICE_TYPE_NONE`). When `reset_aa_dlm_and_tcp` previously cleared `DeviceListManager` before GAL's reader thread finished running `DeviceManager::disconnectDevice()` (`0x5dd21`), `disconnectDevice()` saw an empty `connectedDeviceId` and skipped `setDeviceType(2)`, leaving `mDeviceType` wedged at `1` (`DEVICE_TYPE_WIFI`) so subsequent Wireless `:5288` accepts and even physical USB cables failed until Bluetooth was unpaired. `reset_aa_dlm_and_tcp` now waits up to `2.5 s` for GAL teardown before clearing `DeviceListManager`, explicitly resets stale `mDeviceType` `WIFI(1) -> NONE(2)` (never overwriting `USB(0)`), and includes an `8 s` self-healing `:5288` post-accept watchdog.
-  - **Prevent dying-session `isAAPEstablished` carry-over:** Gated `was_established = 1` on a fresh `:5288` accept generation (or `>= 1.2 s` after WPP start) so a previous session still finishing teardown at `t + 1 ms` cannot falsely latch `was_established = 1` on the new WPP session and abort it mid-handshake.
-  - **Protect live Wireless AA `:5288` sessions from spurious duplicate RFCOMM opens (`src/main.rs`):** Re-checked `should_ignore_bg_spp` on the `250 ms` `Both`-mode silent-peer fallback branch, and added a `1.8 s` `aa.active` verification window (`should_defer_same_peer_aa_spp`, buffering any early WPP bytes) when the active Android phone opens a duplicate RFCOMM channel during projection — reconnecting immediately if `:5288` genuinely dropped while ignoring spurious duplicate opens when `:5288` remains healthy.
-- **USB Installer Reboot Black-Screen Deadlock Fix (`usb-control/payload.sh` — diagnosed from `@laserranger3000`'s `ioniqApp#8` 2023 IONIQ 6 EU `260820` `SINON 1.1.0` logs):**
-  - Calling `/sbin/reboot` (`systemctl reboot`) synchronously inside `payload.sh` terminated `ApplicationManager` (`SIGTERM` -> black screen) and then deadlocked `systemd`'s `umount.target` (`JobTimeoutSec=30min`) because `SINON` (`usbautomount`) blocks waiting for `payload.sh` to exit while holding the USB mount busy. `reboot_hu()` now detaches `/tmp/.hu-reboot.sh` (`cd /tmp`, closed FDs) and exits `payload.sh` immediately (`exit 0`), then lazy-unmounts `$usb_root`, kicks `systemctl --no-block reboot`, and guarantees hardware reset after `3 s` via `/bin/systemctl --force reboot || /sbin/reboot -f`.
-- **Apple Maps EV Routing Onboarding Documentation (`README.md` — `#17`):**
-  - Highlighted the 1-time **Forget This Car** + **Apple Maps -> Profile -> Vehicles** setup required when upgrading an already-paired iPhone from an older non-EV pairing, and clarified that iOS restricts CarPlay EV battery/routing integration (`iAP2 0xA101`) exclusively to Apple Maps (not Google Maps or Waze on iOS).
-- **Bundled `IONIQ Tools v2.4.2` in `IONIQ-AIO-USB-*.zip`:**
-  - All-in-One USB packages now include **`IONIQ Tools v2.4.2`**, fixing the CarPlay shortcut media-playback stop (`reason=97` `notify_resume` & Android Auto `appid=111`, `ioniqApp#7`), the standalone/AIO USB reboot black-screen hang (`ioniqApp#8`), and SocketCAN RX packet statistics in diagnostic reports.
-
-## 2026-12-22 (`v1.1.12`: Harden dual-mode (`Both`) CarPlay/AA protocol resolution & per-device UI icons, align Apple Maps EV SoC with speedometer, fix post-arrival cluster oscillation, and bundle `IONIQ Tools v2.4.1`)
-
-- **Apple Maps EV Routing SoC speedometer alignment & startup cache safety (`src/ev.rs`, `src/main.rs` — diagnosed from `@sjepper`'s Issue #15 2022 Kia EV6 77.4 kWh EU `260820` logs & OBD verification):**
-  - **Integer speedometer floor alignment:** E-GMP CAN (`0x2FC` / `0x0BC2FA02`) broadcasts `CR_Bms_DisplaySoc` in `0.5%` steps (e.g. `72.5%`). Hyundai/Kia instrument clusters truncate half-steps to integer `%` (`72%`), whereas sending `72,500 e3` (`72.5%`) caused iOS/Apple Maps to round half-up to `73%` (and display `73%` arrival on short `< 0.5%` routes while the speedometer showed `72%`). `status_value()` now floors live CAN Display SoC to integer `%` (`72,000 e3`) so Apple Maps matches the dashboard speedometer.
-  - **Deferred persistent `/rw_data/om/ev-soc` fallback when SocketCAN is live:** On boot, `iap2bt` now pre-seeds `Vehicle` immediately only from same-boot `/run/iap2bt/ev-soc`, deferring persistent `/rw_data/om/ev-soc` (which only flushes on `>= 5%` steps) for `3 s` inside `follow_live` if no live CAN fix arrives — preventing a `2–4.5%` stale previous-drive SoC from being pushed before `SetGreenCarInitialRequest` answers at `~350 ms`.
-  - **Outgoing `0xA101` telemetry diagnostics:** Added full `pctE3`, `wh/max_wh`, `range`, `chg`, and `conn` summary logging on every outgoing `0xA101` `VehicleStatusUpdate` and lowered CAN SoC step logging from `1.0%` to `0.5%` (`raw_soc` + `cluster_soc`).
-- **Dual-mode (`mode=Both`) protocol resolution, cache hygiene & `ConnectSPP` reconnect resilience (`src/main.rs`, `src/aa.rs` — diagnosed from `@Adrixop95`'s Issue #2 EU 2024 Hyundai Elantra `CN7_PE` multi-stop road-test logs):**
-  - **Authoritative `vbtd` attributes over `PhoneCache`:** `resolve_phone_proto` and `resolve_connected_peer_proto` now evaluate `vbtd` `Device` attributes (`VendorId` `0x004C`/`0x05AC`, `Modalias`, `UUIDs`, `EirUuid128`) **before** `PhoneCache`, and pre-seed `PhoneCache` for all paired devices on startup and device-list refresh so a stale or misclassified cache entry can never override an Apple iPhone's hardware identity across restarts.
-  - **No speculative `PhoneCache` writes on async `ConnectSPP -> Ok(0)`:** Removed premature `PhoneCache::record` when `vbtd` accepts an outbound `ConnectSPP` call (`Ok(0)` only confirms the SDP/RFCOMM lookup was queued, not that the remote phone supports that UUID), preventing an unknown-device dual-mode probe from poisoning `/rw_data/om/iap2/phones.cache` with `android` on an iPhone.
-  - **Boot/quick-stop `connect_early` & `connect_tick` retry hardening:** `connect_early` and `connect_tick` now filter to bonded, BT-connected (`Connected == true`) peers via `dial_device_projection` (supporting both CarPlay and Android Auto on the 30 s idle backstop) and retry within the 45 s early boot window when `vbtd` returns transient `Ok(7)` or the phone finishes BT ACL connection slightly after 20 s.
-- **Per-device CarPlay vs Android Auto icon in `BluetoothHMI` (`templates/iap2_bridge.sh.in`, `src/main.rs`):**
-  - Added `GET http://127.0.0.1:7099/proto?addr=<MAC>` (`ios` / `android` / `unknown`) backed by `PhoneCache`'s in-memory protocol map, and updated `bt_ui_bind` across `eco3.0`, `new2.0`, and `genesis` to use valid theme textures (`img_projection_ios_d`/`_s` and `img_projection_android_d`/`_s`) per paired device row rather than a single global `mode=both` icon.
-- **Cluster/HUD post-arrival 11-second oscillation fix (`src/hud.rs`), benign `AUDIO_GLITCH` filter (`scripts/flight_watch.sh`) & deploy `collect` guard (`usb-control/payload.sh`):**
-  - Latched arrival completion (`arrived_latched`) once `ARRIVED_HOLD` (`10 s`) blanks the cluster (`guidance ended (arrived)`), ignoring duplicate 1 Hz `state == 2` keepalives from iOS until a new active route begins.
-  - Filtered `0 below zero` stream pause/teardown re-anchors out of `flight_watch.sh`'s `AUDIO_GLITCH` trigger, and guarded standalone `collect` execution in `usb-control/payload.sh` during `deploy`/`deploy-all` so leftover `collect` markers never delay installation or reboot.
-- **Bundled `IONIQ Tools v2.4.1` in `IONIQ-AIO-USB-*.zip`:**
-  - All-in-One USB packages now include **`IONIQ Tools v2.4.1`**: full UI & backend internationalization (`English`, `Français`, `Italiano` — `@kelyaenn`), Top Status Bar / `★` CarPlay & Android Auto shortcut fix (`ioniqApp#5`), Safety Disclaimer Auto-Confirm cold-boot fix (`ioniqApp#6`), and direct AIO `deploy-all` reboot without intermediate log-collection pause.
-
-## 2026-12-22 (`v1.1.11`: Fix Apple Maps multi-index `current_maneuver_list` cluster TBT handover & bundle `IONIQ Tools v2.3.0` in AIO packages)
-
-- **Multi-index `current_maneuver_list` cluster TBT handover fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #12):**
-  - While one maneuver hands over to the next, Apple Maps sends two indices in `current_maneuver_list` (e.g. `[1, 2]` while counting down to `#2`, then `[3]`), where the **last** index is the active maneuver shown on CarPlay and counted down to. Using `current.last()` across frame building, maneuver relevance, and eviction ensures upcoming close-by maneuvers (such as a roundabout `150 m` after a right turn) appear immediately as the cluster's "next" instruction instead of being pushed to the 3rd slot.
-- **Bundled `IONIQ Tools v2.3.0` in `IONIQ-AIO-USB-*.zip`:**
-  - All-in-One USB packages now include **`IONIQ Tools v2.3.0`**, adding full **Kia (`qml_new2.0` / `new_qml`) & Genesis (`qml_genesis`)** Home Screen / Status Bar / Auto-Confirm support, event-driven **EU Speed Limit Information (`SLI`) on Ignition**, and **English default UI** (`@thewillwilson`).
-
-## 2026-12-22 (`v1.1.10`: Preserve custom `mode.conf` on in-place AIO updates & prefer fresh `iap2/payload.sh` over legacy `payload.carplay.sh`)
-
-- **Seamless combined updates from older separate installs (`scripts/make-aio.sh`, `ioniqApp/deploy/payload.sh`):**
-  - `IONIQ-AIO-USB-Install.zip` now preserves an existing car's `/rw_data/om/iap2/mode.conf` on in-place updates (defaulting new installs to `mode=both`), matching `addioCable-USB-Install.zip`.
-  - `IONIQ Tools` (`v2.2.1`) now prefers `iap2/payload.sh` over any leftover legacy `payload.carplay.sh` on unformatted USB sticks so upgrading an old manual dual-payload stick with `IONIQ-AIO-USB-Install.zip` always executes the latest `addioCable` installer.
-
-## 2026-12-22 (`v1.1.9`: Gen3 3D roundabout cluster view, All-in-One `IONIQ-AIO-USB-*.zip` packages & zero-rename coexistence with `IONIQ Tools`)
-
-- **Gen3 3D roundabout cluster view (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #11):**
-  - Within `400 m` of a right-hand-traffic roundabout on `Gen3` (`IONIQ 6`, `IONIQ 5`, `EV6`), sends `0x4CC` near mode `0x20` with the exit angle in `arrow` and `0x640` as `ff ff ff 00 ff ff ff <bar>` (matching built-in Hyundai Nav captures byte-for-byte), unlocking the native **3D roundabout view** on the cluster during CarPlay / Android Auto guidance.
-- **All-in-One (`addioCable` + `IONIQ Tools`) USB packages & `./install.sh --aio` (`scripts/make-aio.sh`, `.github/workflows/release.yml`, `install.sh`):**
-  - Added 1-command `scripts/make-aio.sh` (and automated CI publishing in `.github/workflows/release.yml`) producing ready-to-unzip **`IONIQ-AIO-USB-Install.zip`** (`CarPlay-Only` & `AndroidAuto-Only` variants), **`IONIQ-AIO-USB-Collect-Logs.zip`**, and **`IONIQ-AIO-USB-Uninstall.zip`** so non-technical users can install, update, collect logs, or factory-uninstall both suites in one single USB plug-in.
-- **Zero-rename any-order coexistence on shared USB sticks (`usb-control/payload.sh`, `scripts/make-release.sh`, `scripts/collect_logs.sh`, `install.sh`):**
-  - Staged self-contained `iap2/payload.sh` + `iap2/SHA256SUMS` and bidirectional `ioniqapp/payload.sh` handoff (`IONIQAIO_NO_CHAIN` / `IONIQAIO_FROM_IQ`), eliminating manual `payload.sh -> payload.carplay.sh` renaming and root `SHA256SUMS` collisions regardless of which zip or `./install.sh` is applied first.
-  - Added `deploy-all`, `uninstall-carplay` (used by `addioCable-USB-Uninstall.zip` so removing `addioCable` preserves `IONIQ Tools`), and `uninstall-all`, ensured all USB markers are non-empty 2-byte files for Linux 4.1 exFAT safety, and unified combined `collect` popups into a single `"addioCable + IONIQ Tools - Logs Ready"` notification.
-
-## 2026-12-22 (`v1.1.8`: Fix first-boot DHCP server startup ordering & `ap_keeper` DHCP self-healing; verify EU 2024 Hyundai Elantra `CN7_PE`)
-
-- **First-boot `dhcp_up` before `write_conf` ordering fix & DHCP watchdog (`templates/iap2_bridge.sh.in` — diagnosed & reported by `@Adrixop95` in Issue #2 on EU 2024 Hyundai Elantra facelift `CN7_PE`, `260820`):**
-  - On the very first boot after USB installation (before `/rw_data/om/iap2/boot.conf` exists, so `BR=""`), `bootrun` previously invoked `dhcp_up` before `write_conf` created `/rw_data/om/b/iap2bt.conf`, causing `iap2bt dhcpd` to exit immediately with `No such file or directory`. Without DHCPv4 answers on `wlan0`, iOS established CarPlay over IPv6 link-local (`fe80::`) and then timed out DHCPv4 every `~60.2 s` (`WLC_E_DISASSOC_IND reason 8`), briefly dropping and reconnecting the session until the second cold boot (and preventing IPv4-based Wireless Android Auto on the first boot).
-  - Moved `dhcp_up` in `bootrun` so `$CONF` (and `10.42.0.1/24` on `wlan0`) is always written before `iap2bt dhcpd` starts (and before `start_iap2bt` hands Wi-Fi credentials to the phone on first boot), and added UDP port 67 (`:0043`) watchdog self-healing in `ap_keeper` so `dhcpd` is automatically restarted if ever absent while the AP is on air.
-- **Verified European 2024 Hyundai Elantra facelift (`CN7_PE`, `5W.XXX.S5W_L.001.001.260820`, Broadcom PCIe `0x43ef` 5 GHz VHT80 ch 149):**
-  - Confirmed Wireless CarPlay, `Elantra-CarPlay` SSID auto-naming, non-EV (`-et:0`) auto-detection, `libhudshim.so` early load, and `2D` (`0x115`) cluster Turn-by-Turn guidance working on EU `CN7_PE` (`README.md`, `CHANGELOG.md` — thanks to `@Adrixop95`).
-
-## 2026-12-22 (`v1.1.7`: Universal `2D` vs `3Gen` cluster TBT auto-detection via `CANService`, i30 Sedan N / Elantra `CN7_PE` support, and Google Maps iAP2 `0x5201` resilience)
-
-- **Universal OEM `2D` vs `3Gen` cluster Turn-by-Turn auto-detection (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed from `@mysteryguy2107-svg`'s Issue #10 2024 Hyundai i30 Sedan N AU `CN7N_PE.AUS.S5W_L.001.001.260820` `addioCable-bugreport.txt` & `/navi2/Bin/AppNavi` disassembly):**
-  - Stock `AppNavi` (`createCANReceiver` at `0x1dbbc30`) launches `/Bin/CANService 1 <ecCanDBGeneration> 0 <ecoType>`, and every Linux cluster sender (`sendClusterTurnData_Linux`, `sendClusterSubInfoData_Linux`, `sendClusterTBTListInfo_Linux`, `sendClusterDestNameData_Linux`) branches on `ecCanDBGeneration <= 1` (`0` or `1` -> Classic `2D` `0x115` / `0x123` / `0x1E7` / `0x507` / `0x3CA` / TP `0x49B`, big-endian distances) vs `ecCanDBGeneration >= 2` (`2` or `3` -> `Gen3` `0x4CC` / `0x63E` / `0x640` / `0x4E8` / TP `0x6E7`, little-endian distances).
-  - Updated `hud::detect_profile` to read `CANService`'s `ecCanDBGeneration` (`argv[2]`) across all Gen5W_L models (plus immediate boot-time matching for `i30` / `Elantra` / `Avante` `VBTConfig.json` names and `-vv:74` / `-vv:92` / `-pvv:0x12` / `-pvv:0x3d` / `-pvv:0x3f` flags), fixing missing cluster TBT on `CN7_PE` / `CN7N_PE` and other non-E-GMP `2D`-cluster vehicles while keeping `IONIQ 5`, `IONIQ 6`, and `EV6` (`CANService 1 2 0 4`) strictly on `Gen3`.
-- **Google Maps CarPlay `0x5201` (`RouteGuidanceUpdate`) resilience (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`):**
-  - Added a lenient TLV fallback decoder when strict `iap2-csm` decoding rejects an optional `0x5201` parameter (such as a non-NUL-terminated multi-byte UTF-8 display string or non-standard scalar width), preserved active `current_maneuver_list` indices across partial `0x5201` updates with empty 0-byte `current_maneuver_list` TLVs, and fell back to the first queued `0x5202` maneuver (or `0x09` calculating keep-alive when distance is not yet known) when Google Maps sends `state = 1` before populating `current_maneuver_list`.
-- **Auto-disable Apple Maps EV Routing on ICE / HEV / PHEV cars & per-model SSIDs (`src/hud.rs`, `src/conf.rs`, `src/main.rs`, `templates/iap2_bridge.sh.in`):**
-  - Auto-disables `ev` (and reports `gasoline` instead of `electric` in iAP2 identification) when `AppProjection` / `AppHomeScreen` / `AppNavi` runs with non-EV `-et:0` (ICE), `-et:16` (PHEV), or `-et:24` (HEV) unless `ev=1` is explicitly pinned in `extra.conf`, preventing Apple Maps from prompting petrol/hybrid cars like the `i30 Sedan N` to set up EV charging stops.
-  - Added `i30-CarPlay` and `Elantra-CarPlay` 5 GHz AP SSID auto-naming, and documented verified Wireless Android Auto Cluster/HUD TBT on **2022 Hyundai IONIQ 5** (`#8`) and Wireless CarPlay on **2024 Hyundai i30 Sedan N (`CN7N_PE`)** (`#10`).
-
-## 2026-12-22 (`v1.1.6`: Fix CarPlay first-tap reopen rollback, BT->Wi-Fi iAP2 handover storm, and Wireless AA Cluster/HUD TBT & WPP races)
-
-- **CarPlay first-tap Home Screen reopen `rollbackTransition` fix (`vendor/cpaac.c` — diagnosed from `@sjepper`'s Issue #9 2022 Kia EV6 EU `260820` `addioCable-bugreport.txt` & `/app/bin/AppProjection` disassembly, live Gen5W_L VM verified):**
-  - When Wireless CarPlay connects while the head unit is still on the boot Safety Disclaimer (`APP_STANDBY`), `AppProjection` initializes CarPlay in `screen(accessory)` (`Borrow`, `history->screen.type == 2`). On the user's first tap on the Home Screen CarPlay icon (`CCarPlayCtrl::showWindowFG`, `reason=41`), stock `CCarPlayCtrl::handleEventModes(13)` (`0xcb0d9`) hits an OEM early-return bug on `history->screen.type == 2` and calls `CarPlayAppFrameworkRequestUI("")` without first calling `CarPlayAppFrameworkChangeModes(Screen=Take)`, causing iOS to ignore `RequestUI` and `ApplicationManager` to stall for `10 s` before aborting with `ResponseHandler::rollbackTransition [1][11][110]`.
-  - Interposed `CarPlayAppFrameworkChangeModes` and `CarPlayAppFrameworkRequestUI` in `libcpaac.so`: whenever `AppProjection` calls `RequestUI` while `priv->currentModes.screen` (`+0x1f0`) is not `controller` (`1`) and no `Screen=Take` was sent within `750 ms`, `libcpaac.so` automatically promotes the screen mode with `CarPlayAppFrameworkChangeModes(Screen=Take, pri=500, take=500, borrow=100)` first (opt-out via `/run/iap2bt/cpaac.norequi_take`).
-- **Bluetooth-to-Wi-Fi iAP2 tunnel handover closure fix (`third_party/ioniq5-mods/iap2-bridge/src/main.rs` — diagnosed from `@sjepper`'s Issue #9 `iap2bt.log`):**
-  - On `tunnel::Up::Start` (when the in-session Wi-Fi iAP2 tunnel `T1` opens and iOS disables Bluetooth iAP2 ACKs via `disableBluetooth`), unconditionally close any open Bluetooth iAP2 `session` (not just `gated` resync sessions), preventing `Vehicle::push_status` (`0xA101` 898-byte EV updates) from triggering a 38-second Bluetooth RFCOMM retransmit storm (`Normal -> Dead after 40597 ms`) on the shared Broadcom BT/Wi-Fi combo radio.
-- **Verified 2022 Kia EV6 EU (`CV_E.EUR.S5W_L.001.001.260820`, `ERIS v1.0.0`) compatibility (`README.md`, `docs/SUPPORTED.md`, `.github/workflows/release.yml` — reported & tested by `@sjepper` in Issue #9):**
-  - Confirmed Wireless CarPlay, glitch-free audio, NowPlaying + artwork, Gen3 Cluster/HUD Turn-by-Turn (`0x4CC`), and Apple Maps EV Routing on Wi-Fi-equipped Kia EV6 `260820` units.
-
-- **Wireless Android Auto Cluster/HUD Turn-by-Turn service discovery (`vendor/aawireless.c` — diagnosed from `@Neekaulth`'s Issue #8 EU IONIQ 5 `addioCable-bugreport.txt` & firmware disassembly, live Gen5W_L VM verified):**
-  - Stock Gen5W_L `/app/bin/AppProjection` registers `IMediaPlayBackStatusServiceCB` and `IPhoneStatusServiceCB` but never calls `CAndroidAutoInterface::setInstanceINavigationStatusServiceCB`, leaving `CAndroidAutoMain::mEnableNavigationStatusService` (`+0x80831`) at `0` so `CAndroidAutoMain::initOptionalServices` skipped `LinuxNavigationStatusEndpoint` and omitted `NavigationStatusService` from `ServiceDiscoveryResponse` (causing Android phones to send `callbackNaviFocusRequest(1)` without streaming `0x8003..0x8005` TBT events).
-  - Added a zero-offset PLT interposer on `_ZN16CAndroidAutoMain20initOptionalServicesEPh` (and early arming on `CAndroidAutoMain` initialization) that registers a crash-proof static `INavigationStatusServiceCB` dummy vtable via `CAndroidAutoMain::setInstanceINavigationStatusServiceCB` (opt-out via `/run/iap2bt/aa.no_tbt`), enabling `NavigationStatusService` in `ServiceDiscoveryResponse` so Google Maps / Waze stream live Turn-by-Turn guidance to `NavigationStatusCallback` -> `/run/iap2bt/aa_nav.sock` -> `iap2bt` (`hud.rs`).
-- **First-pair & early-boot Wireless Android Auto WPP connection race fixes (`third_party/ioniq5-mods/iap2-bridge/src/{aa.rs,main.rs}` — diagnosed from `@Neekaulth`'s `flight-recorder.log`):**
-  - Extended `aa::run_session`'s early-boot connect retry window on `/run/iap2bt/aa_spp.sock` from `1.5 s` (`15 x 100 ms`) to `15.0 s` (`150 x 100 ms`, cancellable immediately on session close) so phones opening inbound RFCOMM at `up ~13 s` before `AppProjection` finishes launching (`up ~16–22 s`) connect on the first attempt without `DisconnectSPP`/`ConnectSPP` churn.
-  - Resolved peer protocol via `PhoneCache` and `vbtd` device attributes (`VendorId` `0x004C`/`0x05AC`, `Modalias`, `UUIDs`, `EirUuid128`) when `0xF0` (`TAP: channel opened`) arrives ahead of D-Bus `SerialPort` registration (while preserving multi-device background-SPP isolation when a session is active), and switched the 250 ms silent-peer fallback in `Both` mode to `AndroidAuto` (since iAP2 peers transmit `FF 55` immediately on open whereas WPP peers remain silent waiting for the Head Unit's `WifiVersionRequest`).
-
-## 2026-12-22 (`v1.1.5`: Fix Gen3 cluster TBT next-maneuver distance & `< 1 km` metric approach units)
-
-- **Gen3 (`IONIQ 6`, `IONIQ 5`, `EV6`) cluster Turn-by-Turn distance fixes (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — contributed & car-verified by `@kelyaenn` in PR #7):**
-  - Fixed `0x63E` byte 1 encoding to `(u2 << 4) | t2` (next maneuver's unit in high nibble, tenths in low nibble, matching built-in Hyundai Nav DLT captures) and stopped sending `0x641` during active guidance (kept on guidance end), fixing `"15 m"` / miles misrendering on `> 1 km` next maneuvers in Apple Maps.
-  - Sent `"no distance"` (`unit = 0xF`, `0xFFFF`) instead of `"0 m"` when Google Maps omits `distance_between` on upcoming maneuvers.
-  - Switched metric distances strictly on `< 1000 m` (metres) vs. `>= 1000 m` (km) like built-in Hyundai Nav so Apple Maps approaches below `1 km` display e.g. `585 m` instead of `0.5 km` (imperial `miles`/`yards` behavior unchanged).
-
-## 2026-12-22 (`v1.1.4`: Auto-name 5 GHz AP SSID per vehicle model — IONIQ 5/6, Inster, EV6)
-
-- **Per-model 5 GHz AP SSID auto-naming (`templates/iap2_bridge.sh.in`, `build/iap2-bridge/`, `scripts/make-release.sh`, `src/conf.rs` — contributed by `@thewillwilson` in PR #6):**
-  - Auto-names the wireless AP from `VBTConfig.json` (`Default Device Name`): `IONIQ5-CarPlay` (`IONIQ 5`), `IONIQ6-CarPlay` (`IONIQ 6`), `Inster-CarPlay` (`Inster`), `EV6-CarPlay` (`EV6`), and `Hyundai-CarPlay` generic fallback, migrating cached `boot.conf` / `boot-ap.conf` across updates while ignoring LG's early-boot `"Soul"` placeholder.
-
-## 2026-12-22 (`v1.1.3`: 1-step privacy-redacted USB log collector, `addioCable-USB-Collect-Logs.zip`, and GitHub Issue templates)
-
-- **1-step privacy-safe USB log collector (`scripts/collect_logs.sh`, `usb-control/payload.sh`, `install.sh --collect`, `scripts/make-release.sh`):**
-  - Added `addioCable-USB-Collect-Logs.zip` (~17 KB ready-to-unzip package on Releases), `./install.sh --collect`, and case-insensitive `.txt` marker handling (`collect.txt`, `logs.txt`, `mode-*.txt`, `disable-ap.txt`, `enable-ap.txt`, `reboot.txt`) so Windows users with hidden `.txt` extensions never hit a silent no-op.
-  - Produces a single self-contained, Notepad-readable `addioCable-bugreport.txt` (plus `addioCable-logs.tar.gz` and `LOGS-READY.txt`) at the top of the USB stick and triggers a native on-screen `"addioCable - Logs Ready"` popup via `NotificationManager` (`NotifySystemPopupRequest`) once synced (no reboot, no interruption to CarPlay / Android Auto).
-  - Automatically scrubs literal Wi-Fi PSKs (`ap.psk`, `aa.env`, `wpa5.conf`), VINs, dialled/caller phone numbers, and middle MAC address bytes (`AA:BB:CC:xx:xx:FF`, preserving vendor OUI + last byte for multi-phone correlation), while capturing `SINON`/`ERIS` + Smack state, `/etc/version.txt`, process cmdlines/maps (`AppProjection`, `CANService`, `micommanager_userspace`), Android Auto `:5288` / `wpa5` / `dhcp` logs, SocketCAN EV status, and decoded `dlt-convert` projection & cluster TBT extracts.
-- **GitHub Issue forms & reporting guide (`.github/ISSUE_TEMPLATE/{config,bug_report,new_car_or_tbt}.yml`, `docs/REPORTING-ISSUES.md`, `README.md`):**
-  - Added structured GitHub Issue forms for bug reports and new Hyundai/Kia model / cluster Turn-by-Turn support, plus step-by-step instructions in `docs/REPORTING-ISSUES.md`.
-
-## 2026-12-21 (`v1.1.2`: Fix continuous 5 Hz `can1` AC/DC EV charging & unplug detection + DC fast-charge bit offset)
-
-- **Physical E-GMP / Inster EV charging & unplug tracking (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — diagnosed from `@Kelyaenn`'s 60 s real-car IONIQ 6 AC-charging capture vs. driving capture and OEM `AppHomeScreen` / `TmsVcrmApp`):**
-  - Track continuous 5 Hz `can1` charging state from `0x0C83_2001` (`BMS_01_200MS` `data[4] & 0x04`) and `0x0EC3_B501` (`OBC_01_200MS` `data[3] & 0x20`) alongside `0x0EC3_B502` (`OBC_AcPwrDis` `0.1 kW` AC charging power on `can0` + `can1`), so mid-session plug-in and unplugging self-update within `200 ms` without relying on non-periodic `0x0C83_2501` event frames (and guarding against early-boot `0x0C83_2501` zero-bounces).
-  - Fixed `0x0942_5A02` / `0x25C` DC fast-charge bit offset from `(data[0] >> 2) & 0x03` (`EV_EvseFltAlrmSta`) to `(data[0] >> 4) & 0x03` (`EV_FstChrgSta`, verified live in `gen5w-vm`), added BMS-charging + OBC-idle DC connector inference (`Combo2` / `Combo1`), and added Classic `2D` (`Inster`) 11-bit `0x5AE` (`CF_Bms_ChgSts`, `data[1] bit 5`) charging detection.
-  - Documented Apple Maps' `Vehicles` card UI behavior (`Maps.app` `VehicleBatteryView` displays `%` and `Last connected` only, while `Navigation.framework`'s `MNEVChargingStateMonitor` and Siri `Intents` consume `is_charging` (`25`) and `active_connector` (`28`) during active EV charging-stop navigation and voice queries).
-
-## 2026-12-21 (`v1.1.1`: Fix Apple Maps EV Routing `0x1D01` multi-plug rejection, 10 s `0xA101` heartbeat, and 29-bit CAN-FD telemetry on `can0` + `can1`)
-
-- **iAP2 `0x1D01` / `0xA101` wire-encoding & 10 s keepalive fixes (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs` — diagnosed from `@Kelyaenn`'s IONIQ 6 `iap2bt.log`, `ev_soc=80` A/B test, and screenshots):**
-  - Fixed iOS rejecting `VehicleInformationComponent` (`0x0014`) with `0x1D03 IdentificationRejected` (`40 40 00 0A 1D 03 00 04 00 14`), which had triggered LIVI's `exclude` fallback and caused Apple Maps to display `« (null) »` and `"EV routing not available"`. Upstream `iap2-csm` encoded `supported_charging_connectors` (`11`) and `engine_types` (`2`) as a single concatenated `[list enum]` TLV (`00 06 00 0B 01 04`) instead of repeated 1-byte `[rep enum]` TLVs (`00 05 00 0B 01` + `00 05 00 0B 04`); `EvChannel` (`fix_identification`) now rewrites `0x1D01` on the wire into repeated 1-byte enum TLVs and enables flag `15` (`range_warning_electric`) in `VehicleStatusComponent` (`0x0015`).
-  - Fixed `0xA101 VehicleStatusUpdate` (`with_models_for`) to mirror parameter `6` (`range_warning`) into parameter `15` (`range_warning_electric`), sort all parameters strictly in ascending iAP2 parameter-ID order (`3, 4, 6, 11, 15, 21, 22, 23, 24, 25, 26, 27, 28, 30`), and re-send the latest `0xA101` update every `10 s` while iOS is subscribed (`0xA100`..`0xA102`).
-- **Physical Gen5W_L 29-bit CAN-FD sub-frame decoding, dual-bus `can0`+`can1` listener, `SetGreenCarInitialRequest`, and `"Soul"` boot-race fix (`third_party/ioniq5-mods/iap2-bridge/src/{ev.rs,conf.rs,main.rs}` — verified from `@Kelyaenn`'s 60 s raw IONIQ 6 SocketCAN capture and OEM `/app/bin/AppHomeScreen` / `/app/bin/TmsVcrmApp`):**
-  - On physical `CAN_TYPE=4` CAN-FD head units (`IONIQ 6`, `IONIQ 5`, `EV6`, `Inster`), `micom` delivers EV signals as 8-byte extended 29-bit (`CAN_EFF_FLAG`) sub-frames rather than 11-bit SFF frames. Matched OEM `AppHomeScreen::Initialize_raw_socket` filter masks (`0x1FFF_FFFF` for 29-bit sub-frames, `0x0000_07FF` for 11-bit) and decoded `0x0BC2_FA02` (`0x2FC` display SoC, 0.5% steps), `0x0C83_2001` (5 Hz periodic `can1` `BMS_01_200MS` 0.5% SoC fallback before `0x0BC2_FA02` arrives), `0x0AC2_B502` (`0x2B7` 11-bit VCU DTE), `0x0882_2501` (`0x226` 10-bit Cluster DTE + automatic `CLU_TripUnitSta` km/miles unit detection), `0x0AC2_B501` (`0x2B6` low-SoC alert), `0x0C83_2501` (`0x326` AC/charge status), and `0x0942_5A02` (`0x25C` DC fast-charge status). Excluded `0x410` (12 V auxiliary battery `ICU_BS2SoC`).
-  - Changed `ev_can_iface` default to `"any"` (`can_ifindex = 0`, listening across both `can0` and `can1`) and called system D-Bus `com.lge.car.micom /Can com.lge.car.micom.can.SetGreenCarInitialRequest([1])` on socket bind so parked cars at constant SoC receive an immediate EV snapshot without waiting for a 0.5% SoC tick.
-  - Withheld initial `0xA101` pushes until a real or cached SoC exists (never sending a bogus `0%` on connect), and ignored LG's early-boot `"Soul"` placeholder in `/app/data/vbt/VBTConfig.json` (`infer_name_from_ssid` fallback + live refresh on BT/tunnel session start).
-
-## 2026-12-21 (`v1.1.0`: Live SocketCAN Apple Maps EV Routing)
-
-- **Zero-flash-wear live SocketCAN Apple Maps EV Routing (`third_party/ioniq5-mods/iap2-bridge/src/{ev.rs,conf.rs,main.rs}` — host & live Gen5W_L VM verified under enforcing Smack):**
-  - Replaced the legacy DLT-file scraper (`ev_soc_file`, which stayed empty when `dlt_keeper` was disabled by default to prevent eMMC wear) with a direct non-blocking Linux `AF_CAN` (`CAN_RAW` + `CAN_RAW_FD_FRAMES` + kernel `rx_sff` `CAN_RAW_FILTER` `0xC000_07FF`) listener on `can0`.
-  - Decoded exact OEM `AppHomeScreen` EV signals for both **E-GMP `Gen3`** (`0x2FC` BMS 0.5% SoC, `0x2B7` 11-bit VCU DTE km with `hud_units=imperial` miles->km support, `0x2B6` low-SoC alert, `0x326` AC/charge state, `0x25C` DC fast-charge state) and **Hyundai Inster `Classic2D`** (`0x55D` BMS 0.5% SoC, `0x56A` 10-bit VCU DTE km + DC fast-charge flag), streaming `0xA101 VehicleStatusUpdate` (`batteryWh`, `batteryPercentE3`, `range`, `rangeMaxElectric`, `rangeWarning`, `is_charging`, `activeConnector`, plus field `26` charging curve & field `27` consumption model) over both Bluetooth and the in-session Wi-Fi iAP2 tunnel.
-  - Added auto-profile defaults (`77.4 kWh` / `Combo2:235000,Mennekes:10900` on E-GMP `Gen3`; `49.0 kWh` / `Combo2:85000,Mennekes:10900` on Inster `2D`), dynamic `charging_model_json` axis scaling for custom battery packs (`ev_battery_kwh`) and regional connectors (`ev_plugs`, e.g. North America `Combo1:235000,J1772:10900`), tmpfs `/run/iap2bt/ev-soc` live caching, and eMMC-safe `>= 5%` persistence.
-
-## 2026-12-21 (`v1.0.2`: Fix Gen3 IONIQ 6/5/EV6 cluster/HUD TBT misdetected as Inster `2d`)
-
-- **Cluster/HUD TBT profile auto-detection fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs` — diagnosed by `@Kelyaenn` with logs, reported by `@GooseyTheLucy` and `@Kelyaenn`):**
-  - Fixed a regression introduced by the late first-guidance `/proc` profile re-check (`864426b`) where `CANService` trailing argument `"4"` (`CAN_TYPE=4` = CAN-FD, shared by E-GMP `Gen3` vehicles and Inster alike) caused `hud.rs` to switch `IONIQ 6` / `IONIQ 5` / `EV6` from `Profile::Gen3` (`0x4CC` / `0x4E8` / `0x6E7`) to `Profile::Classic2D` (`0x115` / `0x49B`), resulting in no Turn-by-Turn on the cluster or HUD.
-  - Removed the bogus `CANService ... 4` check, matched E-GMP `VBTConfig.json` vehicle names (`IONIQ`, `EV6`, `EV9`, `GV60`) explicitly to `Profile::Gen3` without arming `profile_auto_fallback`, preserved `car_name` across late re-checks, and kept `Profile::Classic2D` strictly for `Inster`/`Casper` names or `-vv:85` / `-pvv:0x55` vehicle-variant flags.
-
-## 2026-12-21 (Multi-device projection switching, 5 GHz VHT80 & 60 FPS Wireless Android Auto, popup `<b>` fix, Linux host build)
-
-- **Multi-device wireless projection switching (`src/main.rs`, `src/aa.rs`, `src/vbtd.rs`, `vendor/aawireless.c`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in` — reported by `@GooseyTheLucy`, live Gen5W_L VM verified under enforcing Smack):**
-  - Fixed kernel Smack blocking `BluetoothHMI` (`App::bluetooth`) -> `iap2bt` (`_`) loopback requests by setting `SMACK64IPIN="*"` / `SMACK64IPOUT="@"` and `Access-Control-Allow-Origin: *` on `127.0.0.1:7099` (started immediately at `iap2bt` boot) and running `bt_ui_bind` + `popup_bind` in both `boot` and `on)`.
-  - Added Smack-`*` session teardown control sockets `/run/iap2bt/aa_ctrl.sock` (`requestByeByeMessage(DEVICE_SWITCH)` + `:5288` socket shutdown + `closeTcpConnection(1)` + `clearWifiConnectionInfo`) and `/run/iap2bt/cp_ctrl.sock` (closing wireless `:7000` AirPlay RTSP sockets while leaving wired USB CarPlay untouched) so switching cleanly hands over between `CarPlay <-> Android Auto`, `CarPlay <-> CarPlay`, and `Android Auto <-> Android Auto`.
-  - Added `BtReconnectWatch::set_preferred` (30 s switch lock), automatic `com.lge.bluetooth.device.Connect` when tapping a paired phone whose Bluetooth ACL/HFP is disconnected, instant iOS/Android classification from `vbtd` attributes (`UUIDs`, `EirUuid128`, `Modalias`, Apple `VendorId` `0x004C`/`0x05AC`), 6 s explicit `ConnectSPP` D-Bus timeout, and same-turn alternate-protocol fallback in `both` mode.
-  - Hardened `bt_ui_bind` across `eco3.0`, `new2.0`, and `genesis` (`z: 2`, `preIMG_btn_bt_popup_138` on `genesis`, `switching` highlight feedback) and added `textFormat: Text.StyledText` to `SystemPopup` `typeB.qml` so OEM wireless strings render bold **`an approved USB cable`** instead of raw `<b>` tags.
-- **High-throughput 60 FPS Wireless Android Auto & fast startup (`vendor/aawireless.c`, `templates/iap2_bridge.sh.in`, `src/conf.rs`, `src/main.rs`):**
-  - Unlocked Linux's 6 MB `tcp_rmem` autotuner on `:5288` by interposing `liblinux-head-unit.so`'s hardcoded 16 KB `SO_RCVBUF` lock, applied `TCP_NODELAY`, `TCP_QUICKACK`, `SO_PRIORITY=5` (802.11e WMM `AC_VI` video queue), and `IP_TOS=0x88` on both listener and accepted `:5288` sockets, and raised kernel `rmem_max`/`wmem_max` to 4 MB.
-  - Interposed `LinuxVideoSinkBase::addSupportedConfigurations` in `libAAPMediaFramework.so` to raise `max_unacked` from `3` to `8` frames so 60 FPS H.264 streaming no longer stalls on Wi-Fi `MediaAck` RTT.
-  - Enabled 5 GHz 802.11ac 80 MHz (`VHT80` / `HT40`, 433 Mbps PHY) on `wpa_supplicant` `mode=2` AP via `p2p_go_ht40=1` + `p2p_go_vht=1` (opt-out `no_vht`), expanded 5 GHz regulatory fallback across `DK GB US AU`, enabled `wl chanim_mode 0` by default (opt-out `chanim_on`), enabled `connect_after_bt=1` (1 s car-initiated `ConnectSPP`) by default, and pre-staged `aa.env` from cached `boot-ap.conf`.
-- **Linux host build support (`build/iap2-bridge/build_iap2bt.sh`, `build/iap2-bridge/build_cpaac_zig.sh`, `.gitignore` — contributed by `@GooseyTheLucy` in PR #5).**
-
-## 2026-12-21 (Wireless Android Auto & Dual-Mode `carplay` / `aa` / `both` support — VM-verified)
-
-- **USB setup selector & offline mode switching (`install.sh`, `usb-control/payload.sh`, `templates/iap2_bridge.sh.in`):**
-  - `./install.sh` now supports interactive mode selection (`1) Apple CarPlay only`, `2) Android Auto only`, `3) Both Apple CarPlay & Android Auto [default]`) as well as CLI flags (`--carplay`, `--aa` / `--android-auto`, `--both`, `--mode <carplay|aa|both>`), arming a stick-root `mode-<choice>` marker so `SHA256SUMS` remains untouched.
-  - `usb-control/payload.sh` applies `mode-carplay` / `mode-aa` / `mode-both` during `deploy` or as standalone rebooting toggles, writing `/rw_data/om/iap2/mode.conf`, and collects `mode.conf`, `phones.cache`, and redacted AA runtime state in `diag/system.txt`.
-  - `templates/iap2_bridge.sh.in` stages `/run/iap2bt/mode` before `AppProjection` starts, writes `/run/iap2bt/aa.env` on AP bring-up and channel changes, syncs `mode=` into `iap2bt.conf`, selects the matching OEM BluetoothHMI switcher icon (`img_projection_ios_*`, `img_projection_android_*`, or `img_projection_nor`/`_sel`), and skips `libhudshim.so` in `aa`-only mode.
-  - Clean-room, zero-`ptrace`, single-daemon architecture: in-process `AppProjection` Qt meta-object warmup + native `liblinux-head-unit.so` 5 GHz WPP channel injection (`vendor/aawireless.c`, tracked by `scripts/make-release.sh`) paired with `iap2bt`'s dual-protocol RFCOMM router and per-MAC phone family cache.
-  - **Verification:** Wireless CarPlay remains car-verified on Hyundai IONIQ 6 & Inster (`260128`/`260820`); Wireless Android Auto and dual-mode are host-tested and live Gen5W_L QEMU VM verified (**not yet verified on a physical car**).
-
-## 2026-12-21 (Hyundai Inster: TBT list card above 400 m)
-
-- **2D TBT list (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported by `@Keevy`):** above 400 m the Inster
-  cluster swaps the junction arrow for its upcoming-turns list card. The `2d` profile never sent that list, so the
-  cluster showed its animated "loading" bars until the turn was within 400 m. `Profile::Classic2D` now sends the 2D
-  TBT list the way the Inster's own `AppNavi` does (`sendClusterTBTListInfo_Linux` / `sendClusterTBTListTPInfo_Linux`,
-  layout as road-tested in `cohaolain/ndg`): `0x507` + `0x3CA` (item 1 = the current maneuver's distance, items 2/3 =
-  the next maneuvers when the phone gives their distance) and the `F2` names (far icons + road) on TP `0x49B`, blanked
-  first with `F2 00 00`. Rerouting sends the empty list (all `FF`); guidance end clears `0x507`/`0x3CA` and the names.
-  `Profile::Gen3` (IONIQ 5/6) is unchanged. Unit-tested; **not yet verified on the car**.
-
-## 2026-12-20 (Hyundai Inster `Classic2D` far-mode & roundabout TBT fix, stale-bundle guard, PSK redaction)
-
-- **Hyundai Inster (`Profile::Classic2D`) cluster TBT fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `hudshim/hudshim.c` — reported with drive log by `@Keevy`, cross-checked against `cohaolain/ndg` 2D `AppNavi` RE):**
-  - Fixed `0x115` (`HU_CLU_PE_02`) far-mode (`> 400 m`) encoding to match OEM Inster `AppNavi` (`sendClusterTurnData_Linux`): `TBT_Direction = 0xFF`, `byte 6 = 0x0F` (`< 1000 m`) or `0x1F` (`>= 1000 m`), and `byte 7 = 0xF0 | tenths` (`TBT_BarLevel = 0xF` off), plus `bar_lvl << 4` in near mode and `0xFF` in `0x123` (`HU_CLU_PE_07`) byte 6 (`BAR_NOLANE`). Previously, far-mode maneuvers sent `TBT_Direction != 0xFF` with `byte 6 = 0x00 / 0x10` and `TBT_BarLevel = 0`, causing the 2D cluster to reject the maneuver card past 400 m.
-  - Added 2D-specific maneuver opcodes in `look_for_profile(..., Profile::Classic2D)` while keeping `Profile::Gen3` (IONIQ 5/6) unchanged: near roundabouts use OEM 2D `0x21` (LHT clockwise) / `0x20` (RHT anticlockwise), highway forks and off-ramps use 2D `0xAD`/`0xAE` (far) and `0x19` + `0x0C`/`0x24` (near), LHT U-turns use `0x48` (far) + `0x1F`/`0x0C` (near), and empty 2D destination TP (`0x49B`) uses 4-byte `F4 00 00 00`.
-  - Added `-pvv:0x55` detection and lazy first-guidance `/proc` re-check when `hud_profile=auto` started before `AppNavi`, and added 2D list CAN IDs `0x507`/`0x3CA` to `libhudshim.so`.
-- **Release packaging guard & log privacy (`scripts/make-release.sh`, `third_party/ioniq5-mods/iap2-bridge/src/conf.rs`):**
-  - `scripts/make-release.sh` now fails closed with rebuild instructions whenever `build/iap2-bridge/bundle/` is older than Rust/C/template sources or missing `libcpaac.so` / `libhudshim.so` when unit build inputs are present, preventing `git pull && ./scripts/make-release.sh` from silently re-packaging stale binaries.
-  - Redacted `passphrase` in `Conf`'s `Debug` implementation so `iap2bt.log` never logs the car's Wi-Fi AP PSK in cleartext.
-
-## 2026-12-19 (Cluster/HUD distances in yards/miles, tested on IONIQ 5)
-
-- **Imperial cluster/HUD TBT distances (`src/hud.rs`, `src/conf.rs`, `src/main.rs` — contributed and car-verified on IONIQ 5 by `@thewillwilson`):**
-  - Decoded the Gen3 cluster distance-unit encoding from factory-navigation captures on an IONIQ 5 (`260128`): unit nibble `0` = metres, `1` = km (whole + tenths), `2` = miles (whole + tenths), `4` = yards (the value is yards); `0x4E8` byte 6 is `0x60` metric / `0x50` imperial.
-  - `hud.rs` now encodes `0x4CC`, `0x63E`, `0x641` and `0x4E8` distances in the unit the phone reports (`distance_to_maneuver_units` / `distance_remaining_units`, iAP2/LIVI `NavigationDistanceUnit`), with a magnitude fallback (yards below ~0.2 mi) when the phone sends none, instead of hardcoding metric. Metric output is unchanged.
-  - Added `hud_units` (`auto` default: follow the phone; `metric`; `imperial`) in `src/conf.rs`; e.g. `hud_units=imperial` in `iap2_extra.conf` forces yards/miles.
-  - Known limit: the compact near-maneuver `0x4CC` form has no unit field and stays in metres.
-  - Added unit tests pinning the encoding to the captured IONIQ 5 frames (`enc()` / `sub_for()`).
-
-## 2026-12-19 (Zero-restart early `libhudshim.so` filter, `>= 1 km` cluster/HUD TBT distances, and session stability)
-
-- **Zero-restart early `libhudshim.so` cluster TBT filter (`om-hudshim-early.service`, default-on — car-verified by `@Kelyaenn`):**
-  - Diagnosed and car-verified on IONIQ 6 (`260128`) by **`@Kelyaenn`** (Kelyan Pegeot Selme): while CarPlay guides, built-in `AppNavi` keeps writing `0x4CC 08 00 00 <heading>` (compass on heading changes / roundabouts) as well as passive junction-assist `0x640` countdowns and TP `0x680`/`0x681` lane splits through `micommanager_userspace` -> `/dev/ttyS1`, overriding CarPlay's TBT card and road names.
-  - Added `build/iap2-bridge/out/om-hudshim-early.service` (`DefaultDependencies=no`, `After=rw_data.mount`, `Before=dbus-com.lge.car.micom.service`, ordering-only with no `Requires=`) and `hudshimearly` / `hudshimwait` in `templates/iap2_bridge.sh.in`: bind-mounts `libhudshim.so` over `/usr/lib/libdlt.so.2.17.0` before `micommanager_userspace` starts (~4.7 s), removes the bind as soon as `micommanager_userspace` maps it (~5.7 s) with **zero service restarts**, supports both `260128` and `260820` `libdlt.so.2.17.0` hashes, and falls back to stock after 2 incomplete boots (`hudshim.trial`).
-  - Enabled by default on wireless CarPlay boots (`hudshim-off` / `nohudshim` / `iap2_nohudshim` to disable; `hudshim-on` to re-enable; skipped automatically when `autostart` is off or `wiredboot` is active).
-- **Cluster & HUD `>= 1000 m` (`km`) TBT distance fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported with drive traces by `@Kelyaenn`):**
-  - Fixed `0x4CC` far-maneuver `km` byte 6 from `0x01` to `0xF1` (`(TBT_BarLevel=0xF << 4) | TBT_Scale=1`), matching OEM `AppNavi` (`sendClusterTurnData_3GEN_Linux`) so the cluster renders distances `>= 1.0 km` instead of leaving the distance field blank until `< 1000 m`.
-  - Fixed `0x63E` (and companion `0x641` unit nibbles) to encode `>= 1000 m` entries as `(tenths << 4) | 0x01` + whole `km` LE and `0xF` / `0xFFFF` for absent following turns (`sendClusterTBTListInfo_Linux`).
-- **Mid-drive `AppProjection` crash fix, readiness-gated `ConnectSPP`, zombie RFCOMM cleanup & flight recorder (`src/nowplaying.rs`, `src/main.rs`, `scripts/flight_watch.sh`, `scripts/flight_collect.sh`):**
-  - Deduplicated 2-3 Hz `elapsed_ms`-only `0x5001` ticks in `nowplaying.rs` so `0x55FB` is only injected on real metadata/playback/app changes, preventing an OEM `AppProjection` `QString` race (`SIGABRT` double-free) on long drives.
-  - Gated `ConnectSPP` on `receiver_ready` (`cpaac.pk` + `127.0.0.1:7000` listening) so iAP2 never starts before `AppProjection` finishes booting or while `AppManager` restarts `AppProjection` for reverse cameras; added `wlan0` MAC `device_id` fallback.
-  - Added D-Bus `DisconnectSPP(uuid)` cleanup whenever a stale `SerialPort` remains open, `ConnectSPP` returns `Ok(6)` (`ALREADY_CONNECTED`), or BT bring-up fails before `CarPlayStartSession`.
-  - Added optional low-wear `flight-box` / `flight-off` USB flight recorder (`flight_watch.sh` + `flight_collect.sh`) and 3-boot log history rotation (`/rw_data/om/history/prev-1..3`).
-
-## 2026-12-12 (Hotfix: disable `libhudshim.so` by default)
-
-- **Boot hotfix (`templates/iap2_bridge.sh.in`):**
-  - Made `hudshim_up()` opt-in (`hudshim_on` / `iap2_hudshim_on`) instead of running by default.
-  - On real units (reported on Hyundai Inster), restarting `dbus-com.lge.car.micom.service` during `bootrun` cascades systemd `Requires=` stops to `ApplicationLauncher.service`, `AudioManager.service`, `carplay_mdnsd.service`, and `usb-automount.service`, causing white UI flashes on boot and stopping `mdnsd` (breaking CarPlay).
-  - Kept the long-route `hud.rs` maneuver-cache fix active by default; `libhudshim.so` will be re-enabled only after moving it to a zero-restart early-boot bind before `micommanager` starts.
-
-## 2026-12-11 (Cluster TBT stability: `libhudshim.so` + long-route fix)
-
-- **Built-in `AppNavi` compass filter (`libhudshim.so`, VM-verified — pending real-car test):**
-  - Cross-compiled `third_party/ioniq5-mods/iap2-bridge/hudshim/hudshim.c` (`build/iap2-bridge/build_hudshim_zig.sh`, glibc 2.25) with both **3Gen** (`0x4CC/0x4E8/0x63E/0x640/0x641/0x642`, TP `0x6E7/0x680/0x681`) and **2D/Inster** (`0x115/0x123/0x1E7/0x1E8`, TP `0x49B/0x4E1/0x4CF`) nav IDs, tmpfs logging (`/run/iap2bt/hud-shim.log`, 256 KB cap), and `/run/iap2bt/hudshim.off` runtime kill switch.
-  - Integrated into `make_bundle.sh`, `gen_iap2_bridge.py`, `templates/iap2_bridge.sh.in` (`hudshim_up()`/`hudshim_down()`, brief bind-mount over `/usr/lib/libdlt.so.2.17.0` during `dbus-com.lge.car.micom.service` restart then immediately unmounted, opt-out via `iap2_nohudshim`/`nohudshim`), `make-release.sh`, and `usb-control/payload.sh`.
-  - **Live Gen5W_L VM verified:** 0 Smack denials; `0x4CC` and `0x115` dropped while `/run/om_hud_own` is active while non-nav `0x4AE` passes through; instant restore when `/run/om_hud_own` is removed.
-- **Long-route TBT fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`):**
-  - Fixed an upstream bug where `maneuvers` and `lanes` were capped at 60 entries using `pop_first()`: on long trips (> 60 maneuvers, e.g. 160+ km), incoming higher-indexed `0x5202` maneuvers evicted the active early maneuvers (`#0..#N`), causing `frames()` to return `None` and freezing the cluster at the start of the route.
-  - Raised the cap to 2048 with current-index-safe eviction (never evicting the active maneuver), cleared stale maneuver/lane tables on route end (`state == 0` / `end()`), and skipped redundant `render()` passes on out-of-window `0x5202`/`0x5204` updates.
-
-## 2026-12-10 / 2026-12-11 (Hyundai Inster / 2D Classic cluster TBT & AP SSID — car-verified)
-
-- **Multi-cluster TBT profile (`src/hud.rs`, `src/conf.rs`, `src/main.rs`):**
-  - Added `hud_profile` (`auto` default, or explicit `2d` / `3gen`) with automatic detection of 2D/Classic clusters (Hyundai Inster: `VBTConfig.json` name, `CANService ... 4`, or `-vv:85`) vs 3rd-gen E-GMP clusters (IONIQ 5/6, EV6).
-  - Implemented the road-verified 2D/Inster CAN layout (informed by `cohaolain/ndg`): `0x115` (`HU_CLU_PE_02`, big-endian distances), `0x123` (`HU_CLU_PE_07`, approach bar with `FF FF FF` no-lane-distance idle), `0x1E7` (`HU_CLU_PE_13`, big-endian destination/ETA), and ISO-TP `0x49B` (UTF-16LE street/destination text), never touching `0x4E8` on 2D units.
-  - **Car-verified on Hyundai Inster** (2026-12-11): wireless CarPlay, NowPlaying, cluster TBT, and `Inster-CarPlay` AP all working.
-- **Per-model AP SSID (`templates/iap2_bridge.sh.in`) & build fix (`build/iap2-bridge/make_bundle.sh`):**
-  - Auto-selects `Inster-CarPlay` (and migrates cached `boot.conf` / `boot-ap.conf`) when `VBTConfig.json` reports an Inster head unit, while keeping `IONIQ6-CarPlay` unchanged on IONIQ 6.
-  - Fixed `make_bundle.sh` to automatically rebuild `iap2bt` whenever Rust sources are newer than the cached release binary.
-
-## 2026-12-09 (NowPlaying + Artwork bridge — car-verified)
-
-- **Preflight & Wi-Fi probe (`scripts/preflight.sh`, `scripts/probe-wifi.sh`, `usb-control/payload.sh`):**
-  - Fixed `preflight.sh` falsely rejecting supported Gen5W_L units without `owner-access.service` loaded: Gen5W_L's Broadcom Wi-Fi chip (`14e4:43ef`) is PCIe (`class 0x028000`) and `bcmdhd` is blacklisted from autoload until `iap2_bridge.sh`'s `load_wifi()` loads it. `preflight.sh` now checks `wlan0`, Broadcom PCIe (`0x14e4:0x0280*`), and Broadcom SDIO (`0x02d0`).
-  - Added read-only `scripts/probe-wifi.sh` (and USB marker `probe-wifi`) to inspect all network/PCIe/SDIO/USB/driver state into `WIFI-PROBE.log`.
-- **Wireless NowPlaying & Album Artwork (`iap2bt` + `vendor/cpaac.c` + `templates/iap2_bridge.sh.in`):**
-  - Added `third_party/ioniq5-mods/iap2-bridge/src/nowplaying.rs` to decode iAP2 `NowPlayingUpdate` (`0x5001`) and album artwork (`art_rx`) into OEM `libiAP2AppFramework-2.0.so` `/tmp/iAp2Socket` transactions (`0x55FB` NowPlayingUpdate + `0x5687` FileTransferUpdate artwork) over `/run/iap2bt/cpnp.down`.
-  - Added a transparent `/tmp/iAp2Socket` `socketpair` proxy in `vendor/cpaac.c` that preserves stock wired `iAP2Service-2.0` traffic, captures `AppProjection`'s `app_handle` from `0x2AFD`, and injects wireless NowPlaying/Artwork frames with the live `app_handle`.
-  - Updated `templates/iap2_bridge.sh.in` to create `/run/iap2bt/cpnp.down` (`chsmack -a '*'`, opt-out via `iap2_nonp`) and ensure `/app/data/AppProjection/CP-AlbumArt` exists with `App::projection` Smack label.
-  - Verified end-to-end in the live Gen5W_L `260128` QEMU VM (`setNowplayingInfo`, cluster CAN-TP, `/app/data/AppProjection/CP-AlbumArt/artwork_0.jpg`, **0 Smack denials**) and **car-verified** on 2026-12-09.
-
-## 2026-12-08
-
-- **Shim (`vendor/cpaac.c`) hardening & bug fixes:**
-  - Fixed 8 MB memory/thread/socket leak in `ds_thread` on reconnects (`poll()` shutdown check).
-  - Fixed `g_session` use-after-free race between `tun_down_thread` and `AirPlayReceiverSessionPlatformFinalize` (recursive mutex).
-  - Made `snd_pcm_delay` EMA state per-handle (`DlySlot[8]`) to prevent main/alt/mic cross-talk.
-  - Preserved `P.rate` / `P.bpf` after first-read `memset` so exact-frame mode activates immediately.
-  - Cached hot-path flags/configs (1 s refresh) to remove ~200+ file opens/sec from audio callbacks.
-  - Replaced `strtok` with `strtok_r`, fixed 1000× `gap` unit bug in jump logs, hardened `/tmp/iAp2Socket` tracking, capped `cpaac.log` at 4 MB, and gated WAV/biquad diagnostics behind `cpaac.diag`.
-  - Added `#if CPAAC_ALSA_WRITE_HOOKS` and `CPAAC_IAP2_LOG_MAX` compile-time flags, removing the fragile `awk`/`sed` source-stripping hack in `scripts/build-socketonly-shim.sh`.
-- **Bridge & USB control (`templates/iap2_bridge.sh.in`, `usb-control/payload.sh`):**
-  - Folded `/tmp/vbtd` real-file install directly into `templates/iap2_bridge.sh.in`, simplifying `gen_iap2_bridge.py`.
-  - Fixed `lane_send()` regex wrapping the CAN byte in literal parentheses, 5 GHz second-candidate fallback, and `collected-prev` overwrite bug.
-  - Reduced eMMC flash wear: UDP sniffing (`sniff-on`) and heavy diagnostics (`diag-on`) are now opt-in instead of running on every boot.
-  - Hardened `deploy` to fail closed if `scripts/preflight.sh` is missing and to verify `SHA256SUMS` on the stick; split optional UI/rootfs probes into `usb-control/probes.sh`.
-- **Build portability:** Fixed unquoted backticks in `make_bundle.sh`, portable LLVM tool discovery in `build_cpaac_zig.sh` / `mkpatch_mac.py`, and temp dir leak in `mkpatch_mac.py`.
-
-## 2026-12-06
-
-- **Audio stutter solved (`docs/fixAudio.md`):** Root-caused to 1 ms-quantised `snd_pcm_delay` swinging 18 ms under bursty writes. Shipped compiled defaults `frames=1` (exact-frame timeline) + `ema_ms=500` (smoothed delay), verified on the car at 0 AirPlay glitches and 0 sample-time jumps.
-- **Google Maps & Apple Maps TBT** verified on cluster + HUD.
-
-## 2026-12-02
-
-- **Wireless CarPlay works end to end** on the IONIQ 6 (Gen5W 260128): BT iAP2 bootstrap, 5 GHz AP, IPv6 link-local, `CarPlayStartSession`, AirPlay to the car's receiver.
-- **Media audio:** `libcpaac` bound before `AppProjection` at boot (AAC-LC 102 + GStreamer decode).
-- **Start at boot:** `om-iap2-boot.service` + autostart flag; trial counter reset fixed.
-- Added offline USB control payload (`usb-control/payload.sh`).
-
-## 2026-12-01
-
-- Rooted unit (SINON), Wi-Fi + SSH bring-up, first AP and `iap2bt` experiments.
+## v1.2.17 — 2026-12-24 — Clearer USB Hub Warning & Better Reconnects on Non-Wi-Fi Kia EV6
+
+- **On-screen reminder when a USB Wi-Fi adapter needs a USB hub on Kia EV6** *(`#46`, reported by `@Blittz98` on 2023 Kia EV6 UK + Pixel 10 Pro XL)*:
+  - Confirmed why adapters like the TP-Link Archer T3U fail or freeze when plugged straight into the Kia EV6 front USB port, even though the port has plenty of power: the EV6 data port's built-in smart-charging switch interferes with the adapter's startup handshake, leaving its 5 GHz Wi-Fi signal silent or stuck on the wrong channel. Plugging the adapter into **any compact USB 2.0 or USB 3.0 hub** (even an unpowered one) isolates that handshake so wireless projection starts reliably in ~24 seconds.
+  - If an adapter gets stuck on the wrong channel or its Wi-Fi signal stays silent so your phone cannot join, `addioCable` now detects it automatically and shows a clear on-screen message: *"Wi-Fi adapter did not start — connect it through a USB hub (needed on the Kia EV6)"*.
+- **Smoother Android Auto retry handling in `Both` mode**: When an Android phone takes ~35 seconds searching for a silent Wi-Fi network and reports a failed Wi-Fi join, `addioCable` no longer mistakes that late message for an iPhone connection attempt.
+- **Safer warm reboots on Kia EV6**: Prevents an extra intermediate hardware reset right after a software reboot from temporarily overwriting the cached EV6 Bluetooth patch.
+
+<details>
+<summary>Technical details</summary>
+
+- Disassembly of `usb_ctl.ko` (Maxim `MAX20037` at `i2c-7` `0x30`, BC1.2 CDP `SETUP_3 = 0x4C`) and `lge_usb_adapter.ko` (`0x4100 = 0xfc09f891`) + `@Blittz98`'s 3-attempt trace confirmed the direct-port `RTL8812BU` PHY/RF wedge.
+- `templates/iap2_bridge.sh.in` & `tests/usb-failed.sh`: `ap_on_air()` cross-checks `iw dev wlan0 info` MHz against `wpa_cli` `freq=`, and `ap_keeper()` raises `usb_wifi_failed` when `aa_wifi_join_failed` arrives with `0` stations ever associated.
+- `src/main.rs` & `src/aa.rs`: Classifies late WPP `WifiConnectStatus` (`status != 0`) in `Both` mode before falling through to iAP2 detect retries.
+- `scripts/usb-projection.sh` & `templates/iap2_bridge.sh.in`: Skips transient warm-reboot boots when `/tmp/spi_validation_NOK` is set before MICOM resets the SoC.
+</details>
+
+---
+
+## v1.2.16 — 2026-12-24 — Android Auto Dashboard Destination, ETA, Multi-Turn Preview & Lane Arrows
+
+- **Full destination & arrival info on the instrument cluster for Android Auto** *(`#45`, reported by `@AragornZH` on 2022 Hyundai IONIQ 5 + Galaxy S25+)*:
+  - Previously, the car's stock Android Auto receiver requested an older protocol version (`1.5`), so Android phones never sent destination details and the dashboard's **"Target Information" / "Zielinformationen"** screen stayed blank.
+  - Android Auto now populates the **destination name**, **remaining distance to destination**, and **estimated arrival time (ETA)** in your car's local time zone, plus **upcoming multi-turn previews**, **multi-lane guidance arrows** (on IONIQ 5, IONIQ 6, and EV6), and the **rerouting indicator**.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c`: Upgrades outgoing GAL control-channel `VERSION_REQUEST` from `1.5` to `1.6` (opt-out `/run/iap2bt/aa.pdk15`) and hooks `NavigationStatusEndpoint::routeMessage` to forward `0x8006` (`NavigationNotification`), `0x8007` (`NavigationNextTurnDistanceEvent`), and `0x8003` `NAV_STATE_REROUTING` over `/run/iap2bt/aa_nav.sock`.
+- `src/hud.rs` & `hudshim/hudshim.c`: Encodes destination text (`0x6E7` / `0x49B` `F4`), remaining distance & local ETA (`0x4E8` / `0x1E7` using live `0x012F` `HU_TIME_01` clock offset in `/run/iap2bt/car_tz`), 3-step `F2` turn list, and Gen3 `0x680`/`0x681` lane guidance.
+</details>
+
+---
+
+## v1.2.15 — 2026-12-24 — Fix Silent Android Auto Audio & Petrol/Hybrid Fast-Boot Detection
+
+- **Restored all Android Auto audio (music, navigation voice, and Google Assistant)** *(`#44` & `#42`, reported by `@baiileyp` on 2022 Hyundai i30 Sedan N and `@blfarkas` on 2021 Hyundai IONIQ 5)*:
+  - Fixed a bug introduced in `v1.2.9` that caused Android Auto sessions (both wireless and wired USB) to have no sound or restart when opening audio channels, while Apple CarPlay audio was unaffected.
+- **Reliable petrol / hybrid detection during Fast Boot** *(found in `@baiileyp`'s `#44` logs)*:
+  - Petrol, hybrid (HEV), and plug-in hybrid (PHEV) cars now disable EV battery routing immediately even on the fastest boot path, so Google Maps and Apple Maps never treat a non-EV car as fully electric.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Replaced unversioned `dlsym(RTLD_NEXT, "snd_pcm_hw_params_set_rate_near")` (which resolved glibc 2.25's legacy pass-by-value `@ALSA_0.9` symbol instead of pass-by-pointer `@@ALSA_0.9.0rc4` expected by `libgstalsa.so` and `libAAPMediaFramework.so`) with `dlvsym(RTLD_NEXT, ..., "ALSA_0.9.0rc4")`.
+- `src/hud.rs`, `src/ev.rs` & `vendor/aawireless.c`: Checks `-et:` powertrain flags on early-boot `ApplicationManager` / `BluetoothHMI` cmdlines and `AppProjection`'s own `/proc/self/cmdline`.
+</details>
+
+---
+
+## v1.2.14 — 2026-12-24 — Automatic Battery Health (SoH) Scaling for IONIQ 5 EV Routing
+
+- **More accurate EV trip predictions as your IONIQ 5 battery ages** *(`PR #43` & `#22`, contributed by `@Mightyjust`)*:
+  - When using an IONIQ 5 battery preset (`58`, `72.6`, `77.4`, or `84 kWh`), usable battery capacity now scales automatically with your car's real **Battery State of Health (SoH %)** read from the battery management system, while keeping full `235 kW` / `180 kW` fast-charging speed predictions in Apple Maps and Google Maps.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Decodes live `xEV_Bms_GDS_SOH` (`50..=100%`) from `BMS_26_500MS_2` (`0x057` / `0x01405502` byte 7, cell-voltage validated), persists changes in `/rw_data/om/ev-soh` (defaulting to `94%` until first frame), and locks peak DC power to the nominal pack tier.
+</details>
+
+---
+
+## v1.2.13 — 2026-12-23 — Wireless CarPlay & Android Auto for Non-Wi-Fi Kia EV6 (via USB Wi-Fi Adapter)
+
+- **Wireless CarPlay & Android Auto on Kia EV6 trims without built-in Wi-Fi** *(`#28`, contributed & car-verified by `@arvkmr`)*:
+  - Added support for `260128` Kia EV6 head units that shipped without an internal Wi-Fi chip (`vbtd-63` Bluetooth hardware) by pairing `addioCable` with a supported external 5 GHz USB Wi-Fi adapter plugged in through a compact USB hub (see [`docs/USB-WIFI.md`](docs/USB-WIFI.md)).
+  - **Easy single-port installation**: You can install or update from your USB stick **without** having the Wi-Fi adapter plugged in at the same time — simply unplug the install stick during reboot and plug in your USB hub + Wi-Fi adapter; wireless projection starts automatically within ~5 seconds.
+  - **Fast cold-boot startup (~37 seconds)** when the USB Wi-Fi adapter is already connected at power-on, matching cars with built-in Wi-Fi.
+  - **Zero impact on cars with built-in Wi-Fi**: On IONIQ 5, IONIQ 6, Inster, Elantra, i30, and Wi-Fi-equipped EV6 trims, the external USB Wi-Fi drivers stay completely dormant and nothing extra is loaded at runtime.
+  - **Reproducible open-source drivers & better logs**: All USB Wi-Fi drivers are compiled automatically from pinned open-source code in GitHub Actions, and USB log collection now saves the **last 3 boots** so logs from your previous drive are preserved even on single-port cars where you unplug the Wi-Fi adapter to insert the log stick.
+- **More reliable Wireless Android Auto startup for all cars**:
+  - Waits for the car's Wi-Fi hotspot and IP address server (DHCP) to be completely ready before inviting the phone to join, gives phones up to 15 seconds to join Wi-Fi without restarting the handshake, ignores harmless late confirmation packets once Android Auto is already on screen, and recovers cleanly if Android Auto is ever restarted in the background.
+
+<details>
+<summary>Technical details</summary>
+
+- Ported the standalone `vbtd-51` receive-tap patch to `vbtd-63` (`build/iap2-bridge/mkpatch_mac.py`, stock `c56b68fd…` → patched `d5f69219…`), updated `preflight.sh` to accept patched `/tmp/vbtd` on in-place updates, and removed legacy `ndg63` / `bluez-aa` bench paths.
+- Added reproducible CI container builds for RTL8812AU/8821AU, RTL8812BU, RTL8851BU, and RT5572 modules (`scripts/build-usb-wifi-drivers.sh`, verified byte-for-byte against `third_party/usb-wifi/package/etc/SHA256SUMS` + `usb-wifi-source.tar.gz`).
+- `src/aa.rs` & `src/main.rs`: Requires an `ESTABLISHED` `:5288` socket alongside `/run/iap2bt/aa.active`, gates inbound/outbound WPP on `aa_network_ready` (AP + IPv4 + UDP 67 DHCP), widens post-`WifiInfoResponse` wait to 15 s, ignores stray `WifiConnectStatus`, and defers unknown-phone protocol labeling in `Both` mode.
+</details>
+
+---
+
+## v1.2.12 — 2026-12-23 — Bundle `IONIQ Tools v2.7.3` with On-Screen `Classic` / `Ultra` CarPlay Style Switch
+
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) packages to `IONIQ Tools v2.7.3`** *(requested by `@Th0masDB` in `#40`)*:
+  - Adds a touchscreen **CarPlay Climate Style (`Classic` | `Ultra`)** toggle inside **IONIQ Control → CarPlay & SSH**, letting you switch between Classic dock climate and full CarPlay Ultra (`Climate` & `Vehicle` apps) without USB marker files.
+
+<details>
+<summary>Technical details</summary>
+
+- Bundles `IONIQ Tools v2.7.3` in AIO packages and updates `docs/VEHICLE-STATE.md`.
+</details>
+
+---
+
+## v1.2.11 — 2026-12-23 — Fix Periodic 60–75 Second Wi-Fi Freezes & Disconnects on Built-In Wi-Fi Units
+
+- **Eliminated periodic 3–5 second CarPlay / Android Auto freezes** *(`#34`, reported by `@Fikatje` on 2021 Kia EV6 + iPhone 15 Pro)*:
+  - Fixed a group of built-in Broadcom Wi-Fi chip settings (background Wi-Fi Direct scanning, power-saving clock sleep during setup, and voice/video queue power-save stalls) that could freeze wireless audio and screen updates for a few seconds every minute or drop the connection.
+- **New optional Wi-Fi troubleshooting markers & richer logs**: Added `no-vht` (20 MHz 5 GHz mode) and `band-24` (2.4 GHz mode) USB markers for severe interference environments, and included wireless flight-recorder radio telemetry in `addioCable-bugreport.txt`.
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in`: Adds `p2p_disabled=1` to `wpa_ap.conf` / `5g-wpa_ap.conf`, forces `wl -i wlan0 mpc 0` before `wl down` so `bw_cap 5g` applies reliably, sets `wme_apsd 0` and `scansuppress 1`, and calls `/usr/sbin/wl -i wlan0 chanim_mode 0` directly instead of ignored Android `SIOCDEVPRIVATE` `wlcmd`.
+</details>
+
+---
+
+## v1.2.10 — 2026-12-23 — Automatic Safety Fallback Against CarPlay Reconnect Loops
+
+- **No more getting stuck in a CarPlay connect/disconnect loop** *(`#40`, reported by `@Th0masDB` on 2023 IONIQ 5)*:
+  - If an iPhone rejects an optional visual feature (such as CarPlay Ultra before re-pairing, or certain dock + corner combinations on newer iOS builds) and disconnects within a few seconds, `addioCable` now steps down automatically in stages — first from **Ultra → Classic Climate**, then **Square → Rounded Corners**, and finally to **Standard Wireless CarPlay** — so your drive is never interrupted by an endless reconnect loop.
+- **Cleaner live switching in `IONIQ Control`**: Toggling CarPlay Climate settings (`View` / `Temp` / `Full`) on screen restarts the vehicle-state service cleanly without overlapping processes.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Tracks rapid `< 8 s` teardowns from both session `SETUP` and `startSession` across a 3-stage circuit breaker synced with `ds_wanted()`, `vs_effective()`, and `ultra_effective()`.
+- `templates/iap2_bridge.sh.in` & `docs/VEHICLE-STATE.md`: Atomic `/tmp/CANService.new -> mv -f` staging, race-free `stop_vs` wait before `start_vs`, and documented iOS 26/27 `1920×720` (`8:3`) bottom-dock behavior.
+</details>
+
+---
+
+## v1.2.9 — 2026-12-23 — Fix Fast "Chipmunk" Navigation Voice Prompts & Mid-Drive CarPlay Crashes
+
+- **Normal-speed navigation voice prompts & rock-solid stability** *(`#2`, reported by `@Adrixop95` on 2024 Hyundai Elantra)*:
+  - Fixed a bug where CarPlay navigation announcements and alert chimes could play at **2× "chipmunk" speed** and occasionally crash/restart CarPlay mid-drive.
+  - Added smooth sample-rate conversion (`16 kHz / 24 kHz → 48 kHz`) so third-party navigation and alert apps always play at natural pitch and speed.
+- **Better crash diagnostics**: If the car's projection app ever restarts, logs from right before the restart are preserved automatically for bug reports.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Resolved `AudioStreamContext::outputAlsa` at `+0x80` (rather than `inputAlsa` at `+0x78`), preventing 2-channel ALSA reads past 1-channel heap buffers (`SIGSEGV`), and added stateful Q16.16 linear resampling + mono-to-stereo upmixing in `snd_pcm_writei` / `snd_pcm_mmap_writei` plus `/run/iap2bt/cpaac-prev.log` & `*backtrace*` collection. *(Note: update to `v1.2.15+` for the Android Auto `dlvsym` ALSA companion fix.)*
+</details>
+
+---
+
+## v1.2.8 — 2026-12-23 — Fix Miles & Yards on UK/US CarPlay HUD/Cluster + Bundle `IONIQ Tools v2.7.2`
+
+- **Accurate Miles & Yards on the dashboard and Head-Up Display** *(`#39`, reported by `@SydProom` on UK 2023 IONIQ 5)*:
+  - Fixed CarPlay navigation showing **kilometres/metres** instead of **miles/yards** on UK and US iPhones, fixed final approach distances (`< 400 yd`) staying in yards, and matched factory navigation's clean 10-yard / 10-metre countdown steps (`... 30 → 20 → 10 → 5 → 0`).
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.7.2`**: Adds automatic support for both 3-option and 4-option Speed Limit (`ISLA`) menus.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Separated 0-based Apple iAP2 `RouteGuidanceDisplayUnits` (`0=km, 1=mi, 2=m, 3=yd, 4=ft`) from 1-based Android Auto `NavigationDistanceUnit`, added live CAN `0x226` / `0x0882_2501` unit fallback, encoded `0x04` yards in Gen3 `0x4CC` near-turn `d6`, and quantized small units to 10-step OEM rounding (capped at `990`).
+</details>
+
+---
+
+## v1.2.7 — 2026-12-23 — Winter & Battery-Heater EV Routing Accuracy on IONIQ 5 + Bundle `IONIQ Tools v2.7.1`
+
+- **Smarter winter & pre-conditioning range predictions in Google Maps on IONIQ 5** *(contributed by `@Mightyjust` in PR #37 & PR #38)*:
+  - Feeds live cabin heater/A/C, 12 V electronics, and battery pre-conditioning heater power draw into Google Maps (smoothed gently so temporary power spikes do not trigger unnecessary reroutes).
+  - Calibrated cold-weather driving resistance and usable capacity (`68.0 kWh`) for `72.6 kWh` IONIQ 5 packs, bringing winter arrival battery predictions within ~0.5% of real-world results.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Decodes IONIQ 5 (`NE`) `0x092` HVAC draw, `0x257` LDC 12 V draw, and `0x25D` battery-heater draw into tapered protobuf `field 6` (`auxiliary_drain_at_time`), and adds temperature-blended cold-weather coastdown coefficients (`<= 7 °C` to `>= 16 °C`) for `ev_battery_kwh=72.6`.
+</details>
+
+---
+
+## v1.2.6 — 2026-12-23 — Stop 2nd-Phone Bluetooth Stutters, RHD First-Boot Seat Fix, Swedish Language & Live EV Split-Screen
+
+- **No more 1-second audio/video stutters when a second paired phone isn't in the car** *(`#34`, reported by `@Fikatje` on 2021 Kia EV6)*:
+  - When two or more phones were paired to the car (for example, a partner's phone left at home), the head unit searched over Bluetooth every 1–3 minutes for the missing phone, borrowing the shared wireless antenna and causing brief audio/screen glitches. Background searching now pauses automatically during active Wireless CarPlay or Android Auto and resumes as soon as you disconnect.
+- **More accurate Google Maps EV temperatures & climate curves** *(contributed by `@Mightyjust` in PR #33 & PR #35)*: Only sends real measured temperatures and climate states from the car (never placeholder values) and fixes climate power-curve formatting for Google Maps.
+- **Right-Hand-Drive (RHD) driver/passenger sync from the very first boot** *(`#26`, reported by `@SydProom` on UK IONIQ 5)*: Ensures Siri and CarPlay Climate map the driver and passenger seats + ventilated seat levels accurately even on the very first connection after booting.
+- **Swedish (`Svenska`) language support & `IONIQ Tools v2.7.1`**: Added Swedish across CarPlay's Vehicle page and pop-ups, and bundled `IONIQ Tools v2.7.1` (featuring the new **Live EV Split-Screen Dashboard** and Swedish translation by `@Gust3n`).
+
+<details>
+<summary>Technical details</summary>
+
+- `src/vbtd.rs` & `src/main.rs`: Calls `setAutoConnectableAttribute(false)` + `StartAutoConnect(0)` during active wireless sessions (restored on teardown/switch/startup).
+- `src/ev.rs`: Prioritizes `0x31C` ambient temp on IONIQ 5, omits unmeasured temps, and encodes `auxiliary_power_w` (`field 7`) as repeated protobuf entries.
+- `vendor/cpaac.c` & `build/iap2-bridge/iap2vs.rs`: Patches RHD `vehicleLayoutKey` IIDs `522, 536, 1028, 1032` live in `/info` and loads `vs_kept` before `Profile::detect`.
+</details>
+
+---
+
+## v1.2.5 — 2026-12-23 — Fix Short-Trip Apple Maps Arrival %, German Language & Bundle `IONIQ Tools v2.6.5`
+
+- **Accurate Apple Maps arrival battery % on short trips** *(`#29`, reported by `@sjepper` on 2022 Kia EV6 77.4 kWh)*:
+  - Fixed a scaling mismatch where Apple Maps showed an immediate ~6% battery drop even on a 5-minute trip (for example, starting at `68%` and predicting `62%` right down the street).
+- **German (`Deutsch`), French & Italian CarPlay Vehicle Page**: CarPlay's **Vehicle / Car Page**, live charging/seat status, notifications, and diagnostic pop-ups now localize automatically in **English**, **Deutsch**, **Français**, and **Italiano**.
+- **Cleaner CarPlay Ultra app grid** *(`#31`, reported by `@sjepper`)*: Hid the unused `"Radio Disabled"` icon when using CarPlay Ultra.
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.6.5`** with full German support.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Scales `CHARGING_MODEL` (`vehicle_energy_axis_wh`, param `26`) dynamically to match `0xA101` `batteryMaxWh` (`param 23`, quantized to `500 Wh` steps) and aligns `batteryWh / batteryMaxWh` with `batteryPercentE3`.
+- `build/iap2-bridge/iap2vs.rs`: Adds `.without_radio()` and multilingual catalogs (`en`/`de`/`fr`/`it`).
+</details>
+
+---
+
+## v1.2.4 — 2026-12-23 — Auto Light/Dark CarPlay Theme Sync, Clearer Voice Alerts & Safe Classic Climate Default
+
+- **CarPlay Light / Dark appearance now matches your car's screen automatically** *(`#27`, requested by `@SydProom`)*:
+  - Stock CarPlay switched to dark mode too early at dusk based on a raw light sensor even while the car's own menus were still in Day mode. CarPlay now follows the car's actual Day/Night UI theme live (configurable via `theme-sensor`, `theme-dark`, or `theme-light` USB markers).
+- **Clear 48 kHz voice alerts in CarPlay** *(`#2`, tested with `@Adrixop95`)*: Upgraded navigation and alert audio streams to 48 kHz Opus with stereo conversion.
+- **Safer Classic Climate default** *(`ioniqApp#10`, reported by `@Anghellos`)*: Enabling CarPlay Climate now defaults to **Classic** mode so already-paired iPhones connect immediately without needing *Forget This Car*, and automatically falls back if Ultra mode is enabled before re-pairing.
+- **Stronger log privacy & `IONIQ Tools v2.6.4`**: Enhanced MAC/serial redaction in diagnostic reports and bundled `IONIQ Tools v2.6.4`.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Polls `/tmp/GUI_THEME_NIGHT` vs `/tmp/GUI_THEME_DAY` at 1 Hz (`AirPlayReceiverSessionSetNightMode` + `iap2vs` `ui_sync.set_dark`), defaults `100/alert` & `101/default` to `OPUS_MONO_48K`, and verifies `uiSync` presence in `SETUP` before activating Ultra display panels.
+</details>
+
+---
+
+## v1.2.3 — 2026-12-23 — Right-Hand-Drive Climate Fix, Steady Fast-Charge Curves & `IONIQ Tools v2.6.3`
+
+- **Fixed driver vs. passenger climate & seat controls on Right-Hand-Drive (UK/AU/JP) cars** *(`#26`, reported by `@SydProom`)*:
+  - Adjusting driver temperature or seat heating/ventilation in CarPlay on right-hand-drive vehicles now controls the right-hand driver side instead of the left-hand passenger side.
+- **Steady fast-charging speed predictions in Google Maps** *(`#22`, data from `@Mightyjust`)*: Prevents normal mid-drive battery estimates on 72.6 kWh IONIQ 5 cars from accidentally dropping Google Maps' predicted DC fast-charge speed from 235 kW to 100 kW.
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.6.3`** with the 1-tap **CarPlay Display Corners (`Rounded | Square`)** switch *(`#24`, `@SydProom`)*.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c` & `build/iap2-bridge/iap2vs.rs`: Mirrors `rightHandDrive` to `/run/iap2bt/cpaac.rhd` (`/rw_data/om/iap2/vs_rhd`) to swap logical `driver*`/`passenger*` seat bindings (`seat_front_right` <-> `seat_front_left`).
+- `src/ev.rs`: Locks `encode_aa_energy_model_live` DC peak power to `profile.peak_dc_w`.
+</details>
+
+---
+
+## v1.2.2 — 2026-12-23 — Optional CarPlay Ultra `Climate` & `Vehicle` Apps + Instant Climate Readings
+
+- **Optional CarPlay Ultra `Climate` and `Vehicle` apps** *(`#25`, reported by `@kelyaenn`)*:
+  - Added support for CarPlay Ultra's dedicated **`Climate`** app, **`Vehicle`** app (showing live battery, range, temperatures, controls, volume sliders, and notifications), and **`Settings → Themes`** (requires a one-time *Forget This Car* re-pair with mobile data on).
+- **Climate & seat values load immediately even when turned on mid-drive** *(`#26`, reported by `@laserranger3000`)*: Turning on CarPlay Climate minutes after starting the car now queries current cabin temperatures and seat states right away instead of waiting for you to press a physical climate button.
+- **Fixed EV fast-charge power detection & phantom charging flicker** *(`#22` & `#25`, `@karlkangur` & `@kelyaenn`)*: Fixed 72.6 kWh IONIQ 5 packs reporting 235 kW DC fast charging properly in auto mode, and stopped battery status from flickering between charging/not-charging while parked unplugged on CAN-FD cars.
+- **Bundled `IONIQ Tools v2.6.2`** in All-in-One USB packages.
+
+<details>
+<summary>Technical details</summary>
+
+- Negotiates CarPlay Ultra theme `44C9FA31EC:985:19.0`, virtual `Cluster_Display` (`type: 111` drain socket), and `uiSync` (`lane 2`) when `cpaac.ultra` is active.
+- `iap2vs` triggers read-only `SetDATCInitialRequest` (`0x0180`) + `SetUSMInitialRequest` (`0x0185`) via `/tmp/CANService` whenever initial HVAC/USM frames are absent, and gates `0x09425A02` charging state on authoritative `0x0C832001` (`BMS_01_200MS`).
+</details>
+
+---
+
+## v1.2.1 — 2026-12-23 — Optional Edge-to-Edge Square CarPlay Corners + `IONIQ Tools v2.6.1`
+
+- **Optional square display corners for CarPlay** *(`PR #23` / `#24`, contributed by `@SydProom`)*:
+  - Removes the four small black rounded-corner triangles on rectangular 12.3" displays (especially noticeable on white-bezel IONIQ 5 screens). Off by default; enable anytime via `IONIQ Control` or the `corners-on` USB marker (no reboot required).
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.6.1`** with the 1-tap **CarPlay Dock Position (`Auto | Bottom | Side`)** toggle.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Sets WWDC23 `cornerMasks = true` in AirPlay `/info` when `cpaac.corners` (`masks=1`) is enabled, composing cleanly with `dock_info` `viewAreas`.
+</details>
+
+---
+
+## v1.2.0 — 2026-12-23 — CarPlay Climate Bar, Live Vehicle Page, Smarter EV Routing & `IONIQ Tools v2.6.0`
+
+- **CarPlay Climate Bar & Interactive Vehicle Page** *(researched by Hurty / `ioniq5-mods`)*:
+  - **Proper bottom-dock layout**: Map buttons and scale bars are never cropped above the CarPlay bottom climate bar.
+  - **Live vehicle telemetry & controls inside CarPlay**: View Battery `%`, Range, Outside temp, 12 V battery `%`, Odometer, Car Volume sliders (`Music`, `Navigation`, `Phone`, `Voice`), a **"Car home screen"** button, heated steering wheel toggle, and — with `IONIQ Tools` installed — quick switches for **Battery Pre-conditioning**, **Mute Speed-Limit Warning**, and **Open IONIQ Tools**, across IONIQ 5, IONIQ 6, EV6, Elantra, and Inster.
+- **Real-time weather & battery physics for Google Maps & Apple Maps EV Routing** *(`#22`, requested by `@karlkangur`)*:
+  - Uses live remaining battery energy (`Wh`), real outside air temperature (cold-air drag), battery temperature, and live climate ON/OFF state for much sharper arrival estimates, and automatically selects **CCS1 + J1772** plugs on North American / Korean cars and **CCS2 + Type 2** on European / Australian cars.
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.6.0`** (instant boot disclaimer skip + startup progress bar, optional Fast Boot, and 1-tap CarPlay Climate selector).
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/{iap2vs.rs,climate_can.rs,climate_cmd.rs,volume.rs}` & `vendor/cpaac.c`: Sets `drawUIOutsideSafeArea = false`, decodes 11-bit + 29-bit CAN-FD + 2D Inster telemetry with `/rw_data/om/iap2/vs_kept` persistence, bridges `org.genivi.audiomanager` volumes, and exposes `/run/iap2bt/vs.notice`.
+- `src/ev.rs`: Uses live `0x25C` / `0x09425A02` BMS `Wh` + guarded EMA usable capacity, ambient air-density drag scaling, cold-pack $I^2R$ scaling, and live HVAC load gating.
+</details>
+
+---
+
+## v1.1.20 — 2026-12-23 — Wireless Android Auto Cluster "Now Playing", Smooth Climate Sliders & `IONIQ Tools v2.5.0`
+
+- **Dashboard "Now Playing" song title & artist for Wireless Android Auto**: Song titles and artist names from Spotify, YouTube Music, and other Android Auto media apps now appear reliably on the instrument cluster during playback (and leave radio info untouched when paused).
+- **Smooth CarPlay Climate slider dragging & clean disconnects**: Dragging temperature or fan sliders rapidly in CarPlay no longer overwhelms the climate controller or causes disconnects after 1–2 minutes, and Wi-Fi disconnects no longer trigger late app crashes.
+- **Easy EV battery size & charging plug presets**: Automatically matches fast-charging speeds (`85 kW` to `235 kW`) to your selected battery pack size (`42` to `84 kWh`) and supports friendly plug names (`CCS2`, `CCS1`, `NACS` / `Tesla`, `CHAdeMO`).
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.5.0`** (touchscreen EV battery/plug picker and independent Console + Steering-Wheel `★` button actions).
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c`: Self-verified vtable hooks on `MediaPlaybackStatusCallback` queuing `CAAPCtrlBase::sigSetClusterUpdate(true, false)` during active Wireless AA playback.
+- `build/iap2-bridge/{climate_cmd.rs,iap2vs.rs}` & `vendor/cpaac.c`: 300 ms slider goal coalescing, 450 ms post-write `updateNotify` holdoff, and atomic `g_session` clearing in `AirPlayReceiverSessionTearDown`.
+</details>
+
+---
+
+## v1.1.19 — 2026-12-23 — Fix Mid-Drive Wireless Android Auto Drops & Hardware USB Reboot
+
+- **Eliminated surprise mid-drive Wireless Android Auto disconnects** *(`#16`, diagnosed with `@TjanneAR` on 2024 IONIQ 5)*:
+  - Fixed an OEM head-unit clock bug where automatic GPS/cellular time adjustments of more than 3 seconds tricked Android Auto's ping timer into thinking your phone stopped responding and dropped a healthy connection.
+  - Stopped the car's Bluetooth daemon from spending 98% of its radio time searching for a second absent paired phone while Wireless Android Auto was running.
+- **Cleaner hardware reboot after USB installation** *(contributed by `@GooseyTheLucy` in PR #20)*: Uses the head unit's native hardware-reset command after safely unmounting your USB stick.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c`: Moves `PeriodicPingChecker` from `gettimeofday()` (`CLOCK_REALTIME`) onto `CLOCK_MONOTONIC`, widens Wi-Fi ping timeout from `3 s` to `15 s`, and sets `:5288` `SO_RCVTIMEO = 300 s` + TCP keepalive.
+- `src/main.rs`: Notifies `vbtd` via `SetProjectionConnectionState(mac, 2, 1, 3)` during active Wireless AA sessions.
+</details>
+
+---
+
+## v1.1.18 — 2026-12-23 — Fix CarPlay Turn-by-Turn Turn Order, Rerouting & Left-Hand-Traffic 3D Roundabouts
+
+- **Always shows the immediate upcoming turn on the dashboard/HUD** *(`#19`, reported by `@rsingh1987` on Australian 2023 IONIQ 6 & `@kelyaenn`)*:
+  - Fixed a bug where Google Maps on CarPlay could display the *following* turn's arrow while counting down to the *current* turn, or where Apple Maps could show the second part of a tight right-then-left junction too early.
+- **No more stuck "Calculating" icon after a quick reroute** *(`#19`)*: Turn-by-turn directions resume immediately on the cluster/HUD after Apple Maps or Google Maps recalculates your route.
+- **Clockwise 3D roundabouts for Left-Hand Traffic (UK, Australia, Ireland, Japan)** *(`#19`)*: Displays the native clockwise 3D roundabout graphic within 400 m on left-hand-traffic cars.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: `Route::primary_and_list_base` selects `active[0]` (skipping leading `ProceedToRoute` stubs) while advancing the `F2` preview base properly for Apple Maps vs Google Maps, preserves `route.current`/`dist_to_maneuver` across delta-encoded `state = 5 -> 1` reroutes, and emits Gen3 near-mode `0x21` on `driving_side == 1`.
+</details>
+
+---
+
+## v1.1.17 — 2026-12-23 — Experimental CarPlay Climate Control, European Toll-Gate Wi-Fi Fix & Smoother AA Audio
+
+- **Opt-in CarPlay Climate Control preview** *(contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #18)*: First opt-in release allowing CarPlay and Siri to view and adjust cabin climate and heated/ventilated seats.
+- **True 40 MHz 5 GHz Wi-Fi enforcement in Europe** *(`#16`, diagnosed with `@TjanneAR`)*: Locked the Broadcom Wi-Fi chip at the firmware level so it never widens into European 5.8 GHz highway road-toll frequencies.
+- **Smoother Spotify/media streaming & reliable backgrounding on Wireless Android Auto** *(`#16`)*: Increased Android Auto's wireless audio buffer window (`1 → 16` packets) to prevent brief Wi-Fi hiccups from causing audio skips, and ensured accepted Android Auto connections never drop after 5 seconds in the background.
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/gen_vspi.sh` & `vendor/cpaac.c`: Builds `iap2vs` + `vspi.bplist` from pinned LIVI `livi-cp` (GPL-3.0-or-later) and hardens `PairingSession` `CFRetain` lifecycle.
+- `templates/iap2_bridge.sh.in`: Enforces `wl bw_cap 5g 0x3` + `vhtmode 0` in firmware when `ht40_only_wanted` is active.
+- `vendor/aawireless.c`: Applies `SO_RCVTIMEO = 120 s` post-`accept()` on `:5288` client sockets and raises `AudioSink` `max_unacked` from `1` to `16`.
+</details>
+
+---
+
+## v1.1.16 — 2026-12-22 — Keep CarPlay Music Playing on Screen Switch & Keep Backgrounded Android Auto Connected
+
+- **Opening CarPlay no longer switches audio to DAB/FM radio** *(`ioniqApp#7`, reported by `@laserranger3000` on 2023 IONIQ 6)*: Fixed a bug where tapping the CarPlay icon for the first time after boot (or using `IONIQ Tools` shortcuts) briefly surrendered audio focus and switched the car to radio.
+- **Pressing `HOME` or `NAV` no longer drops Wireless Android Auto after 5–9 seconds** *(`#16`, reported by `@TjanneAR` on 2024 IONIQ 5)*: Fixed an OEM 5-second wired-USB idle timeout that disconnected Wireless Android Auto whenever you left the Android Auto screen to use car menus or cameras.
+- **Automatic European head-unit detection for toll-free 5 GHz Wi-Fi**: Recognized European `5W.XXX.` firmware versions automatically so all EU cars avoid 5.8 GHz road-toll beacon interference.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`: Corrected swapped `screen` (`+0x00`) vs `main_audio` (`+0x30`) offsets and `kAirPlayTransferType_Untake` (`2`) direction in `CpFrameworkModeChanges`.
+- `vendor/aawireless.c`: Widened `< 30 s` `setsockopt(SO_RCVTIMEO)` calls on `:5288` sockets to `120 s`.
+- `templates/iap2_bridge.sh.in`: Detects EU units via `/app/bin/AppEURadio` in addition to `.EUR.` in `/etc/version.txt`.
+</details>
+
+---
+
+## v1.1.15 — 2026-12-22 — Google Maps EV Routing on Android Auto & European Highway Toll Protection
+
+- **Live EV Battery & Charging Stop Routing in Google Maps on Android Auto**:
+  - Google Maps on Android Auto (both wireless and wired USB) now receives your car's live battery percentage, range, charging connector type, and vehicle energy/charging model — enabling predicted arrival battery `%` and automatic fast-charging stop planning on electric models (automatically disabled on petrol/hybrid cars).
+- **Protection against highway toll-gantry Wi-Fi drops in Europe** *(`#16`, diagnosed with `@TjanneAR` in Stockholm)*:
+  - Narrowed the 5 GHz Wi-Fi channel width on European cars from 80 MHz to 40 MHz (`5735–5775 MHz`), keeping fast 5 GHz speeds while staying completely clear of `5795–5815 MHz` European electronic road-toll transmitters.
+- **Bundled `IONIQ Tools v2.4.4`** in All-in-One USB packages.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c` & `src/ev.rs`: Clean-room GAL `SensorSource` interposition advertising `FUEL_TYPE_ELECTRIC`, regional `EVConnectorType` plugs, and sensors `6 / 23 / 25`, streaming first-principles SI `VehicleEnergyModelData` snapshots from `/run/iap2bt/aa_ev.bin`.
+- `templates/iap2_bridge.sh.in`: Defaults EU units to `HT40` (`149+153`), with `ht40-on`/`off` and `vht80-on`/`off` overrides.
+</details>
+
+---
+
+## v1.1.14 — 2026-12-22 — Stronger Diagnostic Privacy Redaction & CarPlay Voice Prompt Tuning
+
+- **Navigation street names & route destinations are scrubbed from bug reports** *(`#2`, reported & verified by `@Adrixop95`)*: Diagnostic logs now automatically redact street names, destinations, turn descriptions, and extra Bluetooth device ID formats.
+- **Clearer CarPlay navigation voice options** *(`#2`)*: Added persistent USB marker switches (`altopus48-on` / `alertpcm-on`) to test higher-clarity 48 kHz voice prompts over wireless CarPlay, and bundled `IONIQ Tools v2.4.3`.
+
+<details>
+<summary>Technical details</summary>
+
+- Extended `scripts/collect_logs.sh` redaction for BlueZ D-Bus paths, decimal/hyphenated MACs, `iap2bt`/`cpaac`/DLT route strings, and `0x6E7`/`0x49B` ISO-TP frames, and added `cpaac.altopus48` / `cpaac.alertpcm` toggles.
+</details>
+
+---
+
+## v1.1.13 — 2026-12-22 — Reliable Android Auto Reconnects, USB Reboot Hang Fix & `IONIQ Tools v2.4.2`
+
+- **Fixed Android Auto refusing to reconnect (wireless or USB cable) after a drop** *(`#16`, reported by `@TjanneAR` on 2024 IONIQ 5 + Pixel 6a)*:
+  - Fixed an internal head-unit state getting stuck on `"WIFI"` when a session ended abruptly, which previously blocked both wireless reconnects and physical USB cables until rebooting or unpairing Bluetooth.
+  - Ignored harmless duplicate Bluetooth connection requests from Android phones while Wireless Android Auto is already running smoothly.
+- **Fixed black-screen freeze at the end of USB installs** *(`ioniqApp#8`, reported by `@laserranger3000`)*: Detaches the automatic reboot cleanly after unmounting the USB stick so the screen never hangs black waiting for the drive to release.
+- **Clearer Apple Maps EV Routing setup guide** *(`#17`)* and **bundled `IONIQ Tools v2.4.2`**.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c` & `src/main.rs`: Waits up to `2.5 s` for `DeviceManager::disconnectDevice()` before clearing `DeviceListManager`, explicitly restores stale `mDeviceType` `WIFI(1) -> NONE(2)`, gates `was_established` on fresh `:5288` generations, and adds `should_defer_same_peer_aa_spp`.
+- `usb-control/payload.sh`: Detached `/tmp/.hu-reboot.sh` with lazy unmount and 3 s `--force` reboot fallback.
+</details>
+
+---
+
+## v1.1.12 — 2026-12-22 — Exact Dashboard Battery % in Apple Maps, Smarter iPhone/Android Detection & Device Icons
+
+- **Apple Maps battery % now matches your dashboard speedometer** *(`#15`, reported by `@sjepper` on 2022 Kia EV6)*:
+  - Rounded half-percent battery readings down to whole numbers the same way Hyundai/Kia dashboards do (so `72.5%` shows `72%` in both places instead of `73%` in Apple Maps), and avoided flashing stale battery `%` from your previous drive at startup.
+- **Smarter iPhone vs. Android detection & quick-stop reconnects** *(`#2`, tested with `@Adrixop95` on 2024 Elantra)*:
+  - Always trusts the phone's real hardware identity over old cache entries, retries cleanly after brief errands/stops, and shows the matching **CarPlay** or **Android Auto** icon next to each paired phone in the Bluetooth Devices menu.
+- **No more repeated "Arrived" flicker on the dashboard** at the end of a trip, plus **bundled `IONIQ Tools v2.4.1`**.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Floors `CR_Bms_DisplaySoc` (`0.5%` steps) to integer `%` (`pctE3`) and defers `/rw_data/om/ev-soc` fallback for 3 s when SocketCAN is live.
+- `src/main.rs` & `templates/iap2_bridge.sh.in`: Prioritizes `vbtd` `VendorId`/`UUIDs` over `PhoneCache`, removes speculative `ConnectSPP -> Ok(0)` cache writes, exposes `GET :7099/proto?addr=<MAC>` for per-row `BluetoothHMI` icons, and latches `arrived_latched` in `hud.rs`.
+</details>
+
+---
+
+## v1.1.11 — 2026-12-22 — Better Apple Maps Back-to-Back Turn Handover & `IONIQ Tools v2.3.0`
+
+- **Cleaner upcoming turn preview on tight back-to-back turns in Apple Maps** *(contributed by `@kelyaenn` in PR #12)*: Ensures closely spaced follow-up turns (like a roundabout right after a turn) appear promptly in the cluster's "next turn" slot.
+- **Updated All-in-One (`IONIQ-AIO-USB-*.zip`) to `IONIQ Tools v2.3.0`**: Adds Kia & Genesis theme support, EU Speed Limit Info (`SLI`) at startup, and English default UI (`@thewillwilson`).
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Updated multi-index `current_maneuver_list` handling (later refined for both Google Maps and Apple Maps in `v1.1.18`).
+</details>
+
+---
+
+## v1.1.10 — 2026-12-22 — Preserve Wireless Mode Preference Across All-in-One Updates
+
+- **Keeps your chosen Wireless Mode when updating**: Installing an update with `IONIQ-AIO-USB-Install.zip` now preserves your existing `Both` / `CarPlay Only` / `Android Auto Only` setting instead of resetting it, and smoothly upgrades older dual-install USB sticks.
+
+<details>
+<summary>Technical details</summary>
+
+- `scripts/make-aio.sh` preserves existing `/rw_data/om/iap2/mode.conf` on in-place updates; `ioniqApp` `v2.2.1` prefers `iap2/payload.sh` over legacy `payload.carplay.sh`.
+</details>
+
+---
+
+## v1.1.9 — 2026-12-22 — Native 3D Roundabout View on Dashboard & All-in-One (`IONIQ-AIO`) USB Packages
+
+- **Native 3D roundabout view on the instrument cluster** *(contributed & car-verified on IONIQ 6 by `@kelyaenn` in PR #11)*: Approaching within 400 m of a roundabout during CarPlay or Android Auto navigation now brings up Hyundai/Kia's built-in **3D roundabout graphic** on IONIQ 5, IONIQ 6, and EV6 clusters.
+- **New All-in-One (`IONIQ-AIO-USB-*.zip`) single-step USB installers**: Install, update, collect logs, or uninstall **both `addioCable` and `IONIQ Tools` together in a single USB plug-in** — or combine both packages on one stick in any order without renaming files.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Emits `0x4CC` near-mode `0x20` with exit angle in `arrow` and `0x640` approach bar within `<= 400 m`.
+- Added `scripts/make-aio.sh`, `.github/workflows/release.yml` AIO packaging, self-contained `iap2/payload.sh` + `ioniqapp/payload.sh` chaining, and `uninstall-carplay` / `uninstall-all`.
+</details>
+
+---
+
+## v1.1.8 — 2026-12-22 — Fix First-Boot Wi-Fi Reconnect Glitch & Verify 2024 Hyundai Elantra
+
+- **Rock-solid connection on the very first boot after installing** *(`#2`, diagnosed & reported by `@Adrixop95`)*:
+  - Fixed an ordering bug where the car's IP address server (DHCP) did not start on the very first boot after USB installation, which had caused iPhones to briefly disconnect every ~60 seconds and prevented Wireless Android Auto until the car was restarted a second time.
+- **Verified on 2024 Hyundai Elantra facelift (`CN7_PE`, `260820`)** *(thanks to `@Adrixop95`)*: Confirmed Wireless CarPlay, automatic `Elantra-CarPlay` Wi-Fi naming, petrol powertrain detection, and dashboard Turn-by-Turn directions.
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in`: Writes `$CONF` before `dhcp_up` on uncached first boot (`BR=""`) and adds UDP port 67 (`:0043`) self-healing to `ap_keeper`.
+</details>
+
+---
+
+## v1.1.7 — 2026-12-22 — Support for Hyundai i30 Sedan N / Elantra, Automatic Cluster Type Detection & Petrol/Hybrid Handling
+
+- **Automatic dashboard Turn-by-Turn support across non-EV Hyundai/Kia models** *(`#10`, diagnosed with `@mysteryguy2107-svg` on 2024 Hyundai i30 Sedan N)*:
+  - Automatically detects whether your car uses a newer **3rd-gen E-GMP cluster** (IONIQ 5, IONIQ 6, EV6) or a **Classic 2D cluster** (i30 Sedan N, Elantra/Avante, Inster) using the car's own CAN service configuration.
+- **Automatic EV Routing shutoff on petrol & hybrid cars**: Petrol, hybrid (HEV), and plug-in hybrid (PHEV) cars no longer prompt you to set up electric charging stops in Apple Maps, and automatically get model-matched Wi-Fi names (`i30-CarPlay`, `Elantra-CarPlay`).
+- **More resilient Google Maps Turn-by-Turn on CarPlay**: Prevents unusual text characters or partial route updates in Google Maps from dropping turn arrows on the cluster.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Reads `CANService` `argv[2]` (`ecCanDBGeneration <= 1` -> `Classic2D`, `>= 2` -> `Gen3`), adds a lenient TLV fallback decoder for iAP2 `0x5201` (`RouteGuidanceUpdate`), and disables `ev` when `-et:0` / `16` / `24` is detected.
+</details>
+
+---
+
+## v1.1.6 — 2026-12-22 — Wireless Android Auto Dashboard Turn-by-Turn, Instant First-Tap CarPlay Open & Kia EV6 Verification
+
+- **Dashboard & HUD Turn-by-Turn directions for Wireless Android Auto** *(`#8`, diagnosed with `@Neekaulth` on IONIQ 5)*:
+  - Unlocked live Google Maps and Waze turn-by-turn arrows, distances, and street names on the instrument cluster and Head-Up Display during Wireless Android Auto, and fixed early-boot Bluetooth connection timing so phones connect on the first try.
+- **CarPlay opens immediately on your very first tap after boot** *(`#9`, reported by `@sjepper` on 2022 Kia EV6)*:
+  - Fixed a 10-second freeze where tapping the CarPlay icon right after dismissing the boot disclaimer failed to open CarPlay on the first tap, and fixed a background Bluetooth retry storm after CarPlay switched over to Wi-Fi.
+- **Verified on 2022 Kia EV6 (`260820`, built-in Wi-Fi)** *(tested by `@sjepper` in `#9`)*.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c`: Hooks `CAndroidAutoMain::initOptionalServices` to register `INavigationStatusServiceCB` so `NavigationStatusService` is advertised in `ServiceDiscoveryResponse`, and widens `aa::run_session` `/run/iap2bt/aa_spp.sock` early-boot retry window to 15 s.
+- `vendor/cpaac.c` & `src/main.rs`: Promotes `CarPlayAppFrameworkRequestUI` when `screen` is borrowed at boot, and closes open Bluetooth iAP2 sessions unconditionally on `tunnel::Up::Start`.
+</details>
+
+---
+
+## v1.1.5 — 2026-12-22 — Fix Next-Turn Distances & Sub-1 km Metric Formatting on Dashboard/HUD
+
+- **Accurate next-turn distances & metres below 1 km** *(contributed & car-verified by `@kelyaenn` in PR #7)*:
+  - Fixed multi-kilometre upcoming turns in Apple Maps occasionally displaying wrong short numbers (like `"15 m"`), hid `"0 m"` placeholders when Google Maps doesn't report a follow-up distance, and showed exact metres under `1 km` (e.g. `585 m` instead of `0.5 km`) just like built-in Hyundai Navigation.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Fixed `0x63E` byte 1 nibble order to `(u2 << 4) | t2`, suppressed `0x641` during active guidance, used `unit = 0xF` / `0xFFFF` for omitted `distance_between`, and switched metric scale strictly at `< 1000 m`.
+</details>
+
+---
+
+## v1.1.4 — 2026-12-22 — Automatic Car-Named Wi-Fi Hotspot (`IONIQ5-CarPlay`, `EV6-CarPlay`, etc.)
+
+- **Model-specific Wi-Fi hotspot names** *(contributed by `@thewillwilson` in PR #6)*: Automatically names the car's 5 GHz wireless network after your vehicle (`IONIQ5-CarPlay`, `IONIQ6-CarPlay`, `Inster-CarPlay`, `EV6-CarPlay`, or `Hyundai-CarPlay` fallback).
+
+<details>
+<summary>Technical details</summary>
+
+- Resolves vehicle name from `/app/data/vbt/VBTConfig.json` (`Default Device Name`, ignoring early-boot `"Soul"` placeholder) and migrates cached `boot.conf` / `boot-ap.conf`.
+</details>
+
+---
+
+## v1.1.3 — 2026-12-22 — 1-Step Privacy-Safe USB Log Collector & GitHub Issue Forms
+
+- **Easy 1-step diagnostic USB zip (`addioCable-USB-Collect-Logs.zip`)**:
+  - Plug in a USB stick with the collector package for ~10 seconds (no reboot, no interruption to CarPlay/Android Auto) until `"addioCable - Logs Ready"` pops up on screen, producing a single `addioCable-bugreport.txt` ready to attach on GitHub.
+  - **Privacy built in**: Automatically scrubs Wi-Fi passwords, VINs, phone numbers, and middle Bluetooth/Wi-Fi MAC digits, and accepts `.txt` marker filenames created on Windows.
+
+<details>
+<summary>Technical details</summary>
+
+- Added `scripts/collect_logs.sh`, `addioCable-USB-Collect-Logs.zip`, case-insensitive `.txt` marker matching in `usb-control/payload.sh`, and `.github/ISSUE_TEMPLATE/` forms.
+</details>
+
+---
+
+## v1.1.2 — 2026-12-21 — Live Plug-In / Unplug & Fast-Charge Detection for Apple Maps EV Routing
+
+- **Instant charging & unplug updates while driving or parked** *(diagnosed from real IONIQ 6 captures by `@Kelyaenn`)*: Apple Maps now sees AC and DC fast-charging plug-in and unplug events within a fraction of a second on IONIQ 5, IONIQ 6, EV6, and Inster.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Tracks 5 Hz `can1` `0x0C83_2001` (`BMS_01_200MS`) + `0x0EC3_B501`/`0x0EC3_B502` (`OBC`), fixes `0x0942_5A02` / `0x25C` `EV_FstChrgSta` bit offset `(data[0] >> 4) & 0x03`, and adds Inster `0x5AE` charging state.
+</details>
+
+---
+
+## v1.1.1 — 2026-12-21 — Fix Apple Maps EV Routing Activation on Real Cars
+
+- **Fixed `"EV routing not available"` in Apple Maps on physical cars** *(diagnosed & tested on IONIQ 6 with `@Kelyaenn`)*:
+  - Fixed a multi-connector formatting issue that caused iPhones to reject EV routing during initial pairing, added a 10-second live battery heartbeat, and added full extended CAN-FD battery/range reading across both car CAN buses so parked cars report their real battery percentage immediately on connection.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Rewrites iAP2 `0x1D01` `supported_charging_connectors` (`11`) and `engine_types` (`2`) as repeated 1-byte `[rep enum]` TLVs, sorts `0xA101` parameters strictly, decodes 29-bit CAN-FD sub-frames across `can0`+`can1`, and invokes `SetGreenCarInitialRequest([1])` on startup.
+</details>
+
+---
+
+## v1.1.0 — 2026-12-21 — Live Apple Maps EV Routing
+
+- **Apple Maps EV Routing over Wireless CarPlay**: Streams live battery `%`, remaining range, low-battery warnings, charging status, and model-matched charging curves directly from the car's CAN bus to Apple Maps with zero flash-memory wear.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/ev.rs`: Direct non-blocking `AF_CAN` (`CAN_RAW_FD_FRAMES`) SocketCAN listener for E-GMP `Gen3` and Inster `Classic2D`, streaming iAP2 `0xA101 VehicleStatusUpdate` over BT and Wi-Fi tunnels.
+</details>
+
+---
+
+## v1.0.2 — 2026-12-21 — Fix Missing Dashboard/HUD Turn-by-Turn on IONIQ 6, IONIQ 5 & EV6
+
+- **Restored cluster & Head-Up Display Turn-by-Turn on E-GMP models** *(diagnosed by `@Kelyaenn`, reported by `@GooseyTheLucy` and `@Kelyaenn`)*: Fixed a detection bug that had mistakenly treated IONIQ 6, IONIQ 5, and EV6 dashboards as Classic 2D Inster clusters.
+
+<details>
+<summary>Technical details</summary>
+
+- `src/hud.rs`: Removed `CANService` trailing `CAN_TYPE=4` check from `Classic2D` matching and matched `IONIQ`/`EV6`/`EV9`/`GV60` `VBTConfig.json` names explicitly to `Profile::Gen3`.
+</details>
+
+---
+
+## Early December 2026 Milestones (Pre-`v1.0.2` Foundations)
+
+- **2026-12-21 — Multi-Phone Switching & 60 FPS Wireless Android Auto** *(reported & Linux build contributed in PR #5 by `@GooseyTheLucy`)*: Switch seamlessly between paired iPhones and Android phones right from the car's Bluetooth Devices screen, unlocked smooth 60 FPS H.264 video over 5 GHz Wi-Fi for Wireless Android Auto, and added dual-mode (`Both` / `CarPlay` / `Android Auto`) USB setup options.
+- **2026-12-20 / 2026-12-21 — Hyundai Inster (`2D` Cluster) Upcoming Turns & Roundabouts** *(reported with drive logs by `@Keevy`)*: Fixed Turn-by-Turn cards and upcoming-turn lists above 400 m plus roundabout/highway icons on the Hyundai Inster, and ensured Wi-Fi passwords are never written in plain text to logs.
+- **2026-12-19 — Imperial Miles/Yards Support & Built-In Compass Filter** *(`@thewillwilson` & `@Kelyaenn`)*: Added miles/yards Turn-by-Turn support tested on IONIQ 5, fixed `>= 1 km` cluster distances, eliminated long-drive album/track update crashes, and prevented the car's built-in navigation compass from overwriting CarPlay turn arrows (`libhudshim.so` zero-restart early filter, solving the `2026-12-11/12` service-restart issue).
+- **2026-12-10 / 2026-12-11 — Hyundai Inster Verified & Long-Trip Fix**: Car-verified Wireless CarPlay, Now Playing, Turn-by-Turn, and `Inster-CarPlay` Wi-Fi on Hyundai Inster, and raised the route step limit from 60 to 2,048 turns so long road trips never freeze on the dashboard.
+- **2026-12-09 — Wireless "Now Playing" Song Info & Album Art**: Bridged wireless CarPlay track titles, artists, and album artwork into the car's media split-screen and instrument cluster, and added Broadcom PCIe Wi-Fi hardware detection.
+- **2026-12-06 / 2026-12-08 — Glitch-Free Wireless Audio & Flash-Wear Hardening**: Solved wireless CarPlay audio stutters (`0` glitches via exact-frame audio timing + smoothed delay), verified Apple Maps & Google Maps Turn-by-Turn on cluster + HUD, and disabled background packet logging by default to protect head-unit flash storage.
+- **2026-12-01 / 2026-12-02 — First End-to-End Wireless CarPlay Boot on IONIQ 6**: First working Bluetooth iAP2 → 5 GHz Wi-Fi Wireless CarPlay session with automatic startup at ignition and offline USB installer (`payload.sh`).

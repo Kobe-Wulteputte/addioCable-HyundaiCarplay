@@ -173,7 +173,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ inputs.create_release_tag != '' && inputs.create_release_tag || github.ref_name }}
         run: |
-          cat <<'NOTES' > /tmp/release-notes.md
+          python3 - "$REL_TAG" > /tmp/release-notes.md <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              pat = re.compile(rf"^## \[?{re.escape(tag)}\]?[^\n]*\n(.*?)(?=^---\s*$|^## |\Z)", re.M | re.S)
+              m = pat.search(text)
+              if m and m.group(1).strip():
+                  print(f"## What's New in {tag}\n")
+                  print(m.group(1).strip())
+                  print("\nFull release history: [`CHANGELOG.md`](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/blob/main/CHANGELOG.md)\n\n---\n")
+          except Exception:
+              pass
+          PY
+          cat <<'NOTES' >> /tmp/release-notes.md
           ## Ready-to-Use USB Stick Packages (No Building · No Terminal Required)
 
           Works on **Windows, macOS, Linux, Chromebook, Android, and iPhone/iPad** with any rooted **Hyundai/Kia Linux Gen5W_L (`260128` or `260820`)** head unit (**Hyundai IONIQ 6**, **Hyundai IONIQ 5**, **Hyundai Inster**, **Kia EV6** — including non-Wi-Fi `260128` `vbtd-63` EV6 trims via a supported USB Wi-Fi adapter + USB hub, **Hyundai i30 Sedan / Elantra `CN7_PE`**).
