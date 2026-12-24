@@ -128,6 +128,24 @@ fn ap_on_air() -> Option<OnAir> {
     })
 }
 
+/// True only when `iw dev <iface> station dump` succeeds and reports zero associated Wi-Fi
+/// stations on our SoftAP (works across both Broadcom `bcmdhd` and `cfg80211` USB Wi-Fi drivers).
+fn ap_has_no_stations(iface: &str) -> bool {
+    if iface.is_empty() {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new(tool("iw"))
+        .args(["dev", iface, "station", "dump"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success()
+        && !String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim_start().starts_with("Station "))
+}
+
 const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
 
 /// Advertise the CarPlay Ultra theme (`44C9FA31EC:985:19.0`) in iAP2 Identification &
@@ -286,6 +304,16 @@ fn parse_switch_addr(req: &str) -> Option<String> {
     parse_http_query_addr(req, "/switch?")
 }
 
+fn is_connect_auto_req(req: &str) -> bool {
+    let Some(line) = req.lines().next() else {
+        return false;
+    } ;
+    let Some(path) = line.split_whitespace().nth(1) else {
+        return false;
+    };
+    path == "/connect" || path.starts_with("/connect?")
+}
+
 fn parse_proto_addr(req: &str) -> Option<String> {
     parse_http_query_addr(req, "/proto?").and_then(|a| aa::extract_mac(&a))
 }
@@ -356,6 +384,12 @@ fn spawn_switch_server(
                 let body = if let Some(addr) = parse_switch_addr(&req) {
                     let _ = tx.try_send(addr);
                     "OK"
+                } else if is_connect_auto_req(&req) {
+                    if tx.try_send("AUTO".to_string()).is_ok() {
+                        "CONNECTING"
+                    } else {
+                        "BUSY"
+                    }
                 } else if let Some(mac) = parse_proto_addr(&req) {
                     let p = proto_map.read().ok().and_then(|g| g.get(&mac).copied());
                     aa::proto_tag(p)
@@ -1521,6 +1555,8 @@ async fn run(mut c: conf::Conf) {
     let mut aid = 0u64;
     let mut aa_was_active = false;
     let mut aa_poll_ticks = 0u8;
+    let mut aa_no_sta_ticks = 0u8;
+    let mut aa_verify_probed_ms = 0u64;
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
     let mut vbtd_aa_proj_mac: Option<String> = None;
@@ -2446,6 +2482,7 @@ async fn run(mut c: conf::Conf) {
             }
             Some(target_addr) = switch_rx.recv() => {
                 aa_same_peer_verify = None;
+                aa_verify_probed_ms = 0;
                 log!("switch: UI requested wireless projection on {target_addr}");
                 if let Some(pid) = vbtd::vbtd_pid() {
                     let all_devs: Vec<vbtd::Obj> = vbtd::discover(&conn, pid)
@@ -2454,19 +2491,61 @@ async fn run(mut c: conf::Conf) {
                         .filter(|o| o.has("ConnectSPP"))
                         .collect();
                     let mut matched = None;
-                    for d in &all_devs {
-                        let attr_addr = if d.has("getAddressAttribute") {
-                            vbtd::attr(&conn, d, "getAddressAttribute").await
-                        } else {
-                            None
-                        };
-                        let path_mac = aa::extract_mac(&d.path);
-                        let hit = attr_addr.as_deref().is_some_and(|a| mac_eq(a, &target_addr))
-                            || path_mac.as_deref().is_some_and(|m| mac_eq(m, &target_addr));
-                        if hit {
-                            let resolved_addr = attr_addr.or(path_mac).unwrap_or_else(|| target_addr.clone());
-                            matched = Some((d.clone(), resolved_addr));
-                            break;
+                    if target_addr == "AUTO" {
+                        let prefer_mac = active_bt_mac
+                            .clone()
+                            .or_else(|| phone_cache.most_recent_mac());
+                        let mut first_conn = None;
+                        let mut prefer_unconn = None;
+                        for d in &all_devs {
+                            let attr_addr = if d.has("getAddressAttribute") {
+                                vbtd::attr(&conn, d, "getAddressAttribute").await
+                            } else {
+                                None
+                            };
+                            let resolved = attr_addr
+                                .or_else(|| aa::extract_mac(&d.path))
+                                .unwrap_or_default();
+                            let is_c = d.has("getConnectedAttribute")
+                                && vbtd::attr_bool(&conn, d, "getConnectedAttribute").await
+                                    == Some(true);
+                            let is_pref = prefer_mac
+                                .as_deref()
+                                .is_some_and(|pm| !resolved.is_empty() && mac_eq(pm, &resolved));
+                            if is_c && is_pref {
+                                matched = Some((d.clone(), resolved));
+                                break;
+                            }
+                            if is_c && first_conn.is_none() {
+                                first_conn = Some((d.clone(), resolved));
+                            } else if !is_c && is_pref && prefer_unconn.is_none() {
+                                prefer_unconn = Some((d.clone(), resolved));
+                            }
+                        }
+                        if matched.is_none() {
+                            matched = first_conn.or(prefer_unconn).or_else(|| {
+                                (all_devs.len() == 1).then(|| {
+                                    let d = all_devs[0].clone();
+                                    let resolved = aa::extract_mac(&d.path).unwrap_or_default();
+                                    (d, resolved)
+                                })
+                            });
+                        }
+                    } else {
+                        for d in &all_devs {
+                            let attr_addr = if d.has("getAddressAttribute") {
+                                vbtd::attr(&conn, d, "getAddressAttribute").await
+                            } else {
+                                None
+                            };
+                            let path_mac = aa::extract_mac(&d.path);
+                            let hit = attr_addr.as_deref().is_some_and(|a| mac_eq(a, &target_addr))
+                                || path_mac.as_deref().is_some_and(|m| mac_eq(m, &target_addr));
+                            if hit {
+                                let resolved_addr = attr_addr.or(path_mac).unwrap_or_else(|| target_addr.clone());
+                                matched = Some((d.clone(), resolved_addr));
+                                break;
+                            }
                         }
                     }
                     if let Some((d, addr)) = matched {
@@ -2588,9 +2667,57 @@ async fn run(mut c: conf::Conf) {
                 hud.tick();
                 if c.mode.has_aa() {
                     aa_poll_ticks = aa_poll_ticks.wrapping_add(1);
+                    if aa_same_peer_verify.is_none() {
+                        aa_verify_probed_ms = 0;
+                    }
                     if aa_same_peer_verify.is_some() || aa_poll_ticks % 5 == 0 {
-                        let active = aa::aa_active(&c.aa_active_file);
+                        let mut active = aa::aa_active(&c.aa_active_file);
+                        if active {
+                            if let Some((vch, vat, _)) = aa_same_peer_verify.as_ref() {
+                                let v_ms = vat.elapsed().as_millis() as u64;
+                                if ap_has_no_stations(&c.wifi_iface) {
+                                    log!(
+                                        "AA RFCOMM ch={vch} opened while 0 Wi-Fi stations remain on {} - tearing down zombie :5288 session immediately",
+                                        c.wifi_iface
+                                    );
+                                    let _ = aa::request_ctrl_disconnect(
+                                        &c.aa_ctrl_sock,
+                                        "Android Auto (0 Wi-Fi stations on reconnect)",
+                                    )
+                                    .await;
+                                    active = aa::aa_active(&c.aa_active_file);
+                                } else if v_ms >= 600 && v_ms.saturating_sub(aa_verify_probed_ms) >= 600 {
+                                    aa_verify_probed_ms = v_ms;
+                                    if aa::probe_ctrl_session_alive(&c.aa_ctrl_sock).await == Some(false) {
+                                        active = aa::aa_active(&c.aa_active_file);
+                                    }
+                                }
+                            } else if aa_was_active && aa_poll_ticks % 5 == 0 {
+                                if ap_has_no_stations(&c.wifi_iface) {
+                                    aa_no_sta_ticks = aa_no_sta_ticks.saturating_add(1);
+                                    if aa_no_sta_ticks >= 2 {
+                                        log!(
+                                            "Wireless AA :5288 still listed in /proc/net/tcp after {}s with 0 Wi-Fi stations on {} - tearing down orphaned session",
+                                            aa_no_sta_ticks,
+                                            c.wifi_iface
+                                        );
+                                        let _ = aa::request_ctrl_disconnect(
+                                            &c.aa_ctrl_sock,
+                                            "Android Auto (Wi-Fi client left AP)",
+                                        )
+                                        .await;
+                                        aa_no_sta_ticks = 0;
+                                        active = aa::aa_active(&c.aa_active_file);
+                                    }
+                                } else {
+                                    aa_no_sta_ticks = 0;
+                                }
+                            }
+                        } else {
+                            aa_no_sta_ticks = 0;
+                        }
                         if active && !aa_was_active {
+                            aa_no_sta_ticks = 0;
                             log!("Android Auto wireless projection active (:5288)");
                             state("aa_projection_active");
                             bt_watch.on_tunnel_start();
@@ -3743,5 +3870,13 @@ mod tests {
         assert_eq!((theme.id.as_str(), theme.version, theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_auto_endpoint_matches_get_connect() {
+        assert!(super::is_connect_auto_req("GET /connect HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        assert!(super::is_connect_auto_req("GET /connect?from=bar HTTP/1.1\r\n\r\n"));
+        assert!(!super::is_connect_auto_req("GET /switch?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n\r\n"));
+        assert!(!super::is_connect_auto_req("GET /proto?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n\r\n"));
     }
 }

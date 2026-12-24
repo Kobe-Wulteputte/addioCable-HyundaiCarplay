@@ -4,6 +4,27 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.18 — 2026-12-24 — Instant Android Auto Reconnect After Phone BT/Wi-Fi Toggle, 1-Tap Top-Bar Connect & `IONIQ Tools v2.7.4`
+
+- **Reconnects on the first try after toggling Bluetooth & Wi-Fi off and on** *(`#42`, reported by `@blfarkas` on 2021 Hyundai IONIQ 5)*:
+  - Previously, turning off Wi-Fi and Bluetooth on an Android phone during an active session left the car's previous wireless connection open in the background for up to 15 seconds. If you turned Bluetooth and Wi-Fi back on right away, the car thought the old session was still running and ignored the phone's first reconnect attempt (leaving the phone stuck on the Android Auto connecting bar until a second toggle).
+  - `addioCable` now detects immediately when your phone leaves the car's Wi-Fi hotspot or stops acknowledging packets, closes the stale connection right away, and accepts the phone's first reconnect attempt cleanly.
+- **1-tap wireless connect & no more 1-second screen freeze on the top-bar shortcut** *(`#42`, bundled **`IONIQ Tools v2.7.4`** in `IONIQ-AIO-USB-*.zip`)*:
+  - Tapping `IONIQ Tools`' top status-bar (or `★` button) CarPlay / Android Auto shortcut while disconnected no longer blocks touches on the screen, and now **automatically initiates Wireless CarPlay or Android Auto** on your paired phone!
+- **Google Maps EV charging-stop metadata logging for future auto-preconditioning** *(`#42`, suggested by `@blfarkas`)*:
+  - Decodes and logs non-personal EV charger power (`max_power_kw` & stall count) when Google Maps sends charging-station details over Android Auto, laying the groundwork for opt-in automatic battery preconditioning.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c` & `src/aa.rs`: Added `PROBE\n` (`probe_aa_tcp_alive` -> `ALIVE\n` / `DEAD\n`) on `/run/iap2bt/aa_ctrl.sock` using `getsockopt(IPPROTO_TCP, TCP_INFO)` (`tcpi_state`, `tcpi_retransmits`, `tcpi_backoff`, `tcpi_unacked`/`tcpi_last_ack_recv`, `tcpi_last_data_recv`) to detect and tear down zombie `:5288` sockets left behind without `FIN`/`RST`.
+- `src/main.rs`: Added `ap_has_no_stations()` (`iw dev <iface> station dump`) to tear down orphaned `:5288` sessions immediately during `aa_same_peer_verify` (or after 2 s with `0` associated stations) and added `GET /connect` on `127.0.0.1:7099` for 1-tap wireless dial.
+- `src/hud.rs`: Decodes `NavigationDestination.charging_station` (`ChargingStationDetails`: `connector_count`, `available_count`, `max_power_kw`) in GAL `0x8006` `NavigationNotification`.
+- Bundled [`IONIQ Tools v2.7.4`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.7.4) (`keyID 2001` touch-dismissible `closePopupWhenPressOut = true` toasts + zombie `:5288` transition guard + `:7099/connect` trigger).
+</details>
+
+---
+
 ## v1.2.17 — 2026-12-24 — Clearer USB Hub Warning & Better Reconnects on Non-Wi-Fi Kia EV6
 
 - **On-screen reminder when a USB Wi-Fi adapter needs a USB hub on Kia EV6** *(`#46`, reported by `@Blittz98` on 2023 Kia EV6 UK + Pixel 10 Pro XL)*:

@@ -722,6 +722,7 @@ struct Route {
     eta_hhmm: Option<(u8, u8)>,
     road: Option<String>,
     dest: Option<String>,
+    aa_charging_station: Option<AaChargingStation>,
     source: Option<String>,
     lane_index: Option<u16>,
     lanes_shown: bool,
@@ -1359,6 +1360,19 @@ impl Hud {
 
         if let Some(dest) = notif.destinations.last().filter(|s| !s.is_empty()) {
             self.route.dest = Some(dest.clone());
+        }
+        if let Some(cs) = notif.charging_station {
+            if self.route.aa_charging_station != Some(cs) {
+                self.route.aa_charging_station = Some(cs);
+                log!(
+                    "hud(aa): destination is EV charging station (max_power_kw={:?}, connectors={:?}/{:?})",
+                    cs.max_power_kw,
+                    cs.available_count,
+                    cs.connector_count
+                );
+            }
+        } else {
+            self.route.aa_charging_station = None;
         }
 
         let prev_m0 = self.route.maneuvers.get(&0).cloned();
@@ -2285,10 +2299,18 @@ struct AaNavStep {
     road_name: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AaChargingStation {
+    connector_count: Option<i32>,
+    available_count: Option<i32>,
+    max_power_kw: Option<i32>,
+}
+
 #[derive(Default)]
 struct AaNavNotification {
     steps: Vec<AaNavStep>,
     destinations: Vec<String>,
+    charging_station: Option<AaChargingStation>,
 }
 
 fn parse_aa_nav_step(buf: &[u8]) -> Option<AaNavStep> {
@@ -2366,11 +2388,27 @@ fn parse_aa_nav_notification(buf: &[u8]) -> Option<AaNavNotification> {
             (2, AaPbVal::Bytes(db)) => {
                 let mut dpos = 0;
                 while let Some((df, dv)) = aa_pb_next(db, &mut dpos)? {
-                    if let (1, AaPbVal::Bytes(ab)) = (df, dv) {
-                        let s = clean_aa_str(ab);
-                        if !s.is_empty() {
-                            out.destinations.push(s);
+                    match (df, dv) {
+                        (1, AaPbVal::Bytes(ab)) => {
+                            let s = clean_aa_str(ab);
+                            if !s.is_empty() {
+                                out.destinations.push(s);
+                            }
                         }
+                        (2, AaPbVal::Bytes(cb)) => {
+                            let mut cs = AaChargingStation::default();
+                            let mut cpos = 0;
+                            while let Some((cf, cv)) = aa_pb_next(cb, &mut cpos)? {
+                                match (cf, cv) {
+                                    (1, AaPbVal::Varint(v)) => cs.connector_count = Some(v as i32),
+                                    (2, AaPbVal::Varint(v)) => cs.available_count = Some(v as i32),
+                                    (3, AaPbVal::Varint(v)) => cs.max_power_kw = Some(v as i32),
+                                    _ => {}
+                                }
+                            }
+                            out.charging_station = Some(cs);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -4250,5 +4288,28 @@ mod tests {
         assert_eq!(parse_eta_hhmm("12:30 PM"), Some((12, 30)));
         assert_eq!(parse_eta_hhmm("16:53 Uhr"), Some((16, 53)));
         assert_eq!(parse_eta_hhmm("2026-12-24T08:15:00+01:00"), Some((8, 15)));
+
+        // 8. ChargingStationDetails submessage inside NavigationDestination (field 2).
+        let mut n6_chg = Vec::new();
+        {
+            let mut cs = Vec::new();
+            pb_tag_var(&mut cs, 1, 6);   // connector_count = 6
+            pb_tag_var(&mut cs, 2, 4);   // available_count = 4
+            pb_tag_var(&mut cs, 3, 350); // max_power_kw = 350
+            let mut dst = Vec::new();
+            pb_tag_bytes(&mut dst, 1, b"IONITY Fast Charger");
+            pb_tag_bytes(&mut dst, 2, &cs);
+            pb_tag_bytes(&mut n6_chg, 2, &dst);
+        }
+        let parsed = parse_aa_nav_notification(&n6_chg).expect("parse charging destination");
+        assert_eq!(parsed.destinations, vec!["IONITY Fast Charger".to_string()]);
+        assert_eq!(
+            parsed.charging_station,
+            Some(AaChargingStation {
+                connector_count: Some(6),
+                available_count: Some(4),
+                max_power_kw: Some(350),
+            })
+        );
     }
 }

@@ -159,6 +159,39 @@ pub async fn request_ctrl_disconnect(sock_path: &str, label: &str) -> bool {
     false
 }
 
+/// Non-destructively probe `aawireless.so`'s active `:5288` TCP socket via `PROBE\n` on
+/// `aa_ctrl.sock` (`TCP_INFO` retransmit / last-ACK / last-data check). If `:5288` is a dead
+/// zombie left behind after the phone turned off Wi-Fi without sending `FIN`/`RST`, `aawireless`
+/// immediately tears it down and replies `DEAD\n` (`Some(false)`). Replies `ALIVE\n` (`Some(true)`)
+/// when `:5288` is healthy, or `None` if the control socket did not answer.
+pub async fn probe_ctrl_session_alive(sock_path: &str) -> Option<bool> {
+    if sock_path.is_empty() {
+        return None;
+    }
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(400), UnixStream::connect(sock_path)).await
+    else {
+        return None;
+    };
+    let io_res = tokio::time::timeout(Duration::from_millis(800), async {
+        stream.write_all(b"PROBE\n").await?;
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).await?;
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf[..n]).into_owned())
+    })
+    .await;
+    if let Ok(Ok(reply)) = io_res {
+        if reply.contains("DEAD") {
+            crate::log!("AA probe: zombie :5288 session detected and torn down via {sock_path}");
+            return Some(false);
+        }
+        if reply.contains("ALIVE") {
+            return Some(true);
+        }
+    }
+    None
+}
+
 /// Classify raw initial RFCOMM payload bytes as CarPlay (iAP2) or Android Auto (WPP).
 pub fn classify_bytes(data: &[u8]) -> Option<SppProto> {
     if data.starts_with(&[0xFF, 0x55]) || data.windows(IAP2_DETECT.len()).any(|w| w == IAP2_DETECT) {
@@ -304,6 +337,10 @@ impl PhoneCache {
     pub fn get(&self, mac_or_path: &str) -> Option<SppProto> {
         let mac = extract_mac(mac_or_path)?;
         self.entries.iter().rev().find(|(m, _)| m == &mac).map(|(_, p)| *p)
+    }
+
+    pub fn most_recent_mac(&self) -> Option<String> {
+        self.entries.last().map(|(m, _)| m.clone())
     }
 
     pub fn record(&mut self, mac_or_path: &str, proto: SppProto) {
@@ -1032,6 +1069,31 @@ mod tests {
 
         assert!(request_ctrl_disconnect(sock_path.to_str().unwrap(), "Android Auto").await);
         srv.await.expect("server task");
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn probe_ctrl_session_alive_parses_alive_and_dead_replies() {
+        let missing = std::env::temp_dir().join(format!("iap2bt-probe-miss-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(probe_ctrl_session_alive(missing.to_str().unwrap()).await, None);
+
+        let sock_path = std::env::temp_dir().join(format!("iap2bt-probe-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind probe sock");
+        let srv = tokio::spawn(async move {
+            for reply in [&b"ALIVE\n"[..], &b"DEAD\n"[..]] {
+                let (mut s, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 32];
+                let n = s.read(&mut buf).await.expect("read");
+                assert_eq!(&buf[..n], b"PROBE\n");
+                s.write_all(reply).await.expect("write");
+            }
+        });
+
+        assert_eq!(probe_ctrl_session_alive(sock_path.to_str().unwrap()).await, Some(true));
+        assert_eq!(probe_ctrl_session_alive(sock_path.to_str().unwrap()).await, Some(false));
+        srv.await.expect("probe server");
         let _ = std::fs::remove_file(&sock_path);
     }
 

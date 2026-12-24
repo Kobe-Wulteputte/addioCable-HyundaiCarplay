@@ -937,6 +937,54 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 	return 1;
 }
 
+/* Non-destructive TCP liveness probe for an active :5288 Wireless AA socket (`PROBE\n` on
+ * AAW_CTRL_SOCK). Called by iap2bt ONLY when the same Android phone opens a fresh Bluetooth WPP
+ * RFCOMM channel while `/run/iap2bt/aa.active` is still set (e.g. the user toggled Wi-Fi & BT
+ * OFF->ON on the phone within PeriodicPingChecker's 15 s timeout, leaving a zombie ESTABLISHED
+ * :5288 socket in /proc/net/tcp with no FIN/RST).
+ * Returns 1 if :5288 is genuinely alive and receiving ACKs/data, or 0 if dead/unreachable. */
+static int probe_aa_tcp_alive(const AawSyms *syms, void *aa_main)
+{
+	if (!syms->is_aap_est || syms->is_aap_est(aa_main) == 0) {
+		return 0;
+	}
+	int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
+	if (tfd < 0) {
+		return 0;
+	}
+	struct sockaddr_storage peer;
+	socklen_t plen = sizeof(peer);
+	if (getpeername(tfd, (struct sockaddr *)&peer, &plen) != 0) {
+		return 0;
+	}
+#ifdef TCP_INFO
+	struct tcp_info ti;
+	memset(&ti, 0, sizeof(ti));
+	socklen_t tilen = sizeof(ti);
+	if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
+	    tilen >= offsetof(struct tcp_info, tcpi_last_ack_recv) + sizeof(uint32_t)) {
+		if (ti.tcpi_state != TCP_ESTABLISHED) {
+			cpaac_log_ext("aaw: PROBE fd=%d state=%u != ESTABLISHED -> DEAD",
+				      tfd, (unsigned)ti.tcpi_state);
+			return 0;
+		}
+		/* PeriodicPingChecker sends a GAL PingRequest every 1 s; if the phone's Wi-Fi turned
+		 * off without FIN/RST, Linux enters TCP retransmission within ~200-400 ms
+		 * (tcpi_retransmits > 0 / tcpi_backoff > 0) or stops receiving ACKs/data (> 3500 ms). */
+		if (ti.tcpi_retransmits > 0 || ti.tcpi_backoff > 0 ||
+		    (ti.tcpi_unacked > 0 && ti.tcpi_last_ack_recv > 900) ||
+		    ti.tcpi_last_data_recv > 3500) {
+			cpaac_log_ext("aaw: PROBE fd=%d dead/zombie TCP (retrans=%u backoff=%u unacked=%u last_data=%u ms last_ack=%u ms) -> tearing down",
+				      tfd, (unsigned)ti.tcpi_retransmits, (unsigned)ti.tcpi_backoff,
+				      (unsigned)ti.tcpi_unacked, (unsigned)ti.tcpi_last_data_recv,
+				      (unsigned)ti.tcpi_last_ack_recv);
+			return 0;
+		}
+	}
+#endif
+	return 1;
+}
+
 static int open_raw_pty(char *slave_path, size_t slave_cap)
 {
 	int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -2456,11 +2504,21 @@ static void *aaw_thread(void *arg)
 					ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
 					if (n > 0) cmd[n] = '\0';
 				}
-				if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
-					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
-								&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+				if (strstr(cmd, "PROBE") != NULL) {
+					if (probe_aa_tcp_alive(&syms, aa_main)) {
+						(void)!write(cfd, "ALIVE\n", 6);
+					} else {
+						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+						(void)!write(cfd, "DEAD\n", 5);
+					}
+				} else {
+					if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
+						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+					}
+					(void)!write(cfd, "OK\n", 3);
 				}
-				(void)!write(cfd, "OK\n", 3);
 				close(cfd);
 			}
 			continue;
