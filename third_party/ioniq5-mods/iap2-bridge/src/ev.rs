@@ -54,6 +54,7 @@ const SOH_UNKNOWN_PCT: u8 = 94;
 const SOH_PCT: std::ops::RangeInclusive<u8> = 50..=100;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 /// 12 V battery voltage for the IONIQ Tools split panel, only there while the CAN bus is live.
+#[cfg(target_os = "linux")]
 const TMP_12V_FILE: &str = "/run/iap2bt/ev-12v";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
@@ -1862,8 +1863,11 @@ pub async fn follow_live(
         tokio::time::sleep(FOLLOW_EVERY).await;
         if last_frame.is_some_and(|t| t.elapsed() >= BUS_QUIET) {
             last_frame = None;
-            if tel.forget_live_climate() && fixed_soc.or(tel.soc_pct).is_some() {
-                write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
+            if tel.forget_live_climate() {
+                let _ = std::fs::remove_file(TMP_12V_FILE);
+                if fixed_soc.or(tel.soc_pct).is_some() {
+                    write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
+                }
             }
         }
         if fixed_soc.is_none() {

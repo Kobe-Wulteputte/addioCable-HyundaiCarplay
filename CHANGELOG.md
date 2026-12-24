@@ -4,6 +4,23 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.25 — 2026-12-24 — Live Battery Temperature & 12V System Voltage on Hyundai IONIQ 6 & [`IONIQ Tools v2.8.2`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.2)
+
+- **Live HV battery temperature & 12V system voltage on the Hyundai IONIQ 6** *(contributed & car-verified by `@Kobe-Wulteputte` in PR #48)*:
+  - Decodes the IONIQ 6's 29-bit CAN-FD battery temperature (`0x0BC2FA02` byte 2) and feeds it to both Apple Maps / Android Auto EV telemetry and the Split-Screen EV Dashboard, while filtering out zeroed gateway copies on `can0` so genuine temperatures never flicker to `0 °C`.
+  - Decodes the IONIQ 6's live 12V DC/DC converter voltage (`0x09425502` byte 1 on `can1`, e.g. `14.2 V`) and publishes `/run/iap2bt/ev-12v` while the CAN bus is active (removing it automatically when the bus goes quiet).
+- **Bundles [`IONIQ Tools v2.8.2`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.2)** *(contributed & car-verified by `@Kobe-Wulteputte` in `ioniqApp#15`)* in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Populates all previously blank (`--`) **Split-Screen EV Dashboard** tiles on the **Hyundai IONIQ 6** (**Battery temp**, **Power & live graph**, **Energy left**, **Climate**, **Electronics**, **Trip distance & energy**, **Regen braking**, **Range at target `%`**, **Fast-charge time**, **Climate-off gain**, and live **12V battery** voltage in `V`).
+  - Suppresses false parked charging detection from BMS energy rebound after hard driving on the IONIQ 6 and improves trip-start capture when the odometer frame arrives after initial trip counters.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/ev.rs`: Subscribes `open_can_socket` to `0x0942_5502` (29-bit CAN-FD mask `0x1FFF_FFFF`), decodes `aux_battery_v` (`0.1 V` steps in `6.0..=16.0 V`) to `/run/iap2bt/ev-12v` (`TMP_12V_FILE`, unlinked on `forget_live_climate()` / `BUS_QUIET`), decodes `battery_temp_c` on `0x0BC2_FA02` as well as `0x2FC` while requiring a prior reading within `-2..+2 °C` before accepting `0 °C` (protecting against zeroed `can0` gateway copies), and adds `real_ioniq6_battery_temp_and_12v` (`107/107` unit tests pass).
+</details>
+
+---
+
 ## v1.2.24 — 2026-12-24 — Fix 3–8s Wireless CarPlay Audio/Screen Stalls from Broadcom `CYW88359` A-MPDU Block-Ack Watchdog Deadlocks
 
 - **Fixes periodic 3–8 second Wireless CarPlay audio dropouts & screen freezes during music playback on built-in Broadcom Wi-Fi head units** *(`#34`, reported with kernel trace by `@Fikatje` on 2021 Kia EV6 + iPhone 15 Pro / iOS 27.3)*:
