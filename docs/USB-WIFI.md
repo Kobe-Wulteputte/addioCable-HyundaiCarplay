@@ -1,7 +1,7 @@
 # Experimental USB Wi-Fi fallback
 
 Use the probe first. The installer requires the [supported firmware pair](SUPPORTED.md) (no adapter needs to be connected during the install)
-and an active `vbtd-51` or the verified 260128 `vbtd-63` (see the receive-tap
+and an active `vbtd-51` or supported `vbtd-63` (`260128` or `260820`; see the receive-tap
 section below).
 
 ## Read-only test
@@ -23,11 +23,13 @@ section below).
 ## vbtd-63 receive-tap patch (EV6)
 
 The tested `vbtd-51` SPP receive-tap patch is also built for the EV6's
-`vbtd-63` daemon (260128 rootfs, stock sha `c56b68fd…`, patched sha
-`d5f69219…`). All patch points were resolved from the binary's own dynamic
-symbol table and confirmed by disassembly; `VBTSppReceivedDataCfm` is 853
-bytes in both daemons, so the cave layout is identical. The profile ships in
-every bundle (`build/iap2-bridge/vbtd_patch_vbtd63.inc`).
+`vbtd-63` daemon (`260128` rootfs stock sha `c56b68fd…` -> patched sha
+`d5f69219…`, and `260820` rootfs stock sha `8de06ef7…` patched on-unit by
+`iap2bt patch-vbtd`'s self-verifying ELF64 `.dynsym` + instruction-anchor
+patcher). All patch points are resolved from the binary's own dynamic
+symbol table and verified against prologue and call-site anchors before
+patching (`VBTSppReceivedDataCfm` >= 818 bytes, `BrcmSpp_uipc_cback` prologue,
+and the unique `UIPC_Open_Client` call inside `BrcmSpp::BrcmSppRxOpenEvt`).
 
 On an EV6 (active `vbtd-63`) `preflight.sh` verifies the stock `vbtd-63` hash
 and reports `bluetooth: vbtd-63 patch`. The bridge then runs the same path as

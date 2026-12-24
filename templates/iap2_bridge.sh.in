@@ -161,6 +161,7 @@ VBTD_260128_NPATCH=$VBTD_NPATCH
 VBTD_260128_P0_OFF=$VBTD_P0_OFF; VBTD_260128_P0_LEN=$VBTD_P0_LEN; VBTD_260128_P0_HEX=$VBTD_P0_HEX
 VBTD_260128_P1_OFF=$VBTD_P1_OFF; VBTD_260128_P1_LEN=$VBTD_P1_LEN; VBTD_260128_P1_HEX=$VBTD_P1_HEX
 VBTD_260128_P2_OFF=$VBTD_P2_OFF; VBTD_260128_P2_LEN=$VBTD_P2_LEN; VBTD_260128_P2_HEX=$VBTD_P2_HEX
+VBTD63_260820_STOCK_SHA=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b
 VBTD_FW_BUILD=260128
 select_vbtd_profile(){
   # Resolve the stock daemon path once and cache it in VBTD_STOCK_PATH: after patch_vbtd installs
@@ -212,6 +213,13 @@ select_vbtd_profile(){
       eval "VBTD_P${_pi}_HEX=\$VBTD_VBTD63_P${_pi}_HEX"
       _pi=$((_pi+1))
     done
+  elif [ "$_ss" = "$VBTD63_260820_STOCK_SHA" ]; then
+    # EV6 260820 rootfs, vbtd-63 active Bluetooth daemon: patched on-unit by `iap2bt patch-vbtd`
+    # (self-verifying ELF64 .dynsym + instruction-anchor patcher).
+    VBTD_FW_BUILD=260820-63
+    VBTD_STOCK_SHA=$VBTD63_260820_STOCK_SHA
+    VBTD_PATCHED_SHA=$(cat "$B/vbtd-51.patched.sha" "$OM/iap2/vbtd63-patched.sha" 2>/dev/null | head -n 1)
+    VBTD_NPATCH=0
   else
     VBTD_FW_BUILD=260128
     VBTD_STOCK_SHA=$VBTD_260128_STOCK_SHA
@@ -270,7 +278,28 @@ patch_vbtd(){
   # Record the stock daemon so unbind_vbtd restores the right /tmp/vbtd target (vbtd-51 or vbtd-63).
   printf '%s\n' "$stock" > "$R/vbtd.stock" 2>/dev/null || true
   how=reused
-  if [ "$(sha "$B/vbtd-51.patched")" != "$VBTD_PATCHED_SHA" ]; then
+  if [ "$VBTD_NPATCH" -eq 0 ]; then
+    if [ -z "$VBTD_PATCHED_SHA" ] || [ "$(sha "$B/vbtd-51.patched")" != "$VBTD_PATCHED_SHA" ]; then
+      how=built
+      _pbin="$B/iap2bt"
+      [ -x "$_pbin" ] || _pbin="$(dirname "$0")/iap2bt"
+      [ -x "$_pbin" ] || { L "iap2bt missing for dynamic vbtd patch - ABORT"; return 1; }
+      _psha=$("$_pbin" patch-vbtd "$stock" "$B/vbtd-51.patched" 2>>"$LOG") || {
+        L "iap2bt patch-vbtd failed on $stock - ABORT"
+        return 1
+      }
+      s=$(sha "$B/vbtd-51.patched")
+      [ -n "$_psha" ] && [ "$s" = "$_psha" ] || {
+        L "dynamic patched vbtd sha mismatch ($s vs $_psha) - ABORT"
+        return 1
+      }
+      VBTD_PATCHED_SHA=$_psha
+      printf '%s\n' "$_psha" > "$B/vbtd-51.patched.sha" 2>/dev/null || true
+      if [ "$(cat "$OM/iap2/vbtd63-patched.sha" 2>/dev/null)" != "$_psha" ]; then
+        printf '%s\n' "$_psha" > "$OM/iap2/vbtd63-patched.sha" 2>/dev/null || true
+      fi
+    fi
+  elif [ "$(sha "$B/vbtd-51.patched")" != "$VBTD_PATCHED_SHA" ]; then
     how=built
     cp "$stock" "$B/vbtd-51.patched" || { L "copy vbtd failed"; return 1; }
     i=0
@@ -1606,7 +1635,7 @@ boot_cache_save(){
   chmod 600 "$BOOTC" "$BOOTAP" 2>/dev/null; echo 0 > "$TRIAL"
 }
 # vbtd is actually running the patched image (verify running exe sha, not path/inode equality)
-vbtd_patched(){ p=$(vbtd_pid); [ -n "$p" ] && [ "$(sha "/proc/$p/exe")" = "$VBTD_PATCHED_SHA" ]; }
+vbtd_patched(){ p=$(vbtd_pid); [ -n "$p" ] && [ -n "${VBTD_PATCHED_SHA:-}" ] && [ "$(sha "/proc/$p/exe")" = "$VBTD_PATCHED_SHA" ]; }
 # The Wi-Fi driver is blacklisted for autoloading; the OEM Wi-Fi manager loads it like this, but only
 # once /tmp/no_unece exists (some time into the boot) - we do not wait for that.
 load_wifi(){

@@ -11,6 +11,7 @@ SKIP_WIFI=${SKIP_WIFI:-0}
 VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
 VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
 VBTD63_SHA_260128=c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9
+VBTD63_SHA_260820=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b
 # The bridge's patched copies (build/iap2-bridge/vbtd_patch*.inc): the fast boot path runs them as a
 # real file at /tmp/vbtd, so an update over a running install finds one there instead of the symlink.
 VBTD_PATCHED_260128=7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc
@@ -104,13 +105,20 @@ if [ "$SKIP_WIFI" = "0" ]; then
 		active=$(readlink -f "$ROOT/tmp/vbtd" 2>/dev/null)
 		if [ ! -L "$ROOT/tmp/vbtd" ] && [ -f "$ROOT/tmp/vbtd" ]; then
 			# Accept a real file only when it is exactly the bridge's patched copy of a supported daemon.
-			case "$(hash "$ROOT/tmp/vbtd")" in
+			_tv=$(hash "$ROOT/tmp/vbtd")
+			_saved_p63=$(cat "$ROOT/rw_data/om/iap2/vbtd63-patched.sha" 2>/dev/null | head -n 1)
+			case "$_tv" in
 				"$VBTD63_PATCHED_260128")
 					active="$ROOT/app/bin/vbtd-63"
 					say "bluetooth: the bridge's patched vbtd-63 is running (update over an existing install)" ;;
 				"$VBTD_PATCHED_260128"|"$VBTD_PATCHED_260820")
 					active="$VBTD"
 					say "bluetooth: the bridge's patched vbtd-51 is running (update over an existing install)" ;;
+				*)
+					if [ -n "$_saved_p63" ] && [ "$_tv" = "$_saved_p63" ]; then
+						active="$ROOT/app/bin/vbtd-63"
+						say "bluetooth: the bridge's patched vbtd-63 is running (update over an existing install)"
+					fi ;;
 			esac
 		fi
 		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
@@ -118,6 +126,12 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			say "vbtd-63 sha256: $v63"
 			case "$v63" in
 				"$VBTD63_SHA_260128") ;;
+				"$VBTD63_SHA_260820")
+					_iap2bt="$(dirname "$0")/../iap2/iap2bt"
+					if [ -z "$ROOT" ] && [ -x "$_iap2bt" ]; then
+						"$_iap2bt" patch-vbtd --verify "$ROOT/app/bin/vbtd-63" ||
+							fail "stock vbtd-63 ($FW_BUILD $v63) failed ELF patch anchor verification"
+					fi ;;
 				*) fail "stock vbtd-63 ($FW_BUILD $v63) is not a supported daemon build yet" ;;
 			esac
 			# The standalone vbtd-63 receive-tap patch (same shape as vbtd-51).

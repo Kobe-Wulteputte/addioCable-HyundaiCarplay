@@ -25,6 +25,7 @@ mod receiver;
 mod sniff;
 mod tunnel;
 mod vbtd;
+mod vbtd_patch;
 mod wlcmd;
 
 use std::collections::HashMap;
@@ -3378,6 +3379,9 @@ async fn main() {
             std::process::exit(rc);
         }
         return;
+    }
+    if mode == "patch-vbtd" {
+        std::process::exit(vbtd_patch::cli(&args[2.min(args.len())..]));
     }
     if mode == "wlcmd" {
         let iface = args.get(2).map(String::as_str).unwrap_or("wlan0");

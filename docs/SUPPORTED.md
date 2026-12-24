@@ -25,7 +25,7 @@ Check **Software Version**:
 | **Hyundai i30 Sedan / i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`)** | `260128` / `260820` | Verified | Verified | 2D cluster (auto-detected via `CANService` / `VBTConfig`) | **Verified** |
 | **Other Linux Gen5W_L cars** with matching software & Wi-Fi chip | `260128` / `260820` | Supported | Supported | Auto-detected (`2d` vs `3gen` via `CANService`) | Allowed by safety check |
 | **Older or newer Gen5W_L builds** (not `260128` / `260820`) | Other | — | — | — | **Blocked by safety check** *(update car firmware or port via `docs/REPRODUCE.md`)* |
-| **[USB Wi-Fi fallback](USB-WIFI.md)** *(e.g. non-Wi-Fi Kia EV6)* | Matching pair and active `vbtd-51` or 260128 `vbtd-63` | Car-verified (EV6, 260128, iPhone XS iOS 17) | Car-verified (EV6, 260128, Archer T3U through a USB hub) | Early HUD filter skipped | **Experimental (EV6 car-verified)**. See [vbtd-63 receive-tap patch](USB-WIFI.md#vbtd-63-receive-tap-patch-ev6). |
+| **[USB Wi-Fi fallback](USB-WIFI.md)** *(e.g. non-Wi-Fi Kia EV6)* | Matching pair (`260128` or `260820`) and active `vbtd-51` or `vbtd-63` | Car-verified (EV6, 260128, iPhone XS iOS 17) | Car-verified (EV6, 260128, Archer T3U through a USB hub) | Early HUD filter skipped | **Experimental (EV6 260128 car-verified; 260820 `vbtd-63` supported)**. See [vbtd-63 receive-tap patch](USB-WIFI.md#vbtd-63-receive-tap-patch-ev6). |
 | **Android-based Gen5W** or **ccNC** head units | Any | — | — | — | **Not supported** *(completely different OS/hardware)* |
 
 ---

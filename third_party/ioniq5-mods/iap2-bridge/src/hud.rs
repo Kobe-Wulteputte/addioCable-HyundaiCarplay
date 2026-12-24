@@ -376,20 +376,56 @@ fn roundabout_for_profile(exit_angle: Option<i16>, left_hand: bool, profile: Pro
 }
 
 /// CarPlay maneuver types (the numbering of LIVI's livi-aa-stack ManeuverType) to 3rd-gen look.
+#[cfg(test)]
 pub fn look(m: &RouteGuidanceManeuverUpdate) -> Look {
     look_for_profile(m, Profile::Gen3)
 }
 
 /// CarPlay maneuver types mapped per cluster generation (`Gen3` vs `Classic2D`).
+#[cfg(test)]
 pub fn look_for_profile(m: &RouteGuidanceManeuverUpdate, profile: Profile) -> Look {
+    look_for_profile_with_side(m, profile, false)
+}
+
+/// CarPlay maneuver types mapped per cluster generation (`Gen3` vs `Classic2D`), with a route-level
+/// `route_left_hand` fallback when an individual maneuver omits `driving_side`.
+pub fn look_for_profile_with_side(
+    m: &RouteGuidanceManeuverUpdate,
+    profile: Profile,
+    route_left_hand: bool,
+) -> Look {
     let l = |code, arrow| Look { code, arrow, mode: 0x0D };
-    let left_hand = m.driving_side == Some(1);
+    let left_hand = m.driving_side.map(|d| d == 1).unwrap_or(route_left_hand);
     let uturn = match profile {
         Profile::Gen3 => {
             if left_hand { Look { code: 0x49, arrow: 0x0C, mode: 0x1F } } else { Look { code: 0x48, arrow: 0x24, mode: 0x1F } }
         }
         // 2D AppNavi has only 0x48 for far U-turn (0x49 is 3D-High only); near is 0x1F + 0x0C/0x24.
         Profile::Classic2D => Look { code: 0x48, arrow: if left_hand { 0x0C } else { 0x24 }, mode: 0x1F },
+    };
+    let off_ramp_right = match profile {
+        Profile::Gen3 => l(0xA4, 0x06),
+        Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+    };
+    let off_ramp_left = match profile {
+        Profile::Gen3 => l(0xA4, 0x2A),
+        Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
+    };
+    let highway_right = match profile {
+        Profile::Gen3 => l(0x42, 0x03),
+        Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+    };
+    let highway_left = match profile {
+        Profile::Gen3 => l(0x47, 0x2D),
+        Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
+    };
+    let ramp_angle_right = match profile {
+        Profile::Gen3 => l(0x42, 0x06),
+        Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+    };
+    let ramp_angle_left = match profile {
+        Profile::Gen3 => l(0x47, 0x2A),
+        Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
     };
     let arrive = Look { code: 0x71, arrow: 0x00, mode: 0x71 };
     match m.maneuver_type.unwrap_or(0) {
@@ -398,36 +434,34 @@ pub fn look_for_profile(m: &RouteGuidanceManeuverUpdate, profile: Profile) -> Lo
         4 | 18 | 26 => uturn,                  // U-turn, U-turn to route, U-turn when possible
         6 | 7 | 28..=46 => roundabout_for_profile(m.exit_angle, left_hand, profile),
         19 => roundabout_for_profile(Some(180), left_hand, profile), // roundabout U-turn
-        8 | 23 => match profile {              // off ramp, off ramp right
-            Profile::Gen3 => l(0xA4, 0x06),
-            Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+        // Generic `RampOff` (`8`): Apple Maps emits `8` (rather than `22`/`23`) for standard
+        // motorway exits. Honor explicit signed `exit_angle` first (`< 0` left, `> 0` right), then
+        // `driving_side` (`left_hand == true` exits left in RHD/LHT countries; right in LHD/RHT).
+        8 => match m.exit_angle {
+            Some(a) if a <= -5 => off_ramp_left,
+            Some(a) if a >= 5 => off_ramp_right,
+            _ => if left_hand { off_ramp_left } else { off_ramp_right },
         },
-        22 => match profile {                  // off ramp left
-            Profile::Gen3 => l(0xA4, 0x2A),
-            Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
-        },
+        23 => off_ramp_right,                  // off ramp right
+        22 => off_ramp_left,                   // off ramp left
         10 | 12 | 24 | 25 | 27 => arrive,      // end of navigation, arrived (left/right), end of directions
-        13 | 52 => match profile {             // keep left, change highway left
-            Profile::Gen3 => l(0x47, 0x2D),
-            Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
-        },
-        14 | 53 => match profile {             // keep right, change highway right
-            Profile::Gen3 => l(0x42, 0x03),
-            Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
-        },
+        13 | 52 => highway_left,               // keep left, change highway left
+        14 | 53 => highway_right,              // keep right, change highway right
         47 => l(0x45, 0x1E),                   // sharp left
         48 => l(0x44, 0x12),                   // sharp right
         49 => l(0x47, 0x2A),                   // slight left
         50 => l(0x42, 0x06),                   // slight right
-        9 | 51 => match m.exit_angle.unwrap_or(0) {
-            a if a >= 15 => match profile {
-                Profile::Gen3 => l(0x42, 0x06),
-                Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
-            },
-            a if a <= -15 => match profile {
-                Profile::Gen3 => l(0x47, 0x2A),
-                Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
-            },
+        // Generic `ChangeHighway` (`51`): use signed `exit_angle` when given, or `driving_side`
+        // when the phone omits `exit_angle` (explicit `Some(0)` stays straight).
+        51 => match m.exit_angle {
+            Some(a) if a >= 5 => ramp_angle_right,
+            Some(a) if a <= -5 => ramp_angle_left,
+            None => if left_hand { highway_left } else { highway_right },
+            Some(_) => l(0x41, 0x00),
+        },
+        9 => match m.exit_angle.unwrap_or(0) {
+            a if a >= 10 => ramp_angle_right,
+            a if a <= -10 => ramp_angle_left,
             _ => l(0x41, 0x00),
         },
         _ => l(0x41, 0x00),                    // straight, follow road, ferries, ...
@@ -736,6 +770,14 @@ impl Route {
         self.source
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains("google"))
+    }
+
+    /// True when maneuvers on the active route report left-hand traffic (`driving_side == Some(1)`)
+    /// without conflicting right-hand (`Some(0)`) tags, providing a fallback if an individual step
+    /// omits `driving_side`.
+    fn route_left_hand(&self) -> bool {
+        self.maneuvers.values().any(|m| m.driving_side == Some(1))
+            && !self.maneuvers.values().any(|m| m.driving_side == Some(0))
     }
 
     /// Active slice of `self.current`, skipping any leading `ProceedToRoute` (`maneuver_type == 11`)
@@ -1876,12 +1918,13 @@ impl Hud {
             return Some(f);
         }
         let arrived = r.state == Some(2);
+        let route_lht = r.route_left_hand();
         let (cur, list_base) = r.primary_and_list_base(arrived);
         let m = cur.and_then(|i| r.maneuvers.get(&i));
         let lk = if arrived {
             Look { code: 0x71, arrow: 0, mode: 0x71 }
         } else if let Some(m) = m {
-            look_for_profile(m, self.profile)
+            look_for_profile_with_side(m, self.profile, route_lht)
         } else {
             // Active guidance (state 1/6) while the phone has not yet emitted a current maneuver
             // index or distance (e.g. Google Maps off-road / GPS lock phase): keep /run/om_hud_own
@@ -1982,7 +2025,11 @@ impl Hud {
                 f.street = (!street.is_empty()).then(|| text_street(&street));
                 let mut codes = vec![lk.code];
                 if !arrived {
-                    codes.extend((1..3).filter_map(next).map(|n| look(n).code));
+                    codes.extend(
+                        (1..3)
+                            .filter_map(next)
+                            .map(|n| look_for_profile_with_side(n, self.profile, route_lht).code),
+                    );
                 }
                 f.list = Some(text_list(&codes, &street));
                 if r.lanes_shown && !arrived {
@@ -2038,7 +2085,10 @@ impl Hud {
                     (1..3)
                         .map_while(|k| {
                             let n = next(k)?;
-                            Some((look_for_profile(n, self.profile).code, n.distance_between?))
+                            Some((
+                                look_for_profile_with_side(n, self.profile, route_lht).code,
+                                n.distance_between?,
+                            ))
                         })
                         .collect()
                 };
@@ -4311,5 +4361,74 @@ mod tests {
                 max_power_kw: Some(350),
             })
         );
+    }
+
+    #[test]
+    fn rhd_left_hand_traffic_motorway_off_ramp_and_highway_junctions() {
+        let mk_man = |i: u16, kind: u8, side: Option<u8>, angle: Option<i16>, between: Option<u32>, road: &str| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(road.into()),
+                distance_between: between,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: side,
+                junction_type: None,
+                junction_element_angles: Vec::new(),
+                exit_angle: angle,
+                linked_lane_guidance: None,
+                exit_info: Some("Exit 4".into()),
+            }
+        };
+
+        // 1. Classic2D (2025 Inster in Ireland, driving_side = Some(1) LHT):
+        //    Generic `RampOff` (8) must emit `0xAE` (fork/exit LEFT) far and `0x19` + `0x24` near,
+        //    while RHT (`driving_side = Some(0)` or `None` without LHT route) emits `0xAD` + `0x0C`.
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(1), None, None, "N52"), Profile::Classic2D),
+            Look { code: 0xAE, arrow: 0x24, mode: 0x19 }
+        );
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(0), None, None, "A3"), Profile::Classic2D),
+            Look { code: 0xAD, arrow: 0x0C, mode: 0x19 }
+        );
+        // Explicit signed `exit_angle` overrides default driving-side assumption (e.g. off-side exit):
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(0), Some(-30), None, "Left Exit"), Profile::Classic2D),
+            Look { code: 0xAE, arrow: 0x24, mode: 0x19 }
+        );
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(1), Some(30), None, "Right Exit"), Profile::Classic2D),
+            Look { code: 0xAD, arrow: 0x0C, mode: 0x19 }
+        );
+
+        // 2. Gen3 near-mode arrow direction on generic `RampOff` (8):
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(1), None, None, "N52"), Profile::Gen3),
+            Look { code: 0xA4, arrow: 0x2A, mode: 0x0D }
+        );
+        assert_eq!(
+            look_for_profile(&mk_man(0, 8, Some(0), None, None, "A3"), Profile::Gen3),
+            Look { code: 0xA4, arrow: 0x06, mode: 0x0D }
+        );
+
+        // 3. Full Inster 2D route with primary `RampOff` (8, `driving_side = None` omitted!) + next
+        //    `ChangeHighway` (51, `exit_angle = None`) + later LHT roundabout (`driving_side = Some(1)`):
+        //    `route_left_hand()` infers LHT for the whole route, so BOTH `0x115` and `0x49B F2` list
+        //    cards render `0xAE` (LEFT) instead of `0xAD` (RIGHT).
+        let mut h = Hud::new_for_car("", "auto", "Inster");
+        h.on_frame(&mk_man(0, 8, None, None, None, "N52").encode());
+        h.on_frame(&mk_man(1, 51, None, None, Some(2000), "M6").encode());
+        h.on_frame(&mk_man(2, 28, Some(1), Some(-90), Some(400), "R446").encode());
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.current_maneuver_list = Some(0u16.to_be_bytes().to_vec());
+        u.distance_to_maneuver = Some(4800);
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x115, [0xAE, 0x00, 0x00, 0xFF, 0x00, 0x04, 0x1F, 0xF8]));
+        assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0xAE, 0xAE, 0xC9]));
     }
 }

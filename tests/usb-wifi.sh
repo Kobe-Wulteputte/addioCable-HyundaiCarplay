@@ -31,7 +31,7 @@ cat > bin/sha256sum <<'SH'
 case "$1" in
     */vbtd-51) echo "${BT_HASH:-55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0}" ;;
     */vbtd-63) echo "${BT63_HASH:-c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9}" ;;
-    */libCarPlayAppFramework.so) echo e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2 ;;
+    */libCarPlayAppFramework.so) echo "${FW_HASH:-e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2}" ;;
     */tmp/vbtd) echo "${TMPVBTD_HASH:-unknown}" ;;
     *) if [ -n "${REAL_SHA256:-}" ]; then "$REAL_SHA256" "$@"; else shasum -a 256 "$@"; fi ;;
 esac
@@ -107,6 +107,21 @@ export TMPVBTD_HASH=bad
 refuse sh scripts/preflight.sh
 grep -q 'requires a supported active Bluetooth daemon' result
 unset TMPVBTD_HASH
+# EV6 260820 vbtd-63 (8de06ef7...) + update over running dynamic-patched vbtd-63:
+rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-63" tmp/vbtd
+BT_HASH=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16 \
+FW_HASH=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793 \
+BT63_HASH=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b \
+preflight 'bluetooth: vbtd-63 patch'
+rm -f tmp/vbtd; : > tmp/vbtd
+mkdir -p rw_data/om/iap2
+echo 1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff > rw_data/om/iap2/vbtd63-patched.sha
+BT_HASH=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16 \
+FW_HASH=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793 \
+BT63_HASH=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b \
+TMPVBTD_HASH=1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff \
+preflight 'patched vbtd-63 is running'
+rm -rf rw_data/om
 rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-51" tmp/vbtd
 
 sh payload.sh "$PWD"

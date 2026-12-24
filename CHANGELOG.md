@@ -4,6 +4,27 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.26 — 2026-12-24 — `260820` Kia EV6 USB Wi-Fi (`vbtd-63`) Support, Right-Hand-Drive Motorway Exit TBT Fix & [`IONIQ Tools v2.8.3`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.3)
+
+- **Supports non-Wi-Fi Kia EV6 units running `260820` firmware (`vbtd-63` `8de06ef7…`) with a USB Wi-Fi adapter** *(`#49`, reported with preflight log by `@mad-it` on Kia EV6 MY24 `260820`)*:
+  - Previously, the USB Wi-Fi fallback only knew the `260128` build of the EV6's `vbtd-63` Bluetooth service (`c56b68fd…`), so `260820` EV6 cars refused installation during the preflight check without modifying anything.
+  - `iap2bt` now includes a self-verifying on-car ELF64 `.dynsym` patcher (`iap2bt patch-vbtd`) that checks every required function symbol, size, prologue, and call site directly inside the car's stock `260820` `vbtd-63` binary during preflight and builds the patched Bluetooth service right on the head unit — no proprietary firmware files ever need to leave your car.
+- **Fixes motorway exit & highway junction Turn-by-Turn arrows pointing to the right instead of the left in right-hand-drive (left-hand traffic) countries** *(`#50`, reported with photos by `@sarukeevy` on 2025 Hyundai Inster in Ireland)*:
+  - For standard motorway exits (like `"Exit 4 — N52 to Mullingar"`), Apple Maps sends a generic `RampOff` maneuver with `driving_side = Left` rather than an explicit `RampOffLeft` code. Previously, generic `RampOff` was grouped with `RampOffRight`, drawing a right-hand exit arrow on the dashboard instead of a left-hand exit arrow in UK, Ireland, Australia, New Zealand, Japan, and other left-hand-traffic regions.
+  - Generic motorway exits (`RampOff`) and highway interchanges (`ChangeHighway`) now follow the maneuver's signed `exit_angle` first and `driving_side` (including a route-level left-hand-traffic fallback) when no angle is given, showing the proper left-side exit icon (`0xAE` / `0x24`) on left-hand-traffic roads while keeping right-side exits (`0xAD` / `0x0C`) on right-hand-traffic roads.
+- **Bundles [`IONIQ Tools v2.8.3`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.3)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`ioniqApp#16`, reported by `@formalistanbul`)*:
+  - Adds a **5-way Split-Screen EV Dashboard card selector** (**`Off` | `Energy` | `Compass` | `Clock` | `EV`**) in **IONIQ Control → Quick Controls** across all 6 languages (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**) so regional Gen5W_L trims that omit Hyundai's stock **Electricity Use** split-screen widget (such as Turkish-market IONIQ 6 `260820`) can host the live EV Dashboard on **Compass**, **Clock**, or **EV** instead — with live EV power telemetry enabled automatically.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/vbtd_patch.rs`, `src/main.rs`: Added `iap2bt patch-vbtd [--verify <stock_elf> | <stock_elf> <out_elf>]`, parsing ELF64 `.text`, `.dynsym`, `.dynstr`, `.rela.plt` (`R_X86_64_JUMP_SLOT`), and `.plt` (`ff 25 <disp32>` GOT match) to relocate the 817-byte `cave.s` template (10 `rel32` slots + `open_kick` at `+302`) after verifying `VBTSppReceivedDataCfm` (`st_size >= 818`, prologue `0x41`), `BrcmSpp_uipc_cback` (`41 57 41 56 41 55`), and the unique `lea rsi, [rip + BrcmSpp_uipc_cback]; call UIPC_Open_Client; test al, al` site inside `BrcmSpp::BrcmSppRxOpenEvt`. Verified bit-for-bit SHA-256 parity against `mkpatch_mac.py` on both `vbtd-51` (`7be16555…`) and `vbtd-63` (`d5f69219…`).
+- `scripts/preflight.sh`, `templates/iap2_bridge.sh.in`, `tests/usb-wifi.sh`: Added `VBTD63_SHA_260820` (`8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b`), run `iap2bt patch-vbtd --verify` during on-unit preflight, build `/rw_data/om/b/vbtd-51.patched` via `iap2bt patch-vbtd` when `VBTD_NPATCH=0`, and persist `vbtd63-patched.sha` once so `bootrun` and subsequent in-place updates recognize the running patched daemon.
+- `third_party/ioniq5-mods/iap2-bridge/src/hud.rs`: Split `maneuver_type` `8` (`RampOff`) from `23` (`RampOffRight`) and updated `51` (`ChangeHighway`) / `9` (`RampOn`) in `look_for_profile_with_side()`, adding `Route::route_left_hand()` fallback across primary and TBT-list maneuver lookups.
+</details>
+
+---
+
 ## v1.2.25 — 2026-12-24 — Live Battery Temperature & 12V System Voltage on Hyundai IONIQ 6 & [`IONIQ Tools v2.8.2`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.2)
 
 - **Live HV battery temperature & 12V system voltage on the Hyundai IONIQ 6** *(contributed & car-verified by `@Kobe-Wulteputte` in PR #48)*:
