@@ -1826,11 +1826,12 @@ pub async fn follow_live(
                                         if should_log {
                                             let clu_soc = tel.soc_pct.map(|s| s.floor() as u32);
                                             log!(
-                                                "ev: can {} -> raw_soc={:?}% cluster_soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={})",
+                                                "ev: can {} -> raw_soc={:?}% cluster_soc={:?}% range={:?}km battery={}Wh chg={} (raw={:?} dc={} ac={})",
                                                 can_iface.trim(),
                                                 tel.soc_pct,
                                                 clu_soc,
                                                 tel.range_km,
+                                                tel.effective_capacity_wh(&profile),
                                                 tel.is_charging(),
                                                 tel.charging,
                                                 tel.dc_charging,
