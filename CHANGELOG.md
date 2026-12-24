@@ -4,6 +4,24 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.24 — 2026-12-24 — Fix 3–8s Wireless CarPlay Audio/Screen Stalls from Broadcom `CYW88359` A-MPDU Block-Ack Watchdog Deadlocks
+
+- **Fixes periodic 3–8 second Wireless CarPlay audio dropouts & screen freezes during music playback on built-in Broadcom Wi-Fi head units** *(`#34`, reported with kernel trace by `@Fikatje` on 2021 Kia EV6 + iPhone 15 Pro / iOS 27.3)*:
+  - By default, the head unit's stock Broadcom Wi-Fi driver (`bcmdhd.ko`) tunes the built-in `CYW88359` radio for large background map/OTA downloads (bundling up to **48 Wi-Fi frames** per burst in a **64-frame** acknowledgement window with 5 GHz TX Beamforming enabled, and leaving the chip's internal roaming scanner active on `wlan0`).
+  - When a brief RF fade or phone Wi-Fi/Bluetooth/UWB coexistence slot drops a single acknowledgement, that deep 48/64-frame queue can stall inside the chip until its internal hardware watchdog tears down and resets the queue 3–5 seconds later — freezing CarPlay audio and video for several seconds at a time.
+  - `addioCable` now switches the `CYW88359` hotspot into Broadcom's **low-latency real-time projection profile** (8-frame bursts, 16-frame Block-Ack window, TX Beamforming & frameburst off, constantly-awake `PM 0`, and firmware roaming disabled both before and after hotspot startup) so brief RF hiccups recover in milliseconds instead of stalling for 3–8 seconds.
+- **Fixes 20 MHz (`no-vht`) / 40 MHz bandwidth cap ordering on `CYW88359` radios** *(`#34`)*: Applies `vhtmode` before `bw_cap 5g` (and `mimo_bw_cap 0` for `no-vht`) so single-channel 20 MHz fallback (`no-vht`) applies cleanly when requested.
+
+<details>
+<summary>Technical details</summary>
+
+- Root cause verified directly in `@Fikatje`'s `dmesg` (`EVENT_LOG_TAG_WL_ERROR` `tag=56` at exact stall timestamps `397.65 s`, `482.71..485.65 s` -> `cpaac` `margin -2720 ms`, and `523.74..523.85 s` -> `AirPlayReceiverSessionScreen Late frame 2743 ms`): `CYW88359` (`4359b1`, FW `9.40.112.10`) logged `wlc_ampdu_cleanup_tid_ini` (`0x000bb4d9`, `fmt=0d48`) + `wlc_send_delba(..., DOT11_RC_TIMEOUT = 0x27)` (`0x000bb83b`, `fmt=0d40`) + `wlc_ampdu_dotxstatus: bail: bad ini or ba_state (-1)` (`0x001d6ffc`, `fmt=35a4`) across `TID 0`, `TID 4`, and `TID 6` with 24–36 MPDUs in flight (`fmt=0d08`).
+- Disassembly of Gen5W_L `bcmdhd.ko` (`dhd_preinit_ioctls` `0x13324..0x1359c` vs `wl_android_set_miracast` `0x22887..0x22ac8` and `wl_android_set_roam_mode` `0x20856`) showed that `dhd_open -> dhd_preinit_ioctls` resets `ampdu_ba_wsize=64`, `ampdu_mpdu=48`, `ampdu_release=32`, `txbf=1`, and leaves `roam_off=0` on primary `wlan0` (`roam_off=1` was only set on virtual `p2p-*` interfaces at `0x4172a`), whereas Broadcom's own real-time projection mode sets `ampdu_mpdu=8`, `roam_off=1`, and `WLC_SET_PM=0`.
+- `templates/iap2_bridge.sh.in` (`apply_wl_ap_pre`, `chanim_apply`), `usb-control/payload.sh`, `scripts/collect_logs.sh`: Apply `ampdu_mpdu 8`, `ampdu_ba_wsize 16`, `ampdu_release 8`, `txbf 0`, `txbf_bfe_cap 0`, `txbf_bfr_cap 0`, `frameburst 0`, `PM 0`, and `SETROAMMODE 1` / `roam_off 1` both pre-SoftAP and post-SoftAP (surviving `dhd_preinit_ioctls` and taking effect prior to station `ADDBA`), order `vhtmode` before `bw_cap 5g`, add `ampdu-stock` / `ampdu-lowlat` A/B markers, and collect the new `wl` parameters in diagnostic reports.
+</details>
+
+---
+
 ## v1.2.23 — 2026-12-24 — Add "Apps" ("Ultra Light") CarPlay Climate Style (`Classic` | `Apps` | `Ultra`) & [`IONIQ Tools v2.8.1`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.1)
 
 - **New middle CarPlay Climate Style option: `Apps` ("Ultra Light")** *(`#40`, requested & verified by `@Th0masDB` on Hyundai IONIQ 6)*:

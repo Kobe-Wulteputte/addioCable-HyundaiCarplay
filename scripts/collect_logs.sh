@@ -529,7 +529,7 @@ redact_file() {
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true
 	}
 	if command -v wl >/dev/null 2>&1; then
-		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/wme_apsd/scansuppress/chanim_stats/assoclist --"
+		echo "-- wl status/rate/chanspec/chanim_mode/bw_cap/vhtmode/mpc/PM/wme_apsd/scansuppress/ampdu_mpdu/ampdu_ba_wsize/txbf/frameburst/chanim_stats/assoclist --"
 		wl -i wlan0 status 2>&1 || true
 		wl -i wlan0 rate 2>&1 || true
 		wl -i wlan0 chanspec 2>&1 || true
@@ -537,8 +537,13 @@ redact_file() {
 		wl -i wlan0 bw_cap 5g 2>&1 || true
 		wl -i wlan0 vhtmode 2>&1 || true
 		wl -i wlan0 mpc 2>&1 || true
+		wl -i wlan0 PM 2>&1 || true
 		wl -i wlan0 wme_apsd 2>&1 || true
 		wl -i wlan0 scansuppress 2>&1 || true
+		wl -i wlan0 ampdu_mpdu 2>&1 || true
+		wl -i wlan0 ampdu_ba_wsize 2>&1 || true
+		wl -i wlan0 txbf 2>&1 || true
+		wl -i wlan0 frameburst 2>&1 || true
 		wl -i wlan0 chanim_stats 2>&1 | head -n 6 || true
 		wl -i wlan0 assoclist 2>&1 || true
 	elif [ -x "$RW_OM/iap2/iap2bt" ]; then
