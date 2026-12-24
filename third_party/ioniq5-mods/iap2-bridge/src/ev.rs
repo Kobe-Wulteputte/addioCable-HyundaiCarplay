@@ -1267,7 +1267,8 @@ impl EvTelemetry {
                             self.dc_charging = dc == 1;
                         }
                     }
-                    if id == 0x25C && data.len() >= 6 {
+                    // Not checked on a 2D car (Inster)
+                    if (id == 0x25C || !is_2d) && data.len() >= 6 {
                         let units = u16::from_le_bytes([data[4], data[5]]);
                         if units != 0 && units != 0xFFFF {
                             self.bms_energy_wh = Some(u32::from(units) * 2);
@@ -2332,6 +2333,27 @@ mod tests {
         }
         assert!(tel.forget_live_climate());
         assert_eq!((tel.battery_temp_c, tel.aux_battery_v), (None, None));
+    }
+
+    #[test]
+    fn real_ioniq6_learns_the_capacity_from_09425a02() {
+        // IONIQ 6 drive, 2026-12-24: 85.5 % and 61,732 Wh, the can0 copy has the same energy
+        let auto = EvProfile::from_params(None, None, "metric", false);
+        for energy in [[0, 0, 0x20, 0, 0x92, 0x78, 0, 0], [0, 0, 0x20, 0, 0x92, 0x78, 0x0E, 0]] {
+            let mut tel = EvTelemetry::default();
+            assert!(tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, 0xAB]));
+            assert_eq!(tel.effective_capacity_wh(&auto), 77_400);
+            assert!(tel.apply_can_frame(false, false, 0x8942_5A02, &energy));
+            assert_eq!(tel.effective_capacity_wh(&auto), 72_000);
+            // A battery size the user has chosen stays
+            let preset = EvProfile::from_params(Some(72.6), None, "metric", false);
+            assert_eq!(tel.effective_capacity_wh(&preset), 72_600);
+        }
+        // Not checked on a 2D car
+        let mut inster = EvTelemetry::default();
+        inster.apply_can_frame(true, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, 0xAB]);
+        inster.apply_can_frame(true, false, 0x8942_5A02, &[0, 0, 0x20, 0, 0x92, 0x78, 0, 0]);
+        assert_eq!(inster.learned_capacity_wh, None);
     }
 
     #[test]
