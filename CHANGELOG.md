@@ -4,6 +4,25 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.21 — 2026-12-24 — Fix Wireless Android Auto Drop After 2–3 Seconds (`v1.2.18` Regression), Live `2D` CarPlay Climate (`Elantra CN7_PE` / `Inster`) & `IONIQ Tools v2.7.7`
+
+- **Fixes Wireless Android Auto disconnecting 2–3 seconds after connecting on built-in Wi-Fi head units** *(`#42`, reported by `@blfarkas` & `@AragornZH` on Hyundai IONIQ 5)*:
+  - `v1.2.18` added a background check to detect when an Android phone turned off Wi-Fi without closing its previous session. On head units with built-in Broadcom Wi-Fi (`IONIQ 5`, `IONIQ 6`, `Inster`, `Elantra`, `Kona`), Linux's generic `iw station dump` returns an empty station list in hotspot mode even while your phone is actively connected — causing `v1.2.18`–`v1.2.20` to think the phone had left the hotspot after 2 seconds and disconnect Wireless Android Auto.
+  - `addioCable` now checks Broadcom's native hotspot station table (`wl assoclist`) first (falling back to `iw station dump` only on external USB Wi-Fi adapters), and also requires a client to have been observed on the hotspot before treating `0 stations` as a disconnect — keeping Wireless Android Auto rock-solid while preserving instant 1st-try reconnects when you toggle Bluetooth/Wi-Fi.
+- **Live CarPlay Climate status on `2D` CAN platform vehicles (`Hyundai Elantra CN7_PE`, `Hyundai Inster` & 2nd-gen Gen5W_L models)** *(`#2`, verified with live CAN capture from `@Adrixop95` on 2024 EU Hyundai Elantra `CN7_PE` `260820`)*:
+  - Automatically detects `2D` platform head units (`-pvv:0x12`) and decodes live driver & passenger target temperatures, HVAC power, AUTO, A/C, fan speed, `SYNC`, fresh air / recirculation, vent directions (including Auto Defog), rear defroster, steering-wheel heat, and heated/ventilated seat options & levels in CarPlay (`Ultra` Climate app & `Classic` Car Page).
+  - Automatically hides CarPlay's seat-heating controls on trims without CAN-controlled seat heaters (`0x19E` option `0`).
+- **Bundles [`IONIQ Tools v2.7.7`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.7.7)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages (matching `wl assoclist` fix for the top-bar Android Auto shortcut).
+
+<details>
+<summary>Technical details</summary>
+
+- `src/main.rs`: Broadcom's `bcmdhd` `1.363.68-bp16` driver does not implement `cfg80211_ops.dump_station` in SoftAP mode (`iw dev wlan0 station dump` exits `0` with empty stdout while `wl -i wlan0 assoclist` queries `WLC_GET_ASSOCLIST` and prints `assoclist <MAC>`). Added `parse_ap_no_stations()` querying `wl -i <iface> assoclist` first and falling back to `iw dev <iface> station dump` only when `wl` exits non-zero (`cfg80211` USB Wi-Fi), plus `aa_sta_seen` session gating so background station-loss teardown only arms after positive station visibility.
+- `build/iap2-bridge/climate_can.rs`, `climate_cmd.rs`, `iap2vs.rs`: Decoded OEM `AppVH` (`VH_SecondeLowCanParser`) & `AppHomeScreen` (`QHMI_TextTempSliderBar.qml`, `QHMI_WindDirection_Btn_Display.qml`) `2D` HVAC/body frames (`0x131` `DATC_PE_02`, `0x132` `DATC_PE_03`, `0x134` `DATC_PE_05`, `0x135` `DATC_PE_06`, `0x15E` `GW_HU_PE_01`, `0x19E` `GW_HU_PE_08`), auto-enabled via `-pvv:0x10..0x1f` (`detect_2d_platform_pvv()`), with `3DHigh`/`3DExtend` precedence and `has_3dhigh_climate_frames()` write-command gating.
+</details>
+
+---
+
 ## v1.2.20 — 2026-12-24 — Turkish (`Türkçe`) Language Support & `IONIQ Tools v2.7.6`
 
 - **Turkish (`Türkçe`) language support** *(requested by `@formalistanbul` in `ioniqApp#13`)*:

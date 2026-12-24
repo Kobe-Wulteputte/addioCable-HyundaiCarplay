@@ -282,8 +282,10 @@ impl Commands {
                 .and_then(|g| g.sent);
             self.goals.retain(|g| g.key != key);
             let apart = key.ends_with("SeatHeating") || key == "rearWindowHeating";
-            // the seats' 11-bit ids may mean something else on another car: only where the climate frames exist
-            let same_car = car.contains_key("zonesSynced") && car.contains_key("ventMode");
+            // 0x49F..0x4A2 commands belong strictly to 3DHigh / 3DExtend vehicles (not 2D SecondeLow)
+            let same_car = frames.has_3dhigh_climate_frames()
+                && car.contains_key("zonesSynced")
+                && car.contains_key("ventMode");
             let refused = if !allowed.takes(key) {
                 Some("not allowed")
             } else if !same_car {

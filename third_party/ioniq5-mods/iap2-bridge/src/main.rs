@@ -128,11 +128,43 @@ fn ap_on_air() -> Option<OnAir> {
     })
 }
 
-/// True only when `iw dev <iface> station dump` succeeds and reports zero associated Wi-Fi
-/// stations on our SoftAP (works across both Broadcom `bcmdhd` and `cfg80211` USB Wi-Fi drivers).
+/// Parse `wl -i <iface> assoclist` (Broadcom `bcmdhd`) and fallback `iw dev <iface> station dump`
+/// (`cfg80211` USB Wi-Fi drivers) outputs to determine whether zero Wi-Fi stations are associated.
+///
+/// On Gen5W_L's Broadcom `bcmdhd` `1.363.68-bp16` driver in SoftAP mode, `iw dev wlan0 station dump`
+/// exits `0` with empty stdout even while a client IS associated, whereas `wl -i wlan0 assoclist`
+/// queries `WLC_GET_ASSOCLIST` directly and prints `assoclist XX:XX:XX:XX:XX:XX` when associated
+/// or empty stdout when 0 stations remain. On `cfg80211` USB Wi-Fi adapters (`rtl8812bu`/`rtl8812au`),
+/// `wl` exits non-zero (`wl driver adapter not found`) and `iw dev wlan0 station dump` prints
+/// `Station XX:XX:...` lines.
+fn parse_ap_no_stations(wl_out: Option<(bool, &str)>, iw_out: Option<(bool, &str)>) -> bool {
+    if let Some((true, stdout)) = wl_out {
+        return !stdout
+            .lines()
+            .any(|l| l.trim_start().to_ascii_lowercase().starts_with("assoclist "));
+    }
+    if let Some((true, stdout)) = iw_out {
+        return !stdout
+            .lines()
+            .any(|l| l.trim_start().starts_with("Station "));
+    }
+    false
+}
+
+/// True only when the active Wi-Fi SoftAP driver positively reports zero associated stations
+/// (`wl -i <iface> assoclist` on Broadcom `bcmdhd`, falling back to `iw dev <iface> station dump`
+/// on `cfg80211` USB Wi-Fi adapters when `wl` exits non-zero).
 fn ap_has_no_stations(iface: &str) -> bool {
     if iface.is_empty() {
         return false;
+    }
+    if let Ok(out) = std::process::Command::new(tool("wl"))
+        .args(["-i", iface, "assoclist"])
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return parse_ap_no_stations(Some((true, &s)), None);
     }
     let Ok(out) = std::process::Command::new(tool("iw"))
         .args(["dev", iface, "station", "dump"])
@@ -140,10 +172,8 @@ fn ap_has_no_stations(iface: &str) -> bool {
     else {
         return false;
     };
-    out.status.success()
-        && !String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| l.trim_start().starts_with("Station "))
+    let s = String::from_utf8_lossy(&out.stdout);
+    parse_ap_no_stations(None, Some((out.status.success(), &s)))
 }
 
 const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
@@ -1556,6 +1586,7 @@ async fn run(mut c: conf::Conf) {
     let mut aa_was_active = false;
     let mut aa_poll_ticks = 0u8;
     let mut aa_no_sta_ticks = 0u8;
+    let mut aa_sta_seen = false;
     let mut aa_verify_probed_ms = 0u64;
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
@@ -2693,7 +2724,10 @@ async fn run(mut c: conf::Conf) {
                                     }
                                 }
                             } else if aa_was_active && aa_poll_ticks % 5 == 0 {
-                                if ap_has_no_stations(&c.wifi_iface) {
+                                if !ap_has_no_stations(&c.wifi_iface) {
+                                    aa_sta_seen = true;
+                                    aa_no_sta_ticks = 0;
+                                } else if aa_sta_seen {
                                     aa_no_sta_ticks = aa_no_sta_ticks.saturating_add(1);
                                     if aa_no_sta_ticks >= 2 {
                                         log!(
@@ -2707,17 +2741,18 @@ async fn run(mut c: conf::Conf) {
                                         )
                                         .await;
                                         aa_no_sta_ticks = 0;
+                                        aa_sta_seen = false;
                                         active = aa::aa_active(&c.aa_active_file);
                                     }
-                                } else {
-                                    aa_no_sta_ticks = 0;
                                 }
                             }
                         } else {
                             aa_no_sta_ticks = 0;
+                            aa_sta_seen = false;
                         }
                         if active && !aa_was_active {
                             aa_no_sta_ticks = 0;
+                            aa_sta_seen = !ap_has_no_stations(&c.wifi_iface);
                             log!("Android Auto wireless projection active (:5288)");
                             state("aa_projection_active");
                             bt_watch.on_tunnel_start();
@@ -3906,5 +3941,31 @@ mod tests {
         assert!(super::is_connect_auto_req("GET /connect?from=bar HTTP/1.1\r\n\r\n"));
         assert!(!super::is_connect_auto_req("GET /switch?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n\r\n"));
         assert!(!super::is_connect_auto_req("GET /proto?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n\r\n"));
+    }
+
+    #[test]
+    fn parse_ap_no_stations_handles_bcmdhd_wl_and_cfg80211_iw() {
+        // Broadcom bcmdhd with client associated: wl exits 0 with assoclist, even though iw station dump is empty
+        assert!(!super::parse_ap_no_stations(
+            Some((true, "assoclist DA:91:04:11:22:F6\n")),
+            Some((true, "")),
+        ));
+        // Broadcom bcmdhd with 0 clients associated: wl exits 0 with empty stdout
+        assert!(super::parse_ap_no_stations(
+            Some((true, "")),
+            Some((true, "")),
+        ));
+        // cfg80211 USB Wi-Fi (Realtek): wl fails (false), iw reports associated Station
+        assert!(!super::parse_ap_no_stations(
+            Some((false, "")),
+            Some((true, "Station aa:bb:cc:dd:ee:ff (on wlan0)\n\tinactive time:\t120 ms\n")),
+        ));
+        // cfg80211 USB Wi-Fi (Realtek): wl fails (false), iw reports 0 stations
+        assert!(super::parse_ap_no_stations(
+            Some((false, "")),
+            Some((true, "")),
+        ));
+        // Neither tool succeeded: fail open (false = do not tear down)
+        assert!(!super::parse_ap_no_stations(None, Some((false, ""))));
     }
 }
