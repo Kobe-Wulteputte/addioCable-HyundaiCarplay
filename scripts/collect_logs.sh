@@ -407,6 +407,7 @@ redact_file() {
 	echo "== SocketCAN & EV SoC =="
 	command -v ip >/dev/null 2>&1 && { ip -details link show can0 2>&1 || true; ip -details link show can1 2>&1 || true; }
 	[ -f "$RUN_DIR/ev-soc" ] && { echo "-- ev-soc --"; cat "$RUN_DIR/ev-soc" 2>/dev/null; }
+	[ -f "$RW_OM/ev-soh" ] && { echo "-- ev-soh --"; cat "$RW_OM/ev-soh" 2>/dev/null; }
 	echo ""
 
 	echo "== VBTConfig.json =="
