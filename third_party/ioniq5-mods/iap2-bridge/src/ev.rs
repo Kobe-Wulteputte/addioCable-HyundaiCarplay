@@ -47,6 +47,9 @@ const WH_PER_KM: u32 = 180;
 /// pack: 66-70 kWh per 100 % on the display, from pack V * I and the energy counters over two drives
 /// (73 -> 39 %, 3-7 degC) at 94.5 % SoH. Any other `ev_battery_kwh` is the owner's own number and stays.
 const IONIQ5_PACKS_WH: [u32; 4] = [58_000, 72_600, 77_400, 84_000];
+/// Nominal energy of the IONIQ 6 packs. Only with `ev_soh=1`: `0x057` byte 7 is not yet checked against
+/// OBD on an IONIQ 6.
+const IONIQ6_PACKS_WH: [u32; 4] = [53_000, 63_000, 77_400, 84_000];
 /// Until the car has reported its SoH: that of the MY22 car above. Better to plan with a little too
 /// little than to arrive with less than Maps promised.
 const SOH_UNKNOWN_PCT: u8 = 94;
@@ -107,6 +110,8 @@ pub struct EvProfile {
     /// Nominal energy of a pack in `IONIQ5_PACKS_WH`: the capacity follows the SoH. `battery_wh` is then
     /// the capacity without a known SoH.
     pub nominal_wh: Option<u32>,
+    /// Reads the SoH from `0x057`: the IONIQ 5, or an IONIQ 6 with `ev_soh=1`.
+    pub reads_soh: bool,
     pub imperial_dte: bool,
     pub dc_connector: u8,
     pub ac_connector: u8,
@@ -234,26 +239,42 @@ fn detect_default_ccs1_market() -> bool {
     false
 }
 
-/// Whether the car says it is an IONIQ 5: its VBTConfig name, else the model in the AP name.
-/// Not `Conf::name`: that one falls back to "Ioniq 5" for a car it does not know.
-fn is_ioniq5(vbt_name: Option<&str>, ssid: &str) -> bool {
+/// Whether the car says it is this IONIQ (`'5'`, `'6'`): its VBTConfig name, else the model in the AP
+/// name. Not `Conf::name`: that one falls back to "Ioniq 5" for a car it does not know.
+fn is_ioniq(vbt_name: Option<&str>, ssid: &str, model: char) -> bool {
     let from_ssid = || crate::conf::infer_name_from_ssid(ssid);
     let Some(name) = vbt_name.map(str::to_string).or_else(from_ssid) else {
         return false;
     };
     name.to_ascii_lowercase()
         .split_once("ioniq")
-        .is_some_and(|(_, rest)| rest.trim_start_matches([' ', '-', '_']).starts_with('5'))
+        .is_some_and(|(_, rest)| rest.trim_start_matches([' ', '-', '_']).starts_with(model))
 }
 
 impl EvProfile {
     pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
         let p = Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d);
-        if !is_2d && is_ioniq5(crate::conf::vbt_device_name().as_deref(), &c.ssid) {
+        let vbt = crate::conf::vbt_device_name();
+        if is_2d {
+            p
+        } else if is_ioniq(vbt.as_deref(), &c.ssid, '5') {
             p.ioniq5()
+        } else if c.ev_soh && is_ioniq(vbt.as_deref(), &c.ssid, '6') {
+            p.ioniq6_soh()
         } else {
             p
         }
+    }
+
+    /// IONIQ 6 with `ev_soh=1`: its presets follow the SoH like those of the IONIQ 5. Nothing else of
+    /// `ioniq5` (road load, the other frames): those are only checked on the IONIQ 5.
+    fn ioniq6_soh(mut self) -> Self {
+        self.reads_soh = true;
+        if !self.auto_capacity && IONIQ6_PACKS_WH.contains(&self.battery_wh) {
+            self.nominal_wh = Some(self.battery_wh);
+            self.battery_wh = self.capacity_at_soh(Some(SOH_UNKNOWN_PCT));
+        }
+        self
     }
 
     /// Values only checked on the IONIQ 5. The 72.6 kWh preset stands for the MY21/22 pack: it gets its
@@ -261,6 +282,7 @@ impl EvProfile {
     /// from 0x25C (57-60 kWh on that car) the higher road load would overshoot, so auto stays as it is.
     fn ioniq5(mut self) -> Self {
         self.is_ioniq5 = true;
+        self.reads_soh = true;
         // Auto learns from the energy the car itself reports (0x25C), so the SoH does not come on top.
         if !self.auto_capacity && IONIQ5_PACKS_WH.contains(&self.battery_wh) {
             self.is_ioniq5_72kwh = self.battery_wh == 72_600;
@@ -343,6 +365,7 @@ impl EvProfile {
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
             nominal_wh: None,
+            reads_soh: false,
             imperial_dte,
             dc_connector: dc_connector.unwrap_or(1),
             ac_connector: ac_connector.unwrap_or(4),
@@ -895,6 +918,8 @@ pub struct EvTelemetry {
     pub has_obc_status: bool,
     pub clu_imperial: Option<bool>,
     pub is_ioniq5: bool,
+    /// Decodes the SoH from `0x057` also when not `is_ioniq5`, see `EvProfile::reads_soh`.
+    pub reads_soh: bool,
     pub outside_temp_c: Option<f32>,
     /// `outside_temp_c` came from `0x31C` (0.5 C steps), so `0x226` (1 C steps) no longer sets it.
     pub outside_from_31c: bool,
@@ -1202,7 +1227,7 @@ impl EvTelemetry {
                 // BMS_26_500MS_2, `xEV_Bms_GDS_SOH` in the head unit software. d0-1 / d2-3 = highest /
                 // lowest cell voltage in mV, d7 = SoH in % (94 with 94.5 % over OBD). The voltages
                 // tell a real frame from one the BMS has not filled yet.
-                0x057 | 0x0140_5502 if self.is_ioniq5 && data.len() >= 8 => {
+                0x057 | 0x0140_5502 if (self.is_ioniq5 || self.reads_soh) && data.len() >= 8 => {
                     let high_mv = u16::from_le_bytes([data[0], data[1]]);
                     let low_mv = u16::from_le_bytes([data[2], data[3]]);
                     if low_mv >= 2_000 && high_mv <= 4_500 && low_mv <= high_mv && SOH_PCT.contains(&data[7]) {
@@ -1595,6 +1620,7 @@ pub async fn follow_live(
 
     let mut tel = EvTelemetry {
         is_ioniq5: profile.is_ioniq5,
+        reads_soh: profile.reads_soh,
         soh_pct: read_soh(&profile, &soc_file),
         ..Default::default()
     };
@@ -2163,6 +2189,7 @@ mod tests {
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
             nominal_wh: None,
+            reads_soh: false,
             imperial_dte,
             dc_connector,
             ac_connector,
@@ -3072,6 +3099,32 @@ mod tests {
     }
 
     #[test]
+    fn ioniq6_presets_follow_the_soh_only_when_opted_in() {
+        let from = |kwh| EvProfile::from_params(kwh, None, "metric", false).ioniq6_soh();
+        for (kwh, caps) in [
+            (53.0, [49_800, 53_000, 45_100]),
+            (63.0, [59_200, 63_000, 53_600]),
+            (77.4, [72_800, 77_400, 65_800]),
+            (84.0, [79_000, 84_000, 71_400]),
+        ] {
+            let p = from(Some(kwh));
+            assert!(!p.is_ioniq5 && !p.is_ioniq5_72kwh && p.reads_soh);
+            for (soh, wh) in [None, Some(100), Some(85)].into_iter().zip(caps) {
+                let t = EvTelemetry { soh_pct: soh, ..Default::default() };
+                assert_eq!(t.effective_capacity_wh(&p), wh, "{kwh} {soh:?}");
+            }
+        }
+        // 72.6 kWh is no IONIQ 6 pack, auto learns from 0x25C
+        assert_eq!(from(Some(72.6)).battery_wh, 72_600);
+        assert_eq!(from(None).nominal_wh, None);
+
+        // Opted in, the SoH is read without the other IONIQ 5 frames
+        let mut tel = EvTelemetry { reads_soh: from(None).reads_soh, ..Default::default() };
+        assert!(tel.apply_can_frame(false, false, 0x0140_5502, &SOH_94));
+        assert_eq!(tel.soh_pct, Some(94));
+    }
+
+    #[test]
     fn the_soh_file_lies_next_to_the_charge_file() {
         let dir = std::env::temp_dir().join(format!("ev-soh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3317,7 +3370,15 @@ mod tests {
             (Some("IONIQ 6 (2025)"), "x", false),
             (None, "IONIQ6-CarPlay", false),
         ] {
-            assert_eq!(is_ioniq5(vbt, ssid), want, "{vbt:?} {ssid:?}");
+            assert_eq!(is_ioniq(vbt, ssid, '5'), want, "{vbt:?} {ssid:?}");
+        }
+        for (vbt, ssid, want) in [
+            (Some("IONIQ 6 (2025)"), "x", true),
+            (None, "IONIQ6-CarPlay", true),
+            (Some("IONIQ 5"), "IONIQ6-CarPlay", false),
+            (None, "Hyundai-CarPlay", false),
+        ] {
+            assert_eq!(is_ioniq(vbt, ssid, '6'), want, "{vbt:?} {ssid:?}");
         }
     }
 

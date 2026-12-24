@@ -100,6 +100,8 @@ pub struct Conf {
     pub ev_battery_kwh: Option<f64>,
     /// optional LIVI Plugs::parse override (e.g. "Combo1:235000,J1772:10900")
     pub ev_plugs: Option<String>,
+    /// `ev_soh=1`: IONIQ 6 battery presets follow the SoH from 0x057 (not yet checked on that model)
+    pub ev_soh: bool,
     /// Android Auto Wireless Phone ConnectSPP UUID
     pub aa_phone_uuid: String,
     /// Unix socket to aawireless.c WPP RFCOMM bridge inside AppProjection
@@ -168,6 +170,7 @@ impl std::fmt::Debug for Conf {
             .field("ev_can_iface", &self.ev_can_iface)
             .field("ev_battery_kwh", &self.ev_battery_kwh)
             .field("ev_plugs", &self.ev_plugs)
+            .field("ev_soh", &self.ev_soh)
             .field("aa_phone_uuid", &self.aa_phone_uuid)
             .field("aa_sock", &self.aa_sock)
             .field("aa_ready_file", &self.aa_ready_file)
@@ -299,6 +302,7 @@ impl Conf {
                 ),
             },
             ev_plugs: kv.get("ev_plugs").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            ev_soh: get("ev_soh", "0") == "1",
             link_max_packet: get("link_max_packet", "1024").parse().map_err(|_| "bad link_max_packet")?,
             link_rto_ms: get("link_rto_ms", "3000").parse().map_err(|_| "bad link_rto_ms")?,
             link_retries: get("link_retries", "10").parse().map_err(|_| "bad link_retries")?,
