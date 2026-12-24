@@ -4,6 +4,25 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.23 — 2026-12-24 — Add "Apps" ("Ultra Light") CarPlay Climate Style (`Classic` | `Apps` | `Ultra`) & [`IONIQ Tools v2.8.1`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.1)
+
+- **New middle CarPlay Climate Style option: `Apps` ("Ultra Light")** *(`#40`, requested & verified by `@Th0masDB` on Hyundai IONIQ 6)*:
+  - You can now choose between **three** CarPlay climate styles right on screen in **IONIQ Control → CarPlay & SSH → CarPlay Climate Style** (or via the `vs-classic` / `vs-apps` / `vs-ultra` USB markers):
+    1. **`Classic`** *(default)* — Standard CarPlay Home Screen with climate temperatures in the bottom dock; works immediately on existing CarPlay pairings without re-pairing.
+    2. **`Apps`** *(new — "Ultra Light")* — Standard CarPlay Home Screen **with your custom CarPlay wallpapers & widgets**, **no persistent right-hand climate sidebar** (giving Maps and media the full widescreen width), and standalone **`Climate`** (including airflow direction buttons directly inside the app) & **`Vehicle`** apps on the Home Screen.
+    3. **`Ultra`** — Full CarPlay Ultra multi-panel shell with persistent right-hand climate sidebar and Ultra Light/Dark theme.
+  - If your iPhone is already paired with **`Ultra`**, switching between **`Ultra`** and **`Apps`** takes effect on the very next CarPlay reconnect without forgetting or re-pairing your car! *(Only switching away from **`Classic`** for the first time needs a one-time Forget This Car re-pair so iOS downloads the app icons.)*
+- **Bundles [`IONIQ Tools v2.8.1`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.1)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages (adding the 3-way **`Classic` | `Apps` | `Ultra`** selector localized across **English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, and **Türkçe**).
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/main.rs`: `current_ultra_theme()` now advertises the iAP2 Automaker theme `44C9FA31EC:985:19.0` when `(cpaac.ultra || cpaac.apps) && cpaac.vspi` are present in `/run/iap2bt`. While `cpaac.apps` is active without `cpaac.ultra`, `libcpaac.so` and `iap2vs` keep single-display `vehicleStateProtocol` (stripping `themeInfo`, omitting `Cluster_Display` / `DBX` / `altScreen` / `uiSync`), which causes iOS to render standalone **`Climate`** & **`Vehicle`** CAF apps on the standard single-display CarPlay Home Screen with user wallpapers and no persistent sidebar.
+- `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `scripts/collect_logs.sh`: Added `/rw_data/om/iap2/vs_apps` -> `/run/iap2bt/cpaac.apps` staging (`0644`, Smack `*`), `vs-apps` live and deploy-time USB marker support, `style=ultra|apps|classic` bridge logging, and diagnostic log collection.
+</details>
+
+---
+
 ## v1.2.22 — 2026-12-24 — Fix Early-Boot `2D` & Petrol/Hybrid CarPlay Climate Detection (`Elantra CN7_PE`), Improved `vbtd-63` Preflight Diagnostics & [`IONIQ Tools v2.8.0`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.0)
 
 - **Fixes live CarPlay Climate staying stuck on `21.0°` and showing EV-only rows after cold boot on `Hyundai Elantra CN7_PE` & `2D` cars** *(`#2`, reported by `@Adrixop95`)*:

@@ -178,15 +178,19 @@ fn ap_has_no_stations(iface: &str) -> bool {
 
 const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
 
-/// Advertise the CarPlay Ultra theme (`44C9FA31EC:985:19.0`) in iAP2 Identification &
-/// CarPlayStartSession only when BOTH `cpaac.ultra` and `cpaac.vspi` are staged in `/run/iap2bt`,
-/// guaranteeing theme advertisement stays strictly synchronized with `libcpaac.so` & `iap2vs`.
+/// Advertise the CarPlay Automaker theme (`44C9FA31EC:985:19.0`) in iAP2 Identification &
+/// CarPlayStartSession when (`cpaac.ultra` OR `cpaac.apps`) AND `cpaac.vspi` are staged in
+/// `/run/iap2bt`:
+/// - `cpaac.ultra` -> full multi-display CarPlay Ultra shell (`Cluster_Display`, `altScreen,uiSync`, sidebar)
+/// - `cpaac.apps`  -> single-display "Apps" ("Ultra Light") mode: standalone Climate & Vehicle apps
+///                    on the standard CarPlay Home Screen (custom wallpapers, no persistent sidebar)
 fn current_ultra_theme(shim_identity_path: &str) -> Option<Theme> {
     let run_dir = std::path::Path::new(shim_identity_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("/run/iap2bt"));
-    if run_dir.join("cpaac.ultra").exists() && run_dir.join("cpaac.vspi").exists() {
+    let theme_on = run_dir.join("cpaac.ultra").exists() || run_dir.join("cpaac.apps").exists();
+    if theme_on && run_dir.join("cpaac.vspi").exists() {
         Theme::parse(ULTRA_THEME_SPEC)
     } else {
         None
@@ -3918,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn ultra_theme_requires_both_ultra_flag_and_vspi_plist() {
+    fn ultra_theme_requires_both_ultra_or_apps_flag_and_vspi_plist() {
         let dir = std::env::temp_dir().join(format!("iap2bt-ultra-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3931,6 +3935,15 @@ mod tests {
         std::fs::write(dir.join("cpaac.vspi"), b"bplist00").unwrap();
         let theme = super::current_ultra_theme(pk_str).expect("Ultra theme active");
         assert_eq!((theme.id.as_str(), theme.version, theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
+
+        // Mode 2 ("Apps" / "Ultra Light"): cpaac.apps + cpaac.vspi advertises 44C9FA31EC without cpaac.ultra
+        std::fs::remove_file(dir.join("cpaac.ultra")).unwrap();
+        assert_eq!(super::current_ultra_theme(pk_str), None, "Classic mode must not advertise theme");
+        std::fs::write(dir.join("cpaac.apps"), "").unwrap();
+        let apps_theme = super::current_ultra_theme(pk_str).expect("Apps theme active");
+        assert_eq!((apps_theme.id.as_str(), apps_theme.version, apps_theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
+        std::fs::remove_file(dir.join("cpaac.vspi")).unwrap();
+        assert_eq!(super::current_ultra_theme(pk_str), None, "cpaac.apps without cpaac.vspi must not advertise theme");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

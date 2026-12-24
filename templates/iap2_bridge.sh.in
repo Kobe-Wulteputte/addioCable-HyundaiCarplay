@@ -958,17 +958,21 @@ vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, Ultra/Cl
 start_vs(){
   _vs=$(dirname "$0")/iap2vs; [ -s "$_vs" ] || _vs="$OM/iap2/iap2vs"
   if [ -f "$OM/iap2/vs_listen" ] && [ -d "$R" ]; then
-    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
+    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
+      rm -f "$R/cpaac.apps"
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
-    else
+    elif [ -f "$OM/iap2/vs_apps" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
       rm -f "$R/cpaac.ultra"
+      : > "$R/cpaac.apps"; chmod 644 "$R/cpaac.apps" 2>/dev/null; chsmack -a '*' "$R/cpaac.apps" 2>/dev/null
+    else
+      rm -f "$R/cpaac.ultra" "$R/cpaac.apps"
     fi
     if vs_info "$R/cpaac.vspi.tmp" && [ -s "$R/cpaac.vspi.tmp" ]; then
       chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
       mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
     fi
   fi
-  [ -f "$R/cpaac.vspi" ] || { stop_vs; rm -f "$R/cpaac.ultra"; return 0; }
+  [ -f "$R/cpaac.vspi" ] || { stop_vs; rm -f "$R/cpaac.ultra" "$R/cpaac.apps"; return 0; }
   if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
   stop_vs
   for f in cpvs.up cpvs.down vs.notice; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
@@ -993,7 +997,8 @@ start_vs(){
     _cmd=
   fi
   setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" "$OM/iap2/vs_kept" "$R/vs.notice" >> "$R/iap2vs.log" 2>&1 < /dev/null &
-  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (ultra=$([ -f "$R/cpaac.ultra" ] && echo yes || echo classic); commands: ${_cmd:-none})"
+  _vstyle=$([ -f "$R/cpaac.ultra" ] && echo ultra || { [ -f "$R/cpaac.apps" ] && echo apps || echo classic; })
+  echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (style=$_vstyle; commands: ${_cmd:-none})"
 }
 stop_vs(){
   _vpids="$(cat "$R/vs.pid" 2>/dev/null) $(pidof iap2vs 2>/dev/null)"
@@ -1179,19 +1184,22 @@ write_ids(){
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
   # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
   # car's climate settings, heard on CAN. Nothing goes to the car.
-  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra"
+  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.apps"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
+    if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
+    elif [ -f "$OM/iap2/vs_apps" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
+      : > "$R/cpaac.apps"; chmod 644 "$R/cpaac.apps" 2>/dev/null; chsmack -a '*' "$R/cpaac.apps" 2>/dev/null
     fi
     if { [ -s "$OM/iap2/vspi.bplist" ] || [ -s "$(dirname "$0")/iap2vs" ] || [ -s "$OM/iap2/iap2vs" ]; } && vs_info "$R/cpaac.vspi.tmp"; then
       chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
       mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
       ENF="$ENF,vehicleStateProtocol"
       [ -f "$R/cpaac.ultra" ] && ENF="$ENF,altScreen,uiSync"
-      L "vehicle state: ON (ultra=$([ -f "$R/cpaac.ultra" ] && echo yes || echo classic), vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
+      _vstyle=$([ -f "$R/cpaac.ultra" ] && echo ultra || { [ -f "$R/cpaac.apps" ] && echo apps || echo classic; })
+      L "vehicle state: ON (style=$_vstyle, vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
     else
-      rm -f "$R/cpaac.ultra"
+      rm -f "$R/cpaac.ultra" "$R/cpaac.apps"
       L "vehicle state: vs_listen set but $OM/iap2/vspi.bplist missing - off"
     fi
   fi
