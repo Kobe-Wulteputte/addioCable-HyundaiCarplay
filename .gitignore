@@ -12,6 +12,7 @@ unit-bin/
 
 logs/
 vbtd51-stock
+vbtd63-stock
 
 build/iap2-bridge/out/cpaac.inc
 build/iap2-bridge/out/hudshim.inc

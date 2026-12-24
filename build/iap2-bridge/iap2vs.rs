@@ -196,107 +196,157 @@ fn detect_vehicle_dark() -> Option<bool> {
     None
 }
 
-fn detect_non_ev_powertrain() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let args: Vec<&str> = raw
-            .split(|&b| b == 0)
-            .filter_map(|p| std::str::from_utf8(p).ok())
-            .filter(|p| !p.is_empty())
-            .collect();
-        let Some(prog) = args.first() else { continue };
-        if !prog.ends_with("AppMain")
-            && !prog.ends_with("AppHomeScreen")
-            && !prog.ends_with("AppVH")
-            && !prog.ends_with("micommanager")
-            && !prog.ends_with("AppInfo")
+fn is_hmi_launch_prog(prog: &str) -> bool {
+    prog.ends_with("ApplicationManager")
+        || prog.ends_with("AppHomeScreen")
+        || prog.ends_with("AppVH")
+        || prog.ends_with("AppProjection")
+        || prog.ends_with("BluetoothHMI")
+        || prog.ends_with("AppNavi")
+        || prog.ends_with("AppMain")
+        || prog.ends_with("AppSetup")
+        || prog.ends_with("AppInfo")
+        || prog.ends_with("micommanager")
+}
+
+/// Extract powertrain (`non_ev`: `-et:<N>` where `8` = EV, `0` = ICE, `16`/`24` = PHEV/HEV) and
+/// CAN platform generation (`can_2d`: `CANService <arg1> 0 ...` = `VH_SecondeLowCanParser`, or
+/// `-dt:3` vs `-dt:4` when `CANService` has not been seen yet) from one `/proc/<pid>/cmdline`.
+/// Note: `-pvv:` is `AppLauncher`'s sequential Parent Vehicle Code (`0x12` = Elantra `CN7`,
+/// `0x1D` = Kia EV6 `3DHigh`, `0x22` = Tucson `2D`, `0x26` = IONIQ 5 `3DHigh`) and MUST NOT be
+/// bit-shifted to infer `2D`.
+fn parse_oem_cmdline(
+    args: &[&str],
+    non_ev: &mut Option<bool>,
+    can_2d: &mut Option<bool>,
+    saw_canservice: &mut bool,
+) {
+    let Some(&prog) = args.first() else { return };
+    if prog.ends_with("CANService") {
+        if let Some(gen_arg) = args.get(2)
+            && let Ok(gen_id) = gen_arg.trim().parse::<u32>()
         {
-            continue;
+            // AppVH [0x84e404] & CANService argv[2]: 0 = SecondeLow (2D), 1 = ThirdLow,
+            // 2 = ThirdHigh (IONIQ 5/EV6), 3 = ThirdExtend (IONIQ 6).
+            *can_2d = Some(gen_id == 0);
+            *saw_canservice = true;
         }
-        for arg in &args[1..] {
-            if let Some(et_str) = arg.strip_prefix("-et:")
-                && let Ok(et) = et_str.parse::<u32>()
-            {
-                return et != 8;
+        return;
+    }
+    if !is_hmi_launch_prog(prog) {
+        return;
+    }
+    for arg in &args[1..] {
+        if let Some(et_str) = arg.strip_prefix("-et:")
+            && let Ok(et) = et_str.trim().parse::<u32>()
+        {
+            *non_ev = Some(et != 8);
+        } else if !*saw_canservice
+            && can_2d.is_none()
+            && let Some(dt_str) = arg.strip_prefix("-dt:")
+            && let Ok(dt) = dt_str.trim().parse::<u32>()
+        {
+            if dt == 3 {
+                *can_2d = Some(true);
+            } else if dt == 4 {
+                *can_2d = Some(false);
             }
         }
     }
-    false
 }
 
-fn parse_pvv_is_2d(arg: &str) -> Option<bool> {
-    let raw = arg.strip_prefix("-pvv:")?.trim();
-    let pvv = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()?
+fn persist_if_changed(path: &str, val: &str) {
+    if std::fs::read_to_string(path).ok().as_deref().map(str::trim) == Some(val) {
+        return;
+    }
+    if let Some(parent) = Path::new(path).parent()
+        && parent.is_dir()
+    {
+        let _ = std::fs::write(path, format!("{val}\n"));
+    }
+}
+
+fn scan_oem_platform() -> (Option<bool>, Option<bool>) {
+    let mut non_ev = None;
+    let mut can_2d = None;
+    let mut saw_canservice = false;
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let args: Vec<&str> = raw
+                .split(|&b| b == 0)
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .filter(|p| !p.is_empty())
+                .collect();
+            parse_oem_cmdline(&args, &mut non_ev, &mut can_2d, &mut saw_canservice);
+        }
+    }
+    if let Some(ne) = non_ev {
+        persist_if_changed("/rw_data/om/iap2/vs_et", if ne { "0" } else { "8" });
     } else {
-        raw.parse::<u32>().ok()?
-    };
-    Some((pvv >> 4) == 1)
-}
-
-/// True when OEM HMI processes (`AppMain`/`AppHomeScreen`/`AppVH`) run with a 2nd-gen (`2D` /
-/// `VH_SecondeLowCanParser`) platform variant flag (`-pvv:0x10..0x1f`, e.g. `-pvv:0x12` on
-/// Elantra `CN7_PE` and Inster, vs `-pvv:0x26` on `3DHigh` IONIQ 5/EV6).
-fn detect_2d_platform_pvv() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let args: Vec<&str> = raw
-            .split(|&b| b == 0)
-            .filter_map(|p| std::str::from_utf8(p).ok())
-            .filter(|p| !p.is_empty())
-            .collect();
-        let Some(prog) = args.first() else { continue };
-        if !prog.ends_with("AppMain")
-            && !prog.ends_with("AppHomeScreen")
-            && !prog.ends_with("AppVH")
-            && !prog.ends_with("micommanager")
-            && !prog.ends_with("AppInfo")
-        {
-            continue;
-        }
-        for arg in &args[1..] {
-            if let Some(is_2d) = parse_pvv_is_2d(arg) {
-                return is_2d;
+        for p in ["/rw_data/om/iap2/vs_et", "/rw_data/ioniqapp/vehicle_et"] {
+            if let Ok(raw) = std::fs::read_to_string(p)
+                && let Ok(et) = raw.trim().parse::<u32>()
+            {
+                non_ev = Some(et != 8);
+                break;
             }
         }
     }
-    false
+    if let Some(is2d) = can_2d {
+        persist_if_changed("/rw_data/om/iap2/vs_2d", if is2d { "1" } else { "0" });
+    } else if let Ok(raw) = std::fs::read_to_string("/rw_data/om/iap2/vs_2d") {
+        match raw.trim() {
+            "1" | "true" => can_2d = Some(true),
+            "0" | "false" => can_2d = Some(false),
+            _ => {}
+        }
+    }
+    (non_ev, can_2d)
+}
+
+fn detect_ioniqapp_vehicle_override() -> Option<bool> {
+    let text = std::fs::read_to_string("/rw_data/ioniqapp/settings.conf").ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("vehicle")
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "ev" | "electric" => return Some(false), // non_ev = false
+                "other" | "ice" | "hev" | "phev" | "non_ev" => return Some(true), // non_ev = true
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn detect_non_ev_powertrain() -> bool {
+    if let Some(override_non_ev) = detect_ioniqapp_vehicle_override() {
+        return override_non_ev;
+    }
+    scan_oem_platform().0.unwrap_or(false)
 }
 
 fn detect_vehicle_name_and_2d() -> (String, bool) {
-    let pvv_2d = detect_2d_platform_pvv();
+    let (_, can_2d) = scan_oem_platform();
+    let mut hud_override: Option<bool> = None;
+    let mut conf_ssid = String::new();
     for conf_path in ["/run/iap2bt/iap2bt.conf", "/rw_data/om/b/iap2bt.conf", "/rw_data/om/iap2/extra.conf"] {
         let Ok(text) = std::fs::read_to_string(conf_path) else {
             continue;
         };
-        let mut ssid = String::new();
-        let mut is_2d = pvv_2d;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -304,55 +354,62 @@ fn detect_vehicle_name_and_2d() -> (String, bool) {
             }
             if let Some((k, v)) = line.split_once('=') {
                 let (k, v) = (k.trim(), v.trim().trim_matches('"'));
-                if k == "hud_profile" && v.eq_ignore_ascii_case("2d") {
-                    is_2d = true;
-                } else if k == "ssid" && !v.is_empty() {
-                    ssid = v.to_string();
+                if k == "hud_profile" {
+                    if v.eq_ignore_ascii_case("2d") {
+                        hud_override = Some(true);
+                    } else if v.eq_ignore_ascii_case("3gen") {
+                        hud_override = Some(false);
+                    }
+                } else if k == "ssid" && !v.is_empty() && conf_ssid.is_empty() {
+                    conf_ssid = v.to_string();
                 }
             }
         }
-        let up = ssid.to_ascii_uppercase();
+    }
+    let fallback_2d = hud_override.or(can_2d).unwrap_or(false);
+    if !conf_ssid.is_empty() {
+        let up = conf_ssid.to_ascii_uppercase();
         if up.contains("IONIQ6") || up.contains("IONIQ 6") || up.contains("IONIQ-6") {
-            return ("IONIQ 6".into(), is_2d);
+            return ("IONIQ 6".into(), hud_override.unwrap_or(false));
         }
         if up.contains("IONIQ5") || up.contains("IONIQ 5") || up.contains("IONIQ-5") {
-            return ("IONIQ 5".into(), is_2d);
+            return ("IONIQ 5".into(), hud_override.unwrap_or(false));
         }
         if up.contains("INSTER") || up.contains("CASPER") {
-            return ("Hyundai Inster".into(), true);
+            return ("Hyundai Inster".into(), hud_override.unwrap_or(true));
         }
         if up.contains("EV6") {
-            return ("Kia EV6".into(), is_2d);
+            return ("Kia EV6".into(), hud_override.unwrap_or(false));
         }
-        if up.contains("ELANTRA") || up.contains("CN7") || up.contains("AVANTE") {
-            return ("Hyundai Elantra".into(), is_2d);
+        if up.contains("ELANTRA") || up.contains("CN7") || up.contains("AVANTE") || up.contains("I30") {
+            return ("Hyundai Elantra".into(), hud_override.unwrap_or(true));
         }
         if up.contains("KONA") {
-            return ("Hyundai Kona".into(), is_2d);
+            return ("Hyundai Kona".into(), fallback_2d);
         }
         if up.contains("NIRO") {
-            return ("Kia Niro".into(), is_2d);
+            return ("Kia Niro".into(), fallback_2d);
         }
     }
     if let Ok(vbt) = std::fs::read_to_string("/app/data/vbt/VBTConfig.json") {
         let up = vbt.to_ascii_uppercase();
         if up.contains("IONIQ 6") || up.contains("CE_E") {
-            return ("IONIQ 6".into(), pvv_2d);
+            return ("IONIQ 6".into(), hud_override.unwrap_or(false));
         }
         if up.contains("IONIQ 5") || up.contains("NE_E") {
-            return ("IONIQ 5".into(), pvv_2d);
+            return ("IONIQ 5".into(), hud_override.unwrap_or(false));
         }
         if up.contains("INSTER") || up.contains("AX1") {
-            return ("Hyundai Inster".into(), true);
+            return ("Hyundai Inster".into(), hud_override.unwrap_or(true));
         }
         if up.contains("EV6") || up.contains("CV_E") {
-            return ("Kia EV6".into(), pvv_2d);
+            return ("Kia EV6".into(), hud_override.unwrap_or(false));
         }
-        if up.contains("ELANTRA") || up.contains("AVANTE") || up.contains("CN7") {
-            return ("Hyundai Elantra".into(), true);
+        if up.contains("ELANTRA") || up.contains("AVANTE") || up.contains("CN7") || up.contains("I30") {
+            return ("Hyundai Elantra".into(), hud_override.unwrap_or(true));
         }
     }
-    ("Vehicle".into(), pvv_2d)
+    ("Vehicle".into(), fallback_2d)
 }
 
 fn find_existing(paths: &[&str]) -> Option<String> {
@@ -1218,9 +1275,22 @@ fn run(
                 }
                 Event::Phone(lane, tag, message) => {
                     if session != Some(tag) {
-                        // Refresh advertised profile if vs_cmd or IONIQ Tools changed before this new connection
+                        // Refresh advertised profile if vs_cmd, IONIQ Tools, or late-spawning HMI
+                        // processes changed vehicle detection before this new connection
                         let detected = Profile::detect(allow_path);
                         if detected != advertised_profile {
+                            climate_can::set_is_2d(detected.is_2d);
+                            climate_can::set_rhd(detected.rhd);
+                            println!(
+                                "[iap2vs] {} profile refreshed: {} (ev={}, 2d={}, rhd={}, ultra={}, cmd_all={})",
+                                uptime(),
+                                detected.vehicle_name,
+                                detected.is_ev,
+                                detected.is_2d,
+                                detected.rhd,
+                                detected.ultra,
+                                detected.cmd_all
+                            );
                             advertised_profile = detected;
                             if let Some((info_path, _)) = info {
                                 let _ = write_info_plist(info_path, &advertised_profile);
@@ -2076,10 +2146,51 @@ mod tests {
     }
 
     #[test]
-    fn parse_pvv_distinguishes_2d_and_3d_platforms() {
-        assert_eq!(parse_pvv_is_2d("-pvv:0x12"), Some(true)); // Elantra CN7_PE, Inster
-        assert_eq!(parse_pvv_is_2d("-pvv:0x26"), Some(false)); // IONIQ 5, EV6 (3DHigh)
-        assert_eq!(parse_pvv_is_2d("-pvv:0x2e"), Some(false)); // 3DExtend
-        assert_eq!(parse_pvv_is_2d("-cv:5"), None);
+    fn parse_oem_cmdline_distinguishes_elantra_2d_ice_and_ev6_ioniq5_3d_ev() {
+        let scan = |cmds: &[&[&str]]| {
+            let mut non_ev = None;
+            let mut can_2d = None;
+            let mut saw_cs = false;
+            for c in cmds {
+                parse_oem_cmdline(c, &mut non_ev, &mut can_2d, &mut saw_cs);
+            }
+            (non_ev, can_2d)
+        };
+
+        // Elantra CN7_PE early boot: only ApplicationManager running at 14.10 s (-dt:3 -et:0 -pvv:0x12)
+        let elantra_early = [
+            "/app/bin/ApplicationManager",
+            "-cv:5",
+            "-vv:74",
+            "-sv:4211",
+            "-dt:3",
+            "-et:0",
+            "-gui:1",
+            "-pvv:0x12",
+            "-pitch:0.1269x0.1269",
+        ];
+        assert_eq!(scan(&[&elantra_early]), (Some(true), Some(true)));
+        // With CANService 1 0 0 0 also running (gen_id = 0 => VH_SecondeLowCanParser)
+        let elantra_cs = ["/navi/Bin/CANService", "1", "0", "0", "0"];
+        assert_eq!(scan(&[&elantra_early, &elantra_cs]), (Some(true), Some(true)));
+
+        // Kia EV6 260820 (-vv:29 -dt:4 -et:8 -pvv:0x1D, CANService 1 2 0 4): MUST NOT misdetect -pvv:0x1D as 2D!
+        let ev6_mgr = [
+            "/app/bin/ApplicationManager",
+            "-cv:5",
+            "-vv:29",
+            "-sv:6259",
+            "-dt:4",
+            "-et:8",
+            "-gui:3",
+            "-pvv:0x1D",
+        ];
+        let ev6_cs = ["/navi2/Bin/CANService", "1", "2", "0", "4"];
+        assert_eq!(scan(&[&ev6_mgr]), (Some(false), Some(false)));
+        assert_eq!(scan(&[&ev6_mgr, &ev6_cs]), (Some(false), Some(false)));
+
+        // IONIQ 5 (-vv:38 -dt:4 -et:8 -pvv:0x26)
+        let ioniq5 = ["/app/bin/AppHomeScreen", "-vv:38", "-dt:4", "-et:8", "-pvv:0x26"];
+        assert_eq!(scan(&[&ioniq5]), (Some(false), Some(false)));
     }
 }

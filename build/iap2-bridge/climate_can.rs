@@ -969,7 +969,7 @@ pub fn parse(frame: &str) -> Option<(u32, Vec<u8>)> {
 
 #[cfg(target_os = "linux")]
 pub mod socket {
-    use super::{FILTER_2D_IDS, FILTER_IDS, is_2d};
+    use super::{FILTER_2D_IDS, FILTER_IDS};
     use std::io;
 
     const EFF: u32 = 0x8000_0000;
@@ -1011,11 +1011,12 @@ pub mod socket {
                         }
                     }
                 };
+                // Subscribe unconditionally to both 3Gen and 2D filter IDs (36 IDs total) so an
+                // early-boot socket opened before HMI processes finish spawning never drops
+                // 0x131..0x19E at the kernel layer once set_is_2d(true) takes effect.
                 let mut filters: Vec<libc::can_filter> =
                     FILTER_IDS.iter().copied().map(to_filter).collect();
-                if is_2d() {
-                    filters.extend(FILTER_2D_IDS.iter().copied().map(to_filter));
-                }
+                filters.extend(FILTER_2D_IDS.iter().copied().map(to_filter));
                 check(libc::setsockopt(
                     s.0,
                     libc::SOL_CAN_RAW,

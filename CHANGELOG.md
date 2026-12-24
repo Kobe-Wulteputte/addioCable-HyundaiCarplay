@@ -4,6 +4,27 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.22 — 2026-12-24 — Fix Early-Boot `2D` & Petrol/Hybrid CarPlay Climate Detection (`Elantra CN7_PE`), Improved `vbtd-63` Preflight Diagnostics & [`IONIQ Tools v2.8.0`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.0)
+
+- **Fixes live CarPlay Climate staying stuck on `21.0°` and showing EV-only rows after cold boot on `Hyundai Elantra CN7_PE` & `2D` cars** *(`#2`, reported by `@Adrixop95`)*:
+  - At cold start (`~14 s`), the CarPlay Vehicle State service (`iap2vs`) starts fractions of a second before the head unit's home screen (`AppHomeScreen` / `AppVH`) has finished launching, while `ApplicationManager` is already running. Because `v1.2.21` only checked `AppHomeScreen` and `AppVH`, cold boots fell back to the default `EV / 3DHigh` profile (`ev=true, 2d=false`) and missed the car's `2D` climate updates (`0x131..0x19E`).
+  - `iap2vs` now reads powertrain (`-et:`) and CAN platform generation (`CANService` / `-dt:`) directly from `ApplicationManager` and all early-boot head-unit services, keeps all `2D` climate CAN IDs subscribed at the kernel socket layer from startup, caches the detected vehicle profile across reboots, refreshes automatically when your iPhone connects, and also protects `Kia EV6` (`-pvv:0x1D`) from ever being misidentified as a `2D` platform.
+- **Clearer `vbtd-63` preflight hash checks & diagnostic logs on non-Wi-Fi `Kia EV6` firmware builds** *(`#46`, reported by `@mad-it`)*:
+  - `preflight.sh` and `addioCable-USB-Collect-Logs` now always record `/app/bin/vbtd-63`'s SHA-256 hash on `260820` as well as `260128` units (and accept matching `vbtd-63` builds across firmware pairs automatically).
+- **Bundles [`IONIQ Tools v2.8.0`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.0)** *(contributed by `@baiileyp` in `ioniqApp#14`)* in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Automatically detects **petrol, diesel, and hybrid** Gen5W_L cars (`-et:0` / `-et:16` / `-et:24`) and hides electric-only controls (**Battery Pre-conditioning**, **EV Routing Battery/Plugs**, **Split-Screen EV Dashboard**, and the top-bar battery pre-conditioning icon), plus adds a manual **Settings → Vehicle Type** override.
+  - Automatically enlarges small text on **10.25" Gen5W_L screens** (`-pitch:0.1269x0.1269`, such as `Elantra CN7_PE` / `i30 Sedan N`) while keeping 12.3" screens unchanged, arranges the 6 languages into two columns so **Settings** fits on one screen without scrolling, fixes localized `★` button pop-ups, and adds optional Home-screen **Add-on** tile support (`docs/ADDONS.md`).
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/iap2vs.rs`: Replaced `parse_pvv_is_2d()` (`-pvv:` is `AppLauncher`'s sequential Parent Vehicle Code where Kia EV6 `CV` `3DHigh` uses `-pvv:0x1D` and Tucson `NX4` `2D` uses `-pvv:0x22`) with `parse_oem_cmdline()` + `scan_oem_platform()`, matching `ApplicationManager` (running at `~6 s` before `iap2vs`), `CANService` (`argv[2] == 0` for `VH_SecondeLowCanParser` vs `2`/`3` for `ThirdHigh`/`ThirdExtend`), and `-dt:3` vs `-dt:4`. Persists `/rw_data/om/iap2/vs_et` & `vs_2d` across reboots, honors `/rw_data/ioniqapp/settings.conf` (`vehicle=`) & `vehicle_et`, marks `ELANTRA`/`CN7`/`AVANTE`/`I30` as `2D` in `iap2bt.conf` as well as `VBTConfig.json`, and updates `climate_can::set_is_2d()` live when `Profile::detect()` refreshes on new phone sessions.
+- `build/iap2-bridge/climate_can.rs`: `socket::Listener::open()` now subscribes unconditionally to `FILTER_2D_IDS` alongside `FILTER_IDS` (36 CAN IDs total) so early-boot socket creation never filters out `0x131..0x19E` at the kernel layer prior to `set_is_2d(true)`.
+- `scripts/preflight.sh`, `scripts/collect_logs.sh`, `build/iap2-bridge/collect_from_unit.sh`: Hashes and logs `/app/bin/vbtd-63` before checking `$VBTD63_SHA_260128` (without gating on `FW_BUILD=260128` when the daemon binary matches), logs stock `vbtd-51`/`vbtd-63`/framework hashes in `01-summary.txt`, and collects `vbtd63-stock` when present.
+</details>
+
+---
+
 ## v1.2.21 — 2026-12-24 — Fix Wireless Android Auto Drop After 2–3 Seconds (`v1.2.18` Regression), Live `2D` CarPlay Climate (`Elantra CN7_PE` / `Inster`) & `IONIQ Tools v2.7.7`
 
 - **Fixes Wireless Android Auto disconnecting 2–3 seconds after connecting on built-in Wi-Fi head units** *(`#42`, reported by `@blfarkas` & `@AragornZH` on Hyundai IONIQ 5)*:

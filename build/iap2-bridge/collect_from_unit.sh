@@ -8,13 +8,15 @@ SSH="ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o
 echo "=== unit facts ==="
 $SSH 'echo -n "vbtd final: "; readlink -f /tmp/vbtd; ls -l /app/bin/vbtd /tmp/vbtd 2>/dev/null
   echo -n "framework: "; sha256sum /app/lib/libCarPlayAppFramework.so 2>/dev/null | cut -d" " -f1
-  echo -n "stock vbtd: "; sha256sum /app/bin/vbtd-51 2>/dev/null | cut -d" " -f1
+  echo -n "stock vbtd-51: "; sha256sum /app/bin/vbtd-51 2>/dev/null | cut -d" " -f1
+  [ -f /app/bin/vbtd-63 ] && { echo -n "stock vbtd-63: "; sha256sum /app/bin/vbtd-63 2>/dev/null | cut -d" " -f1; }
   echo -n "libs: "; sha256sum /lib/libc.so.6 /lib/libdl.so.2 /lib/libpthread.so.0 /lib/libm.so.6 /usr/lib/libgcc_s.so.1 2>/dev/null | cut -c1-16 | tr "\n" " "; echo
   ls -l /dev/i2c-* 2>/dev/null; echo -n "kernel: "; uname -r'
 mkdir -p "$D/unit" "$D/unitlibs"
 echo "=== copying (ssh cat) ==="
 $SSH 'cat /app/lib/libCarPlayAppFramework.so' > "$D/unit/libCarPlayAppFramework.so"
 $SSH 'cat /app/bin/vbtd-51' > "$D/vbtd51-stock"
+$SSH '[ -f /app/bin/vbtd-63 ] && cat /app/bin/vbtd-63' > "$D/vbtd63-stock" || rm -f "$D/vbtd63-stock"
 for f in libc.so.6 libdl.so.2 libpthread.so.0 libm.so.6; do
   $SSH "cat /lib/$f" > "$D/unitlibs/$f"
 done

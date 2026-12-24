@@ -437,6 +437,11 @@ redact_file() {
 
 	echo "== Firmware & Platform =="
 	[ -f "$ETC_DIR/version.txt" ] && { echo "-- $ETC_DIR/version.txt --"; cat "$ETC_DIR/version.txt" 2>/dev/null; }
+	echo "-- Stock Bluetooth & Framework Hashes --"
+	ls -la /tmp/vbtd "$APP_DIR/bin/vbtd"* 2>/dev/null || true
+	for sf in "$APP_DIR/bin/vbtd-51" "$APP_DIR/bin/vbtd-63" "$APP_DIR/lib/libCarPlayAppFramework.so"; do
+		[ -f "$sf" ] && { sha256sum "$sf" 2>&1 || shasum -a 256 "$sf" 2>&1; }
+	done
 	for vf in "$APP_DIR"/share/version/* "$APP_DIR"/share/version/MAINCONFIG.json; do
 		[ -f "$vf" ] && { echo "-- $vf (head) --"; head -n 30 "$vf" 2>/dev/null; break; }
 	done

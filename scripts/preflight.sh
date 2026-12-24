@@ -114,10 +114,12 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			esac
 		fi
 		if [ "$active" = "$ROOT/app/bin/vbtd-63" ]; then
-			[ "$FW_BUILD" = 260128 ] || fail "unknown vbtd-63 firmware pair"
 			v63=$(hash "$ROOT/app/bin/vbtd-63")
 			say "vbtd-63 sha256: $v63"
-			[ "$v63" = "$VBTD63_SHA_260128" ] || fail "stock vbtd-63 is not the supported 260128 daemon"
+			case "$v63" in
+				"$VBTD63_SHA_260128") ;;
+				*) fail "stock vbtd-63 ($FW_BUILD $v63) is not a supported daemon build yet" ;;
+			esac
 			# The standalone vbtd-63 receive-tap patch (same shape as vbtd-51).
 			say "bluetooth: vbtd-63 patch"
 		else
