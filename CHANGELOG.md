@@ -4,6 +4,26 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.19 — 2026-12-24 — Reliable USB Log Saving on exFAT Drives, CN7_PE Climate CAN Cleanup & `IONIQ Tools v2.7.5`
+
+- **Fixes empty / zero-filled diagnostic log files when unplugging an exFAT USB stick** *(`#2`, reported by `@Adrixop95` on 2024 EU Hyundai Elantra `CN7_PE` `260820`)*:
+  - Previously, on exFAT-formatted USB drives, the head unit could display the **"Logs Ready — You can unplug the USB stick now"** notification before finishing its internal USB flash write-out, leaving large files (`addioCable-bugreport.txt`, `addioCable-logs.tar.gz`, and `collected/*`) filled with zeroes if the stick was unplugged right away.
+  - Log collection (and `probe-wifi` / `flight-box`) now forces a full per-file and USB-controller flash flush (`fsync`) and finishes all marker renames **before** showing the *"Logs Ready"* message, so your report is 100% saved to the USB stick the moment the pop-up appears.
+- **CarPlay Climate & Car Page improvements on non-E-GMP cars (`CN7_PE` Elantra & 2nd/3rd-gen Low CAN vehicles)** *(`#2`)*:
+  - Ignores unrelated 11-bit `0x383`/`0x384` chassis frames on non-`3DHigh` vehicles (which previously lit up `SYNC` falsely in CarPlay on the `CN7_PE` Elantra when no `0x380`/`0x382` HVAC frames were present, and clears any stale cached entry automatically).
+  - Adds a built-in, read-only 1.4-second **Climate CAN family snapshot** to `addioCable-USB-Collect-Logs` so a single bug report automatically identifies whether a car uses `2D` (`0x131..0x135`), `3DLow` (`0x30D..0x310`), `3DHigh` (`0x380..0x384`), or `3DExtend` (`0x0E038*`) climate frames.
+- **Bundles `IONIQ Tools v2.7.5`** in all `IONIQ-AIO-USB-*.zip` packages (with the matching exFAT `fsync` fix for `ioniqApp-bugreport.txt`).
+
+<details>
+<summary>Technical details</summary>
+
+- Disassembly of Gen5W_L's Tuxera `/lib/modules/4.1.27-abl/kernel/fs/texfat.ko` confirmed that `exfat_sync_filesystem` (invoked by `sync(2)`) ignores `wait`, does not lock `truncate_lock` to commit per-inode exFAT `ValidDataLength` (`0xC0` Stream Extension directory entry), and never calls `exfat_io_barrier` (`blkdev_issue_flush` / USB SCSI `SYNCHRONIZE CACHE`), whereas `exfat_fsync` (`fsync(2)`) performs `filemap_write_and_wait_range` + `sync_inode_metadata(inode, 1)` + `exfat_io_barrier`.
+- `src/main.rs`, `scripts/collect_logs.sh`, `usb-control/payload.sh`, `scripts/probe-wifi.sh`, `scripts/flight_collect.sh`: Added `iap2bt fsync <path>...` (`File::sync_all()` on files and directories) with a `/bin/dd.coreutils` `conv=notrunc,fsync` fallback (`usb_fsync`), deferred `"Logs Ready"` (`COLLECT_DEFER_POPUP=1` / `--popup-only`) until after `CONTROL.log` and `*.done` markers are `fsync`'d, and switched `collect_logs.sh`'s D-Bus toast to touch-dismissible `keyID 2001`.
+- `build/iap2-bridge/climate_can.rs` & `iap2vs.rs`: Requires a `3DHigh` DATC anchor (`0x380` or `0x382`) before accepting 11-bit `0x383`/`0x384` (and drops unanchored non-HVAC `E038301` entries on `load()`), and adds read-only `iap2vs can-probe [ms]` across `AppVH`'s `SecondeLow`, `ThirdLow`, `ThirdHigh`, and `ThirdExtend` HVAC IDs.
+</details>
+
+---
+
 ## v1.2.18 — 2026-12-24 — Instant Android Auto Reconnect After Phone BT/Wi-Fi Toggle, 1-Tap Top-Bar Connect & `IONIQ Tools v2.7.4`
 
 - **Reconnects on the first try after toggling Bluetooth & Wi-Fi off and on** *(`#42`, reported by `@blfarkas` on 2021 Hyundai IONIQ 5)*:

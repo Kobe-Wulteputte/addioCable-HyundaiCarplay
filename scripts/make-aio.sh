@@ -239,10 +239,12 @@ with zipfile.ZipFile(collect_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for rel in (
         "payload.sh",
         "iap2/payload.sh",
+        "iap2/iap2vs",
         "scripts/collect_logs.sh",
         "ioniqapp/payload.sh",
         "ioniqapp/bin/collect_logs.sh",
         "ioniqapp/bin/ioniq-popup.sh",
+        "ioniqapp/bin/ioniq-qmlpatch",
     ):
         p = os.path.join(usb_dir, rel)
         if os.path.isfile(p):

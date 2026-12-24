@@ -357,4 +357,13 @@ dmesg > "$OUT/dmesg-full.txt" 2>/dev/null || true
 } > "$USB/FLIGHT-SUMMARY.txt" 2>&1
 
 sync 2>/dev/null || true
+for _fsb in "$OM/b/iap2vs" "$OM/iap2/iap2vs" "$OM/b/iap2bt" "$OM/iap2/iap2bt"; do
+	if [ -x "$_fsb" ]; then
+		"$_fsb" fsync "$USB/FLIGHT-SUMMARY.txt" "$OUT/live-state.txt" "$OUT/dmesg-full.txt" "$OUT" "$BASE" "$USB" >/dev/null 2>&1 && break
+	fi
+done
+for _ff in "$USB/FLIGHT-SUMMARY.txt" "$OUT/live-state.txt" "$OUT/dmesg-full.txt"; do
+	[ -f "$_ff" ] && dd if=/dev/null of="$_ff" conv=notrunc,fsync >/dev/null 2>&1 || true
+done
+sync 2>/dev/null || true
 echo "$OUT"

@@ -258,6 +258,12 @@ impl Frames {
         let Some((n, is_11bit)) = map_slot(id) else {
             return false;
         };
+        // On non-3DHigh 11-bit buses (e.g. CN7_PE Elantra -cv:5), 0x383/0x384 belong to non-HVAC
+        // ECUs (such as 0x383 0000005C5C00016C). Require at least one 3DHigh DATC anchor (0x380 or
+        // 0x382) before accepting 11-bit 0x383/0x384.
+        if is_11bit && matches!(n, 2 | 3) && self.raw[0].is_none() && self.raw[1].is_none() {
+            return false;
+        }
         let len = data.len().min(8);
         if len < min_len(n, id) {
             return false;
@@ -731,10 +737,19 @@ impl Frames {
     }
 
     pub fn load(&mut self, text: &str) {
-        for frame in text.split_whitespace() {
-            if let Some((id, d)) = parse(frame) {
-                self.take(id, &d);
+        let parsed: Vec<(u32, Vec<u8>)> = text.split_whitespace().filter_map(parse).collect();
+        let has_anchor = parsed
+            .iter()
+            .any(|(id, _)| matches!(id & 0x1FFF_FFFF, 0x0E03_8001 | 0x380 | 0x0E03_8201 | 0x382));
+        for (id, d) in parsed {
+            if !has_anchor
+                && (id & 0x1FFF_FFFF) == 0x0E03_8301
+                && d.len() >= 5
+                && ((d[3] & 0xCF) != 0 || d[4] > 3)
+            {
+                continue;
             }
+            self.take(id, &d);
         }
     }
 }
@@ -1024,5 +1039,18 @@ mod tests {
         assert_eq!(lines5_de["seats"], json!("Heizung 2 · Belüftung 1"));
         let lines6_de: Map<String, Value> = f6.car_lines_lang("de").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
         assert_eq!(lines6_de["battery"], json!("15 % · lädt"));
+    }
+
+    #[test]
+    fn non_3dhigh_lone_383_frame_is_ignored() {
+        let mut f = Frames::default();
+        assert!(!f.take(0x383, &[0x00, 0x00, 0x00, 0x5C, 0x5C, 0x00, 0x01, 0x6C]));
+        assert!(f.dump().is_empty());
+        assert!(!f.climate().contains_key("zonesSynced"));
+
+        // Stale false-positive vs_kept entry from an earlier build without 0x380/0x382 is discarded on reload
+        let loaded = frames("E038301#0000005C5C0001EC");
+        assert!(loaded.dump().is_empty());
+        assert!(!loaded.climate().contains_key("zonesSynced"));
     }
 }

@@ -60,6 +60,33 @@ if [ -f "$BB" ]; then
 	cp "$BB" /tmp/.ctlbb 2>/dev/null && chmod 755 /tmp/.ctlbb && BB=/tmp/.ctlbb
 fi
 
+usb_fsync() {
+	"$BB" sync 2>/dev/null || sync 2>/dev/null || true
+	_used_fs=0
+	for _fsb in "$usb_root/iap2/iap2vs" /rw_data/om/b/iap2vs /rw_data/om/iap2/iap2vs "$usb_root/iap2/iap2bt" /rw_data/om/b/iap2bt /rw_data/om/iap2/iap2bt; do
+		[ -f "$_fsb" ] || continue
+		_run_fs="$_fsb"
+		case "$_fsb" in
+			"$usb_root"/*)
+				cp -f "$_fsb" /tmp/.ctlfs.$$ 2>/dev/null && chmod 755 /tmp/.ctlfs.$$ 2>/dev/null && _run_fs="/tmp/.ctlfs.$$" || continue
+				;;
+			*)
+				[ -x "$_fsb" ] || continue
+				;;
+		esac
+		if "$_run_fs" fsync "$@" >/dev/null 2>&1; then
+			_used_fs=1
+		fi
+		case "$_run_fs" in /tmp/.ctlfs.*) rm -f "$_run_fs" 2>/dev/null || true ;; esac
+		[ "$_used_fs" = "1" ] && break
+	done
+	if [ "$_used_fs" != "1" ]; then
+		for _p in "$@"; do
+			[ -f "$_p" ] && dd if=/dev/null of="$_p" conv=notrunc,fsync >/dev/null 2>&1 || true
+		done
+	fi
+	"$BB" sync 2>/dev/null || sync 2>/dev/null || true
+}
 log() { echo "$(date 2>/dev/null) $*" >> "$usb_root/CONTROL.log"; "$BB" sync 2>/dev/null || sync; }
 reboot_hu() {
 	"$BB" sync 2>/dev/null || sync
@@ -244,6 +271,7 @@ if [ -f "$usb_root/probe-wifi" ]; then
 		log "probe-wifi: missing scripts/probe-wifi.sh on the stick"
 	fi
 	mv "$usb_root/probe-wifi" "$usb_root/probe-wifi.done" 2>/dev/null
+	usb_fsync "$usb_root/WIFI-PROBE.log" "$usb_root/CONTROL.log" "$usb_root/probe-wifi.done" "$usb_root"
 	exit 0
 fi
 
@@ -316,11 +344,14 @@ fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
 if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has_marker deploy && ! has_marker deploy-all; then
+	_collector=""
 	if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
-		sh "$usb_root/scripts/collect_logs.sh" "$usb_root"
+		_collector="$usb_root/scripts/collect_logs.sh"
+		COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"
 		log "collect: ran usb scripts/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
 	elif [ -f /rw_data/om/iap2/collect_logs.sh ]; then
-		sh /rw_data/om/iap2/collect_logs.sh "$usb_root"
+		_collector="/rw_data/om/iap2/collect_logs.sh"
+		COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"
 		log "collect: ran /rw_data/om/iap2/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
 	else
 		if [ -d "$usb_root/collected" ]; then
@@ -393,6 +424,10 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 		consume_marker collect
 		consume_marker logs
 		log "collect done (no reboot)"
+	fi
+	usb_fsync "$usb_root/addioCable-bugreport.txt" "$usb_root/addioCable-logs.tar.gz" "$usb_root/LOGS-READY.txt" "$usb_root/CONTROL.log" "$usb_root/collect.done" "$usb_root/logs.done" "$usb_root/diag/system.txt" "$usb_root/collected" "$usb_root/diag" "$usb_root"
+	if [ -n "$_collector" ]; then
+		sh "$_collector" --popup-only "$usb_root" >/dev/null 2>&1 || true
 	fi
 	if has_marker deploy || has_marker deploy-all; then
 		log "collect done - deploy follows in this insert"

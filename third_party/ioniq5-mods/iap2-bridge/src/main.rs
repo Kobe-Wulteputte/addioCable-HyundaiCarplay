@@ -3315,6 +3315,31 @@ async fn main() {
         }
         return;
     }
+    if mode == "fsync" {
+        let mut rc = 0;
+        for p in &args[2..] {
+            if p.is_empty() {
+                continue;
+            }
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(p)
+                .or_else(|_| std::fs::File::open(p));
+            match opened {
+                Ok(f) => {
+                    if f.sync_all().is_err() {
+                        rc = 1;
+                    }
+                }
+                Err(_) => rc = 1,
+            }
+        }
+        if rc != 0 {
+            std::process::exit(rc);
+        }
+        return;
+    }
     if mode == "wlcmd" {
         let iface = args.get(2).map(String::as_str).unwrap_or("wlan0");
         let cmd = args[3.min(args.len())..].join(" ");
@@ -3399,7 +3424,10 @@ async fn main() {
                 dump_objects(&conn, &vbtd::discover(&conn, p).await).await;
             }
         }
-        other => log!("unknown mode {other}"),
+        other => {
+            log!("unknown mode {other}");
+            std::process::exit(2);
+        }
     }
 }
 

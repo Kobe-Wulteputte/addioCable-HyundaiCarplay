@@ -1584,6 +1584,120 @@ fn run(
     }
 }
 
+fn probe_climate_can(ms: u64) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("can-probe: unsupported on non-linux ({ms} ms)");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::BTreeMap;
+        const EFF: u32 = 0x8000_0000;
+        const RTR: u32 = 0x4000_0000;
+        const ERR: u32 = 0x2000_0000;
+        // Read-only candidate HVAC/USM CAN IDs across all 4 Gen5W_L families (2D, 3DLow, 3DHigh, 3DExtend).
+        const PROBE_IDS: &[u32] = &[
+            // 2D / SecondeLow
+            0x12A, 0x131, 0x132, 0x133, 0x134, 0x135, 0x15E, 0x16D, 0x19E, 0x19F, 0x1A0,
+            // 3DLow / ThirdLow
+            0x30A, 0x30B, 0x30D, 0x30E, 0x30F, 0x310, 0x312, 0x31B, 0x31D, 0x323, 0x324, 0x32D,
+            0x337, 0x33A, 0x33F, 0x350, 0x357,
+            // 3DHigh / ThirdHigh
+            0x380, 0x381, 0x382, 0x383, 0x384, 0x414, 0x418, 0x475, 0x496,
+            // 3DExtend (29-bit CAN-FD)
+            0x0E03_8001, 0x0E03_8201, 0x0E03_8301, 0x0E03_8401,
+        ];
+        unsafe {
+            let fd = libc::socket(libc::AF_CAN, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::CAN_RAW);
+            if fd < 0 {
+                println!("can-probe: socket failed: {}", io::Error::last_os_error());
+                return;
+            }
+            let filters: Vec<libc::can_filter> = PROBE_IDS
+                .iter()
+                .map(|&id| {
+                    if id > 0x7FF {
+                        libc::can_filter {
+                            can_id: id | EFF,
+                            can_mask: 0x1FFF_FFFF | EFF | RTR,
+                        }
+                    } else {
+                        libc::can_filter {
+                            can_id: id,
+                            can_mask: 0x1FFF_FFFF | RTR,
+                        }
+                    }
+                })
+                .collect();
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_CAN_RAW,
+                libc::CAN_RAW_FILTER,
+                filters.as_ptr().cast(),
+                (filters.len() * size_of::<libc::can_filter>()) as libc::socklen_t,
+            );
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 100_000,
+            };
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const tv).cast(),
+                size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            let mut addr: libc::sockaddr_can = std::mem::zeroed();
+            addr.can_family = libc::AF_CAN as _;
+            addr.can_ifindex = 0;
+            if libc::bind(
+                fd,
+                (&raw const addr).cast(),
+                size_of::<libc::sockaddr_can>() as libc::socklen_t,
+            ) < 0
+            {
+                println!("can-probe: bind failed: {}", io::Error::last_os_error());
+                let _ = libc::close(fd);
+                return;
+            }
+            if Path::new("/tmp/CANService").is_file() {
+                let _ = request_initial("/tmp/CANService");
+            }
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            let mut seen: BTreeMap<u32, (u32, Vec<u8>)> = BTreeMap::new();
+            while Instant::now() < deadline {
+                let mut f = [0u8; 16];
+                let n = libc::read(fd, f.as_mut_ptr().cast(), f.len());
+                if n == 16 {
+                    let raw = u32::from_ne_bytes([f[0], f[1], f[2], f[3]]);
+                    if raw & (RTR | ERR) == 0 {
+                        let id = raw & 0x1FFF_FFFF;
+                        let dlc = usize::from(f[4].min(8));
+                        let entry = seen.entry(id).or_insert((0, Vec::new()));
+                        entry.0 += 1;
+                        entry.1 = f[8..8 + dlc].to_vec();
+                    }
+                }
+            }
+            let _ = libc::close(fd);
+            let has_2d = seen.keys().any(|id| matches!(id, 0x131..=0x135));
+            let has_3dlow = seen.keys().any(|id| matches!(id, 0x30D..=0x310));
+            let has_3dhigh = seen.keys().any(|id| matches!(id, 0x380 | 0x382));
+            let has_3dext = seen
+                .keys()
+                .any(|id| matches!(id, 0x0E03_8001 | 0x0E03_8201));
+            println!(
+                "can-probe ({ms} ms, {} unique IDs): families=[2D={has_2d}, 3DLow={has_3dlow}, 3DHigh={has_3dhigh}, 3DExtend={has_3dext}]",
+                seen.len()
+            );
+            for (id, (cnt, data)) in seen {
+                let hx: String = data.iter().map(|b| format!("{b:02X}")).collect();
+                println!("  {id:03X}#{hx} (count={cnt})");
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1650,12 +1764,46 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        ["can-probe", ref rest @ ..] if rest.len() <= 1 => {
+            let ms = rest
+                .first()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1400)
+                .clamp(200, 3000);
+            probe_climate_can(ms);
+        }
+        ["fsync", ref paths @ ..] => {
+            let mut rc = 0;
+            for p in paths {
+                if p.is_empty() {
+                    continue;
+                }
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(p)
+                    .or_else(|_| std::fs::File::open(p));
+                match opened {
+                    Ok(f) => {
+                        if f.sync_all().is_err() {
+                            rc = 1;
+                        }
+                    }
+                    Err(_) => rc = 1,
+                }
+            }
+            if rc != 0 {
+                std::process::exit(rc);
+            }
+        }
         _ => {
             eprintln!(
                 "usage: iap2vs describe [<driver> <passenger>] [<allow>]\n       \
                  iap2vs decode <ID#hex>...\n       \
                  iap2vs call <11 bytes>\n       \
                  iap2vs ask-initial\n       \
+                 iap2vs can-probe [<ms>]\n       \
+                 iap2vs fsync <path>...\n       \
                  iap2vs run <up> <down> [<copy> [<allow> <sender> [<info> <seats> [<kept> [<notice_fifo>]]]]]"
             );
             std::process::exit(2);

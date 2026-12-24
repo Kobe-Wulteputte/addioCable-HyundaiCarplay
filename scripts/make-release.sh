@@ -298,6 +298,9 @@ with zipfile.ZipFile(collect_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     add_text(zf, "README-FIRST.txt", COLLECT_README)
     add_file(zf, "payload.sh", os.path.join(usb_dir, "payload.sh"), exec_bit=True)
     add_file(zf, "scripts/collect_logs.sh", os.path.join(usb_dir, "scripts", "collect_logs.sh"), exec_bit=True)
+    vs_bin = os.path.join(usb_dir, "iap2", "iap2vs")
+    if os.path.isfile(vs_bin):
+        add_file(zf, "iap2/iap2vs", vs_bin, exec_bit=True)
     add_text(zf, "collect", "1\n")
     for doc in ("LICENSE", "NOTICE.md"):
         p = os.path.join(repo_dir, doc)

@@ -12,4 +12,6 @@ root=${1:-}
     sh "$root/scripts/preflight.sh" || echo "Installation refused"
     echo "probe_complete=1"
 } > "$root/USB-WIFI.log" 2>&1
-sync
+sync 2>/dev/null || true
+[ -f "$root/USB-WIFI.log" ] && dd if=/dev/null of="$root/USB-WIFI.log" conv=notrunc,fsync >/dev/null 2>&1 || true
+sync 2>/dev/null || true

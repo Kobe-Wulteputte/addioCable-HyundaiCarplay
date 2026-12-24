@@ -126,4 +126,6 @@ sec() { printf '\n=== %s ===\n' "$*"; }
 } > "$OUT" 2>&1
 
 sync 2>/dev/null || true
+[ -f "$OUT" ] && dd if=/dev/null of="$OUT" conv=notrunc,fsync >/dev/null 2>&1 || true
+sync 2>/dev/null || true
 exit 0

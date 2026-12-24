@@ -258,10 +258,141 @@ if [ "${1:-}" = "--redact-stdin" ]; then
 	exit 0
 fi
 
-USB=$1
+POPUP_ONLY=0
+if [ "${1:-}" = "--popup-only" ]; then
+	POPUP_ONLY=1
+	shift
+fi
+
+USB=${1:-}
 if [ -z "$USB" ] || [ ! -d "$USB" ]; then
-	echo "usage: $0 <usb_root>" >&2
+	echo "usage: $0 [--popup-only] <usb_root>" >&2
 	exit 1
+fi
+
+# Per-file + directory fsync helper: Gen5W_L mounts exFAT sticks via Tuxera texfat.ko, where
+# super_operations::sync_fs (invoked by bare `sync`) neither commits per-file ValidDataLength
+# under truncate_lock nor calls exfat_io_barrier (`blkdev_issue_flush` / USB SCSI SYNCHRONIZE CACHE),
+# leaving large newly written files (addioCable-bugreport.txt, addioCable-logs.tar.gz, collected/*)
+# zero-filled if the stick is unplugged right after the popup. `fsync(2)` (`exfat_fsync`) does both.
+usb_fsync() {
+	sync 2>/dev/null || true
+	_used_fs=0
+	for _cand in "$USB/iap2/iap2vs" "$RW_OM/b/iap2vs" "$RW_OM/iap2/iap2vs" "$USB/iap2/iap2bt" "$RW_OM/b/iap2bt" "$RW_OM/iap2/iap2bt"; do
+		[ -f "$_cand" ] || continue
+		_run_bin="$_cand"
+		case "$_cand" in
+			"$USB"/*)
+				cp -f "$_cand" /tmp/.addio-fsync.$$ 2>/dev/null && chmod 755 /tmp/.addio-fsync.$$ 2>/dev/null && _run_bin="/tmp/.addio-fsync.$$" || continue
+				;;
+			*)
+				[ -x "$_cand" ] || continue
+				;;
+		esac
+		if "$_run_bin" fsync "$@" >/dev/null 2>&1; then
+			_used_fs=1
+		fi
+		case "$_run_bin" in /tmp/.addio-fsync.*) rm -f "$_run_bin" 2>/dev/null || true ;; esac
+		[ "$_used_fs" = "1" ] && break
+	done
+	if [ "$_used_fs" != "1" ]; then
+		for _p in "$@"; do
+			[ -f "$_p" ] && dd if=/dev/null of="$_p" conv=notrunc,fsync >/dev/null 2>&1 || true
+		done
+	fi
+	sync 2>/dev/null || true
+}
+
+show_popup() {
+	[ "${COLLECT_NO_POPUP:-0}" = "1" ] && return 0
+	command -v dbus-send >/dev/null 2>&1 || return 0
+	[ -f /tmp/session_appmgr.env ] && . /tmp/session_appmgr.env 2>/dev/null || true
+	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/session_appmgr 2>/dev/null)
+	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+		for _sp in $(pidof NotificationManager ApplicationManager AppHomeScreen 2>/dev/null); do
+			[ -r "/proc/$_sp/environ" ] || continue
+			DBUS_SESSION_BUS_ADDRESS=$(tr '\0' '\n' < "/proc/$_sp/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
+			[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && break
+		done
+	fi
+	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
+	export DBUS_SESSION_BUS_ADDRESS
+
+	_lang="en"
+	if [ -f "$RW_OM/iap2/lang.conf" ]; then
+		_l=$(sed -n 's/^[[:space:]]*\(LANG=\)*\([a-zA-Z]*\).*/\2/p' "$RW_OM/iap2/lang.conf" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	elif [ -f /rw_data/ioniqapp/settings.conf ]; then
+		_l=$(sed -n 's/^LANG=\([a-zA-Z]*\).*/\1/p' /rw_data/ioniqapp/settings.conf 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+		[ -n "$_l" ] && _lang="$_l"
+	fi
+
+	if [ -s "$USB/ioniqApp-bugreport.txt" ]; then
+		case "$_lang" in
+			de*)
+				_T="addioCable + IONIQ Tools - Logs bereit"
+				_B="Beide Diagnoseberichte auf USB gespeichert (Passwoerter & private Daten entfernt). USB-Stick kann abgezogen werden."
+				;;
+			fr*)
+				_T="addioCable + IONIQ Tools - Logs prêts"
+				_B="Les deux rapports ont été enregistrés sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable + IONIQ Tools - Log pronti"
+				_B="Entrambi i report diagnostici salvati su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			sv*)
+				_T="addioCable + IONIQ Tools - Loggar klara"
+				_B="Båda diagnosrapporterna sparade på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet."
+				;;
+			*)
+				_T="addioCable + IONIQ Tools - Logs Ready"
+				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
+				;;
+		esac
+	else
+		case "$_lang" in
+			de*)
+				_T="addioCable - Logs bereit"
+				_B="Diagnosebericht auf USB gespeichert (Passwoerter & private Daten entfernt). Sie koennen den USB-Stick jetzt abziehen."
+				;;
+			fr*)
+				_T="addioCable - Logs prêts"
+				_B="Rapport de diagnostic enregistré sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
+				;;
+			it*)
+				_T="addioCable - Log pronti"
+				_B="Report diagnostico salvato su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
+				;;
+			sv*)
+				_T="addioCable - Loggar klara"
+				_B="Diagnosrapport sparad på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet nu."
+				;;
+			*)
+				_T="addioCable - Logs Ready"
+				_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
+				;;
+		esac
+	fi
+	_MS=10000
+	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }
+	_bytes() { printf %s "$1" | od -An -v -tu1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
+
+	_p="$(_le 1),$(_le 1),$(_le 0),$(_le 2001),$(_le "$_MS"),$(_le "$(printf %s "$_T" | wc -c)"),$(_le "$(printf %s "$_B" | wc -c)"),$(_le 1),$(_le 0),$(_le 0)"
+	_tb=$(_bytes "$_T"); _bb=$(_bytes "$_B")
+	[ -n "$_tb" ] && _p="$_p,$_tb"
+	[ -n "$_bb" ] && _p="$_p,$_bb"
+
+	dbus-send --session --print-reply --reply-timeout=2000 \
+		--dest=com.lge.hkmc.avn.appfunc.NotificationManager \
+		/com/lge/hkmc/avn/appfunc/notification \
+		com.lge.hkmc.avn.appfunc.appInterface.NotifySystemPopupRequest \
+		int32:250 "array:byte:$_p" >/dev/null 2>&1 || true
+}
+
+if [ "$POPUP_ONLY" = "1" ]; then
+	show_popup
+	exit 0
 fi
 
 STAGE="/tmp/addiocollect.$$"
@@ -408,6 +539,26 @@ redact_file() {
 	command -v ip >/dev/null 2>&1 && { ip -details link show can0 2>&1 || true; ip -details link show can1 2>&1 || true; }
 	[ -f "$RUN_DIR/ev-soc" ] && { echo "-- ev-soc --"; cat "$RUN_DIR/ev-soc" 2>/dev/null; }
 	[ -f "$RW_OM/ev-soh" ] && { echo "-- ev-soh --"; cat "$RW_OM/ev-soh" 2>/dev/null; }
+	for _vsb in "$USB/iap2/iap2vs" "$RW_OM/b/iap2vs" "$RW_OM/iap2/iap2vs"; do
+		[ -f "$_vsb" ] || continue
+		_vs_run="$_vsb"
+		case "$_vsb" in
+			"$USB"/*)
+				cp -f "$_vsb" /tmp/.addio-vsprobe.$$ 2>/dev/null && chmod 755 /tmp/.addio-vsprobe.$$ 2>/dev/null && _vs_run="/tmp/.addio-vsprobe.$$" || continue
+				;;
+			*)
+				[ -x "$_vsb" ] || continue
+				;;
+		esac
+		_probe_out=$("$_vs_run" can-probe 1400 2>/dev/null)
+		_probe_rc=$?
+		case "$_vs_run" in /tmp/.addio-vsprobe.*) rm -f "$_vs_run" 2>/dev/null || true ;; esac
+		if [ "$_probe_rc" -eq 0 ] && [ -n "$_probe_out" ]; then
+			echo "-- Climate CAN family probe (read-only) --"
+			printf '%s\n' "$_probe_out"
+			break
+		fi
+	done
 	echo ""
 
 	echo "== VBTConfig.json =="
@@ -599,9 +750,11 @@ fi
 [ -f "$RUN_DIR/iap2vs.log" ] && head -n 5000 "$RUN_DIR/iap2vs.log" 2>/dev/null | redact_stream > "$USB/collected/iap2vs.log"
 cp "$STAGE/01-summary.txt" "$USB/diag/system.txt" 2>/dev/null || true
 
-sync 2>/dev/null || true
+# Flush every large report, archive, collected file, and directory entry to USB NAND via fsync(2)
+# BEFORE creating LOGS-READY.txt so unplugging on exFAT never leaves ValidDataLength=0 (zero-filled files).
+usb_fsync "$USB/addioCable-bugreport.txt" "$USB/addioCable-logs.tar.gz" "$USB/diag/system.txt" "$USB/collected"/* "$USB/collected" "$USB/diag" "$USB"
 
-# ---- 8. Write LOGS-READY.txt LAST after sync -----------------------------------------------
+# ---- 8. Write LOGS-READY.txt LAST after fsync ----------------------------------------------
 _fw=$(head -n 1 "$ETC_DIR/version.txt" 2>/dev/null | tr -d '\r\n')
 [ -n "$_fw" ] || _fw="unknown"
 _mode=$(cat "$RUN_DIR/mode" 2>/dev/null || sed -n 's/^mode=//p' "$RW_OM/iap2/mode.conf" 2>/dev/null | head -n 1)
@@ -625,95 +778,11 @@ HOW TO SHARE YOUR LOGS:
 You can safely unplug this USB stick from your car now.
 EOF
 
-sync 2>/dev/null || true
+usb_fsync "$USB/LOGS-READY.txt" "$USB"
 
-# ---- 9. Best-effort native head-unit popup (non-blocking, max 2s timeout) ------------------
-show_popup() {
-	[ "${COLLECT_NO_POPUP:-0}" = "1" ] && return 0
-	command -v dbus-send >/dev/null 2>&1 || return 0
-	[ -f /tmp/session_appmgr.env ] && . /tmp/session_appmgr.env 2>/dev/null || true
-	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/session_appmgr 2>/dev/null)
-	if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-		for _sp in $(pidof NotificationManager ApplicationManager AppHomeScreen 2>/dev/null); do
-			[ -r "/proc/$_sp/environ" ] || continue
-			DBUS_SESSION_BUS_ADDRESS=$(tr '\0' '\n' < "/proc/$_sp/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
-			[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && break
-		done
-	fi
-	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
-	export DBUS_SESSION_BUS_ADDRESS
-
-	_lang="en"
-	if [ -f "$RW_OM/iap2/lang.conf" ]; then
-		_l=$(sed -n 's/^[[:space:]]*\(LANG=\)*\([a-zA-Z]*\).*/\2/p' "$RW_OM/iap2/lang.conf" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
-		[ -n "$_l" ] && _lang="$_l"
-	elif [ -f /rw_data/ioniqapp/settings.conf ]; then
-		_l=$(sed -n 's/^LANG=\([a-zA-Z]*\).*/\1/p' /rw_data/ioniqapp/settings.conf 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
-		[ -n "$_l" ] && _lang="$_l"
-	fi
-
-	if [ -s "$USB/ioniqApp-bugreport.txt" ]; then
-		case "$_lang" in
-			de*)
-				_T="addioCable + IONIQ Tools - Logs bereit"
-				_B="Beide Diagnoseberichte auf USB gespeichert (Passwoerter & private Daten entfernt). USB-Stick kann abgezogen werden."
-				;;
-			fr*)
-				_T="addioCable + IONIQ Tools - Logs prêts"
-				_B="Les deux rapports ont été enregistrés sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
-				;;
-			it*)
-				_T="addioCable + IONIQ Tools - Log pronti"
-				_B="Entrambi i report diagnostici salvati su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
-				;;
-			sv*)
-				_T="addioCable + IONIQ Tools - Loggar klara"
-				_B="Båda diagnosrapporterna sparade på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet."
-				;;
-			*)
-				_T="addioCable + IONIQ Tools - Logs Ready"
-				_B="Both diagnostic reports saved to USB (passwords & private info removed). Safe to unplug USB stick."
-				;;
-		esac
-	else
-		case "$_lang" in
-			de*)
-				_T="addioCable - Logs bereit"
-				_B="Diagnosebericht auf USB gespeichert (Passwoerter & private Daten entfernt). Sie koennen den USB-Stick jetzt abziehen."
-				;;
-			fr*)
-				_T="addioCable - Logs prêts"
-				_B="Rapport de diagnostic enregistré sur USB (mots de passe et données privées supprimés). Vous pouvez retirer la clé USB."
-				;;
-			it*)
-				_T="addioCable - Log pronti"
-				_B="Report diagnostico salvato su USB (password e dati privati rimossi). Puoi rimuovere la chiavetta USB."
-				;;
-			sv*)
-				_T="addioCable - Loggar klara"
-				_B="Diagnosrapport sparad på USB (lösenord och privat info borttagna). Du kan ta ut USB-minnet nu."
-				;;
-			*)
-				_T="addioCable - Logs Ready"
-				_B="Diagnostic report saved to USB (passwords & private info removed). You can unplug the USB stick now."
-				;;
-		esac
-	fi
-	_MS=10000
-	_le() { echo "$(($1 & 255)),$(($1 >> 8 & 255)),$(($1 >> 16 & 255)),$(($1 >> 24 & 255))"; }
-	_bytes() { printf %s "$1" | od -An -v -tu1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
-
-	_p="$(_le 1),$(_le 1),$(_le 0),$(_le 1028),$(_le "$_MS"),$(_le "$(printf %s "$_T" | wc -c)"),$(_le "$(printf %s "$_B" | wc -c)"),$(_le 1),$(_le 0),$(_le 0)"
-	_tb=$(_bytes "$_T"); _bb=$(_bytes "$_B")
-	[ -n "$_tb" ] && _p="$_p,$_tb"
-	[ -n "$_bb" ] && _p="$_p,$_bb"
-
-	dbus-send --session --print-reply --reply-timeout=2000 \
-		--dest=com.lge.hkmc.avn.appfunc.NotificationManager \
-		/com/lge/hkmc/avn/appfunc/notification \
-		com.lge.hkmc.avn.appfunc.appInterface.NotifySystemPopupRequest \
-		int32:250 "array:byte:$_p" >/dev/null 2>&1 || true
-}
-show_popup
+# ---- 9. Best-effort native head-unit popup (unless deferred to payload.sh after marker mv) --
+if [ "${COLLECT_DEFER_POPUP:-0}" != "1" ]; then
+	show_popup
+fi
 
 exit 0
