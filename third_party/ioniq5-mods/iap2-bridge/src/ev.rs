@@ -905,6 +905,8 @@ pub struct EvTelemetry {
     pub dc_charging: bool,
     pub ac_charging: bool,
     pub has_disp_soc: bool,
+    /// Byte 7 of the first `0x0C83_2001` after the last display SoC, to notice when that one is old.
+    pub bms_soc_at_disp: Option<u8>,
     pub has_vcu_dte: bool,
     pub has_bms_200ms: bool,
     pub has_obc_status: bool,
@@ -1088,7 +1090,7 @@ impl EvTelemetry {
             return false;
         }
         let id = raw_can_id & 0x1FFF_FFFF;
-        let before = self.clone();
+        let mut before = self.clone();
 
         // Normalize 29-bit CAN-FD sub-frame IDs (used on all CAN_TYPE=4 vehicles, including
         // IONIQ 5/6, EV6, and Inster) to their canonical 3Gen 11-bit payload handlers.
@@ -1133,6 +1135,7 @@ impl EvTelemetry {
                     if data[7] <= 200 {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
                         self.has_disp_soc = true;
+                        self.bms_soc_at_disp = None;
                         if data[7] > 0 {
                             // The can0 copy of a frame has 0 for what it leaves out, so a 0 only counts as a
                             // temperature after one near 0.
@@ -1153,6 +1156,14 @@ impl EvTelemetry {
                 }
                 0x0C83_2001 if data.len() >= 8 => {
                     if (1..=200).contains(&data[7]) {
+                        // The IONIQ 6 only sends its display SoC when it changes. After charging with the head
+                        // unit asleep that is still the old one, so drop it once this SoC has moved by 1 %. Compared
+                        // with itself, as the two can differ on other cars.
+                        let at_disp = *self.bms_soc_at_disp.get_or_insert(data[7]);
+                        if self.has_disp_soc && data[7].abs_diff(at_disp) >= 2 {
+                            self.has_disp_soc = false;
+                            self.bms_energy_wh = None; // as old as the SoC, would teach a wrong capacity
+                        }
                         if !self.has_disp_soc {
                             self.soc_pct = Some(data[7] as f64 * 0.5);
                         }
@@ -1298,6 +1309,7 @@ impl EvTelemetry {
             }
         }
 
+        before.bms_soc_at_disp = self.bms_soc_at_disp; // nothing to send
         *self != before
     }
 }
@@ -3463,6 +3475,39 @@ mod tests {
         assert!(tel.apply_can_frame(false, false, 0x0C83_2001, &[0, 0, 0, 0, 0x04, 0, 0, 183]));
         assert!(tel.apply_can_frame(false, false, 0x0942_5A02, &[0x10, 0, 0, 0, 0, 0, 0, 0]));
         assert!(tel.dc_charging && tel.is_charging());
+    }
+
+    #[test]
+    fn ioniq6_charge_after_sleeping_through_a_charge() {
+        let bms = |raw: u8| [0x3B, 0x57, 0xB4, 0x44, 0, 0, 0, raw];
+        let mut tel = EvTelemetry::default();
+        tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, 120]);
+        tel.apply_can_frame(false, false, 0x8C83_2001, &bms(120));
+        tel.bms_energy_wh = Some(43_200);
+        // Parked at 60 %: one step of noise changes nothing
+        assert!(!tel.apply_can_frame(false, false, 0x8C83_2001, &bms(121)));
+        assert_eq!(tel.soc_pct, Some(60.0));
+        // Charged to 80 % while the head unit slept, no 0x0BC2_FA02 yet
+        assert!(tel.apply_can_frame(false, false, 0x8C83_2001, &bms(160)));
+        assert_eq!((tel.soc_pct, tel.bms_energy_wh), (Some(80.0), None));
+        assert!(tel.apply_can_frame(false, false, 0x8C83_2001, &bms(161)));
+        assert_eq!(tel.soc_pct, Some(80.5));
+        // The display SoC is back
+        tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, 160]);
+        assert!(!tel.apply_can_frame(false, false, 0x8C83_2001, &bms(161)));
+        assert_eq!(tel.soc_pct, Some(80.0));
+    }
+
+    #[test]
+    fn bms_soc_with_an_offset_does_not_replace_the_display_soc() {
+        let mut tel = EvTelemetry::default();
+        for disp in (100..=200u8).rev() {
+            tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x0E, 0, 0, 0, 0, disp]);
+            for _ in 0..3 {
+                tel.apply_can_frame(false, false, 0x8C83_2001, &[0, 0, 0, 0, 0, 0, 0, disp - 8]);
+                assert_eq!(tel.soc_pct, Some(f64::from(disp) * 0.5));
+            }
+        }
     }
 
     #[test]
