@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.32 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.8`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.8) (Auto-Heated Seats & Steering Wheel on Ignition)
+
+- **Bundles [`IONIQ Tools v2.8.8`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.8)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`ioniqApp#20`, requested by `@blfarkas` on 2021 Hyundai IONIQ 5 `260128`)*:
+  - **Auto-Heated Seats & Steering Wheel on Ignition**: adds **Auto-Heat on Ignition** under **IONIQ Control → Vehicle & Controls** to automatically warm your heated seats (**Low / Med / High**) and heated steering wheel once per cold startup based on the car's live outside temperature.
+  - **Smart door-based passenger detection & custom temperature thresholds**: includes 1-tap presets (**`Off`** | **`Driver + Wheel`** | **`All Doors`**), per-zone controls (**Driver**, **Steering Wheel**, **Passenger**, **Rear Left**, **Rear Right** with **`Off` | `Door` | `Always`**), **`−` / `+` °C** threshold steppers (**Low `< 10 °C`**, **Med `< 5 °C`**, **High `< 0 °C`**, **Wheel `< 10 °C`**), and a live **`Test`** button — while never overriding heaters already turned on by Bluelink Remote Climate or by hand.
+  - Translated across all 6 languages (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**).
+
+<details>
+<summary>Technical details</summary>
+
+- `IONIQ-AIO-USB-*.zip` (`ioniqApp` `v2.8.8` `backend/ioniq-autoheat.c`, `backend/ioniq-autoheat.sh`, `backend/ioniqappd.c`, `backend/ioniqapp-ctl.sh`, `ui/IoniqControlApp.qml`): Event-driven Silvermont-clean static C daemon (`/run/ioniqapp/CANService`) watching `com.lge.car.micom.tmu` `NotifyTMUPowerConditionEvent` (`0x8340` `IGN`) + `NotifyTMUBCANCARIFEvent` (`0x834B` per-door open/lock bits with lock-reset, 90 s exit cooldown, 10 min pre-ignition expiry, and 60 s post-ignition passenger boarding window) and Session D-Bus `ign_status`. At `IGN ON + 5 s`, primes `SetDATCInitialRequest` + `SetUSMInitialRequest`, reads SocketCAN `0x31C`/`0x0C431A02` (`0.5 °C`) & `0x226`/`0x08822501` outside temp, 4-seat SHVU `0x496`/`0x475`/`0x438`/`0x453` options & live states (`state == 2` Off, 2-step vs 3-step heat aware), and `0x418` steering-wheel heat (`(d[1] & 0x04) == 0`), refuses `2D` platforms, and pulses `AppHomeScreen`'s exact 3DHigh `SetCANMicomRecv` `0x04A2` (120 ms neutral) and `0x04CA` (300 ms release) frames once per startup.
+</details>
+
+---
+
 ## v1.2.31 — 2026-12-25 — Live Climate & Battery-Heater Power for Google Maps EV Routing and Steady AC Charging Status on Hyundai IONIQ 6
 
 - **More accurate Google Maps EV arrival-charge predictions on the Hyundai IONIQ 6** *(contributed & verified against 4 IONIQ 6 CAN captures by `@Kobe-Wulteputte` in PR #54)*:
