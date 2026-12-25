@@ -1581,7 +1581,9 @@ hudshim_wait(){
     sleep 0.25; i=$((i+1))
   done
   unbind_dlt
-  if [ -n "$ok" ]; then L "hudshim early: ON - micommanager_userspace pid $ok mapped the shim (bind removed, nothing restarted)"
+  if [ -n "$ok" ]; then
+    echo 0 > "$OM/iap2/hudshim.trial" 2>/dev/null || true
+    L "hudshim early: ON - micommanager_userspace pid $ok mapped the shim (bind removed, trial reset, nothing restarted)"
   else L "hudshim early: micommanager_userspace (pid '$(mm_pid)') did not map the shim in time - bind removed, stock"; fi
 }
 hudshim_summary(){
@@ -1732,15 +1734,16 @@ boot_check(){
       restart_ap >/dev/null; i=0
       while [ $i -lt 40 ]; do ok_a=$(shim_pid) && break; sleep 0.5; i=$((i+1)); done
     fi
-    if [ -n "$ok_a" ]; then
+    _recycles=0
+    while [ -n "$ok_a" ] && [ "$_recycles" -lt 4 ]; do
       sleep 5
-      if ! kill -0 "$ok_a" 2>/dev/null; then
-        L "AppProjection pid $ok_a recycled during boot settle - waiting for respawned instance"
-        ok_a=""; i=0
-        while [ $i -lt 30 ]; do ok_a=$(shim_pid) && break; sleep 0.5; i=$((i+1)); done
-        [ -n "$ok_a" ] && { sleep 2; kill -0 "$ok_a" 2>/dev/null || { L "AppProjection pid $ok_a with the shim went away"; ok_a=""; }; }
-      fi
-    fi
+      kill -0 "$ok_a" 2>/dev/null && break
+      _recycles=$((_recycles + 1))
+      L "AppProjection pid $ok_a recycled during boot settle (#$_recycles) - waiting for respawned instance"
+      ok_a=""; i=0
+      while [ $i -lt 30 ]; do ok_a=$(shim_pid) && break; sleep 0.5; i=$((i+1)); done
+    done
+    [ -n "$ok_a" ] && { kill -0 "$ok_a" 2>/dev/null || { L "AppProjection pid $ok_a with the shim went away"; ok_a=""; }; }
     if [ -n "$ok_a" ]; then L "media audio fix: ON - AppProjection pid $ok_a runs with libcpaac.so from its start"
     else L "media audio fix: no live AppProjection with the shim (pids '$(pidof AppProjection)')"; fi
   fi

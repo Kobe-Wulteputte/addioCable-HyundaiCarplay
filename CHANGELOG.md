@@ -4,6 +4,40 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.34 — 2026-12-25 — Accurate Apple Maps EV Arrival Battery % (`#57`) & Multi-Recycle Kia EV6 FastBoot Startup Tolerance (`#56`)
+
+- **Fixes Apple Maps predicting an arrival battery percentage 1–2% higher than the car's actual current battery level (`#57`)** *(diagnosed from Kia EV6 `260820` drive logs and cluster/CarPlay comparison photo by `@sjepper`)*:
+  - **What happened:** Near the end of a trip (1.1 km remaining with the instrument cluster and CarPlay Ultra Vehicle app both at **57%**), Apple Maps predicted **59% on arrival** — 2 percentage points higher than the car's actual battery charge.
+  - **Why it happened:** While the CarPlay Ultra Vehicle app reads the cluster battery percentage directly (`vehicleStateProtocol`), Apple Maps EV routing calculates arrival percentage from Watt-hours (`0xA101`). Two mismatches compounded on short and medium drives:
+    1. The 21-point `[0%, 5%, ..., 100%]` SoC-to-energy lookup table (`energy_w_per_h` in the charging contract) still carried non-linear Porsche Taycan curve offsets (~1.3% lower Wh per % around 50–70% SoC) while addioCable reported linear `batteryWh = SoC × capacity`, inflating every Apple Maps arrival estimate by ~1.3–1.5% even with 0 km left.
+    2. Continuous `2 Wh` BMS energy updates against `0.5%` stepped Display SoC caused the auto-learned usable pack capacity to bounce back and forth across `500 Wh` rounding boundaries mid-drive (`70,000 ↔ 69,500 Wh` 14 times in 12 minutes), intermittently jumping `batteryWh` *upwards* by `+285 Wh` while driving.
+  - **What changed:**
+    - Aligned `energy_w_per_h` to exact linear `0%..100%` `5%` energy steps matching `batteryWh` and `vehicle_energy_axis_wh`, so `57%` with `1.1 km` remaining now predicts **`57%`** (`56.7%`) instead of `59%`.
+    - Stabilized auto-learned usable battery capacity (`stable_capacity_wh`) by sampling only on `0.5%` Display SoC step transitions with a `±750 Wh` hysteresis deadband, eliminating mid-drive `batteryMaxWh` chatter and upward `batteryWh` jumps.
+    - Added live ambient temperature (`outsideTemperature` in `0xA101`) and temperature/HVAC-compensated auxiliary power (`vehicle_auxiliary_power_w`, e.g. `600 W` at `12 °C`, `1,200 W` at `0 °C`, or live measured HVAC + 12 V watts on IONIQ 5/6) to CarPlay's consumption model for realistic cold-weather predictions.
+- **Prevents Kia EV6 units with FastBoot enabled from falsely tripping the 2-boot stock fallback (`#56`)** *(diagnosed from a 3-boot Kia EV6 `260820` + FastBoot archive by `@sjepper`)*:
+  - **What happened:** On Kia EV6 (`260128` and `260820`) with **FastBoot** enabled, `ApplicationManager` routinely recycles `AppProjection` with `SIGTERM` up to **3 times ~10.5 seconds apart** (`~28 s`, `~38 s`, `~49 s` uptime) while the Home screen finishes initializing, before the 4th `AppProjection` instance stabilizes and runs wireless CarPlay cleanly for the entire drive.
+  - Because `boot_check()` previously exited on the first recycle (and `v1.2.33` handled a single recycle), a multi-stage recycle sequence could still leave `boot.trial` (and `hudshim.trial`) incremented — causing the 3rd boot to skip loading the audio and cluster-TBT shims (*"the last 2 boots did not come up - starting stock this time"*), even though wireless CarPlay had worked throughout the previous two drives.
+  - **Three-layer fix:**
+    1. **Multi-recycle `boot_check()`:** Follows `AppProjection` across up to **4 consecutive `SIGTERM` recycles** during startup until the active `AppProjection` process with `libcpaac.so` stays alive across a full 5-second settle check.
+    2. **Independent `hudshim.trial` reset:** `om-hudshim-early` now resets `hudshim.trial` to `0` immediately (~5.6 seconds into boot) as soon as `micommanager_userspace` maps `libhudshim.so`, so cluster/HUD Turn-by-Turn filtering can never be disabled by a later `AppProjection` timing check.
+    3. **Runtime self-healing (`flight_watch.sh`):** Once `AppProjection` + `libcpaac.so` and `iap2bt` are confirmed stable after startup, any non-zero `boot.trial` / `hudshim.trial` counter is automatically cleared to `0` once — guaranteeing that a working wireless session can never leave a stale failure count behind.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, `src/main.rs` (`#57`):
+  - Replaced the inherited non-linear `BASE_ENERGY_W_PER_H` array in `CHARGING` and `charging_axes()` with exact linear `5%` breakpoints `(b_wh * i + 10) / 20` (`i = 0..=20`, `last = battery_wh`), matching `effective_energy_wh()` (`cap_wh * e3 / 100_000`) and `BASE_ENERGY_AXIS_WH` (`50% = 38,700`, `80% = 61,920`, `90% = 69,660`, `100% = 77,400`).
+  - Updated `EvTelemetry::refresh_learned_capacity()` to re-sample `bms_energy_wh * 100 / soc_pct` only on initial fix or `0.5%` `soc_pct` step transitions (`1/8` EMA) and added `stable_capacity_wh` with a `750 Wh` hysteresis deadband around `500 Wh` buckets so intra-step `0x25C` drain never oscillates `batteryMaxWh` (`70,000 <-> 69,500 Wh`) or steps `batteryWh` upwards while discharging.
+  - Populated `outsideTemperature` (`0xA101` param `4`, rounded `°C`) in `status_value()`, added `carplay_aux_power_w()` + `consumption_model_json()` (`100 W`-quantised live `aux_w + battery_heater_w` or `aux_curve_w(outside_temp_c)` in `0xA101` param `27`), and refreshed `EvChannel`'s 10 s heartbeat frames via `with_models_for(&self.models, prev)`.
+  - Added unit test `ev6_issue57_linear_energy_w_per_h_stabilized_capacity_and_ambient_aux_power` replaying the `59.0% -> 57.5%` EV6 drive trace.
+- `templates/iap2_bridge.sh.in`, `scripts/flight_watch.sh`, `tests/boot-recycle.sh` (`#56`):
+  - Replaced `boot_check()`'s single post-settle retry with a bounded 4-recycle loop (`while [ -n "$ok_a" ] && [ "$_recycles" -lt 4 ]`, 5 s settle check + up to 15 s `shim_pid` wait per `SIGTERM` recycle, preserving fail-closed rollback on genuine `>= 4` crash loops), and reset `$OM/iap2/hudshim.trial` to `0` directly inside `hudshim_wait()`.
+  - Added `vbtd-63` to `flight_watch.sh` `pidof` checks, a one-shot (`trial_healed=1`) `BOOT_TRIAL_RESET` check once `ticks >= 3` when `AppProjection` maps `libcpaac.so` alongside a live `iap2bt`, and `tests/boot-recycle.sh` regression tests.
+</details>
+
+---
+
 ## v1.2.33 — 2026-12-25 — Keep Built-In Wi-Fi Outbound Packet Bundling Disabled After SoftAP Startup (`#34`), Share Warmest IONIQ 6 Battery Temperature (`#55`), and Bundle [`IONIQ Tools v2.8.9`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.9)
 
 - **Fixes outbound Wi-Fi packet bundling turning back ON after hotspot startup & eliminates false boot-failure counts on Kia EV6 (`#34`)** *(diagnosed from a `v1.2.27` Kia EV6 `260128` + iPhone 15 Pro / iOS 27.3 bug report by `@Fikatje`)*:

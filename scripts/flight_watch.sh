@@ -316,7 +316,7 @@ start_dbus_tap
 # Seed initial baseline state in RAM
 prev_ap_pid=$(pidof AppProjection 2>/dev/null | awk '{print $1}')
 prev_bt_pid=$(cat "$R/pid" 2>/dev/null); [ -n "$prev_bt_pid" ] && ! kill -0 "$prev_bt_pid" 2>/dev/null && prev_bt_pid=""
-prev_vbtd_pid=$(pidof vbtd vbtd-51 2>/dev/null | awk '{print $1}')
+prev_vbtd_pid=$(pidof vbtd vbtd-51 vbtd-63 2>/dev/null | awk '{print $1}')
 prev_dc_pid=$(pidof dashcam 2>/dev/null | awk '{print $1}')
 prev_state=$(grep -v '^tap_event' "$R/state" 2>/dev/null | tail -n 1)
 prev_wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
@@ -375,8 +375,23 @@ while :; do
 		prev_bt_pid=$bt_pid
 	fi
 
-	# 3. vbtd & dashcam health
-	vbtd_p=$(pidof vbtd vbtd-51 2>/dev/null | awk '{print $1}')
+	# 3. vbtd & dashcam health (+ one-shot trial self-heal once shim + bridge stabilize after multi-stage EV6 startup)
+	vbtd_p=$(pidof vbtd vbtd-51 vbtd-63 2>/dev/null | awk '{print $1}')
+	if [ "${trial_healed:-0}" -eq 0 ] && [ "$ticks" -ge 3 ] && [ -n "$ap_pid" ] && [ -n "$bt_pid" ]; then
+		if grep -q "loaded into pid $ap_pid " "$R/cpaac.log" 2>/dev/null || \
+		   grep -q 'libCarPlayAppFramework\.real\.so' "/proc/$ap_pid/maps" 2>/dev/null; then
+			trial_healed=1
+			if [ -f "$OM/iap2/boot.trial" ] && [ "$(tr -d '\r\n ' < "$OM/iap2/boot.trial" 2>/dev/null)" != "0" ]; then
+				echo 0 > "$OM/iap2/boot.trial" 2>/dev/null || true
+				record_event "BOOT_TRIAL_RESET" "AppProjection pid $ap_pid stabilized with libcpaac.so + iap2bt pid $bt_pid -> reset boot.trial to 0"
+			fi
+			_mmp=$(pidof micommanager_userspace 2>/dev/null | awk '{print $1}')
+			if [ -n "$_mmp" ] && grep -q 'libdlt\.real\.so' "/proc/$_mmp/maps" 2>/dev/null && \
+			   [ -f "$OM/iap2/hudshim.trial" ] && [ "$(tr -d '\r\n ' < "$OM/iap2/hudshim.trial" 2>/dev/null)" != "0" ]; then
+				echo 0 > "$OM/iap2/hudshim.trial" 2>/dev/null || true
+			fi
+		fi
+	fi
 	if [ "$vbtd_p" != "$prev_vbtd_pid" ]; then
 		if [ -n "$prev_vbtd_pid" ]; then
 			record_event "VBTD_CHANGE" "vbtd PID changed ${prev_vbtd_pid:-none} -> ${vbtd_p:-NONE}"

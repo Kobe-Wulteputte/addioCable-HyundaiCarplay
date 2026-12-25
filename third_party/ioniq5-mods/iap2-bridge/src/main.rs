@@ -1538,6 +1538,7 @@ async fn run(mut c: conf::Conf) {
             }
         );
         if c.ev_soc.or(live).is_some() {
+            ev_models.set_aux_power_w(ev::carplay_aux_power_w(&init_tel));
             vehicle.push_status(&st);
         }
         ev::set_aa_ev_forced(c.ev_pinned);
@@ -1550,6 +1551,7 @@ async fn run(mut c: conf::Conf) {
         );
         tokio::spawn(ev::follow_live(
             vehicle.clone(),
+            ev_models.clone(),
             ev_profile.clone(),
             c.ev_can_iface.clone(),
             c.ev_soc_file.clone(),

@@ -39,8 +39,9 @@ const STATUS_SUB_STOP: u16 = 0xA102;
 const STATUS_HEARTBEAT: Duration = Duration::from_secs(10);
 const CHARGING_MODEL: u16 = 26;
 const CONSUMPTION_MODEL: u16 = 27;
-const CHARGING: &str = r#"{"model_id":12582922,"vehicle_parameters":{"vehicle_energy_axis_wh":[0,20000,38700,41022,61920,62694,65790,69660,73530,75852,77400],"vehicle_charge_axis_w":[230000,235000,228000,160000,160000,70000,48500,33500,25500,17000,12000],"energy_w_per_h":[0,3650,7350,11300,15100,18700,22600,26350,30150,34050,37850,41600,45400,49400,53050,57150,60950,64950,68750,72750,77050],"efficiency_factor":0.95}}"#;
+const CHARGING: &str = r#"{"model_id":12582922,"vehicle_parameters":{"vehicle_energy_axis_wh":[0,20000,38700,41022,61920,62694,65790,69660,73530,75852,77400],"vehicle_charge_axis_w":[230000,235000,228000,160000,160000,70000,48500,33500,25500,17000,12000],"energy_w_per_h":[0,3870,7740,11610,15480,19350,23220,27090,30960,34830,38700,42570,46440,50310,54180,58050,61920,65790,69660,73530,77400],"efficiency_factor":0.95}}"#;
 const CONSUMPTION: &str = r#"{"model_id":12582921,"vehicle_parameters":{"vehicle_auxiliary_power_w":400.0,"vehicle_consumption_values_wh_per_m":[0.2254000186920166,0.18230000734329224,0.19320000410079957,0.21390001773834227,0.1721000075340271,0.1721000075340271,0.18310000896453857,0.2052000045776367,0.2266000032424927,0.25840001106262206],"vehicle_altitude_gain_consumption_wh_per_m":6.42,"vehicle_altitude_loss_consumption_wh_per_m":4.33}}"#;
+const DEFAULT_AUX_POWER_W: u32 = 400;
 /// range from the charge when the config gives none: 77.4 kWh at the model's 0.18 Wh/m
 const WH_PER_KM: u32 = 180;
 /// Nominal energy of the IONIQ 5 packs. These presets count with nominal * SoH. Checked on the 72.6 kWh
@@ -93,10 +94,6 @@ const BASE_ENERGY_AXIS_WH: [u64; 11] = [
 ];
 const BASE_CHARGE_AXIS_W: [u64; 11] = [
     230_000, 235_000, 228_000, 160_000, 160_000, 70_000, 48_500, 33_500, 25_500, 17_000, 12_000,
-];
-const BASE_ENERGY_W_PER_H: [u64; 21] = [
-    0, 3_650, 7_350, 11_300, 15_100, 18_700, 22_600, 26_350, 30_150, 34_050, 37_850, 41_600, 45_400,
-    49_400, 53_050, 57_150, 60_950, 64_950, 68_750, 72_750, 77_050,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,11 +369,41 @@ pub fn charging_axes(battery_wh: u32, peak_dc_w: u32) -> (Vec<u32>, Vec<u32>, Ve
         .iter()
         .map(|&v| ((v * p_dc + 117_500) / 235_000) as u32)
         .collect();
-    let w_per_h: Vec<u32> = BASE_ENERGY_W_PER_H
-        .iter()
-        .map(|&v| ((v * b_wh + (BATTERY_WH as u64 / 2)) / BATTERY_WH as u64) as u32)
+    // 21 linear 5%-SoC breakpoints [0%, 5%, ..., 100%] matching `effective_energy_wh` (pct * cap_wh)
+    // so Apple Maps' Wh -> arrival-% mapping never inflates arrival SoC by +1.3..+1.5% (#57).
+    let mut w_per_h: Vec<u32> = (0..=20u64)
+        .map(|i| ((b_wh * i + 10) / 20) as u32)
         .collect();
+    if let Some(last) = w_per_h.last_mut() {
+        *last = battery_wh;
+    }
     (energy_axis, charge_axis, w_per_h)
+}
+
+pub fn consumption_model_json(aux_power_w: u32) -> String {
+    let w = aux_power_w.clamp(200, 10_000);
+    if w == DEFAULT_AUX_POWER_W {
+        return CONSUMPTION.to_string();
+    }
+    CONSUMPTION.replacen(
+        "\"vehicle_auxiliary_power_w\":400.0",
+        &format!("\"vehicle_auxiliary_power_w\":{w}.0"),
+        1,
+    )
+}
+
+/// Steady auxiliary + HVAC load (W, quantised to 100 W steps) for CarPlay `0xA101` param 27:
+/// prefers live 60 s-smoothed `aux_w + battery_heater_w` when measured (IONIQ 5/6), falling back
+/// to the ambient-temperature `AUX_CURVE` (`12 C -> 600 W`, `0 C -> 1200 W`, `20 C -> 400 W`) on
+/// models like Kia EV6 (`0x226` / `0x0882_2501`), or `400 W` before ambient temperature is seen.
+pub fn carplay_aux_power_w(tel: &EvTelemetry) -> u32 {
+    if let Some(measured) = tel.aux_w {
+        return ((measured.saturating_add(tel.battery_heater_w) + 50) / 100 * 100).clamp(200, 10_000);
+    }
+    if let Some(c) = tel.outside_temp_c.filter(|c| (-40.0..=60.0).contains(c)) {
+        return ((aux_curve_w(c) + 50) / 100 * 100).clamp(300, 3_500);
+    }
+    DEFAULT_AUX_POWER_W
 }
 
 pub fn charging_model_json(battery_wh: u32, peak_dc_w: u32) -> String {
@@ -846,6 +873,7 @@ pub struct EvModels {
     is_2d: bool,
     charging: Arc<[u8]>,
     consumption: Arc<[u8]>,
+    aux_power_w: Arc<AtomicU32>,
 }
 
 impl EvModels {
@@ -862,7 +890,23 @@ impl EvModels {
             is_2d: p.is_2d,
             charging: Arc::from(chg),
             consumption: Arc::from(con),
+            aux_power_w: Arc::new(AtomicU32::new(DEFAULT_AUX_POWER_W)),
         }
+    }
+
+    pub fn set_aux_power_w(&self, aux_w: u32) {
+        self.aux_power_w
+            .store(aux_w.clamp(200, 10_000), Ordering::Relaxed);
+    }
+
+    fn consumption_bytes(&self) -> Vec<u8> {
+        let w = self.aux_power_w.load(Ordering::Relaxed);
+        if w == DEFAULT_AUX_POWER_W {
+            return self.consumption.to_vec();
+        }
+        let mut con = consumption_model_json(w).into_bytes();
+        con.push(0);
+        con
     }
 
     fn charging_bytes_for_max_wh(&self, max_wh: Option<u32>) -> Vec<u8> {
@@ -895,6 +939,7 @@ impl Default for EvModels {
             is_2d: false,
             charging: Arc::from(chg),
             consumption: Arc::from(con),
+            aux_power_w: Arc::new(AtomicU32::new(DEFAULT_AUX_POWER_W)),
         }
     }
 }
@@ -924,6 +969,10 @@ pub struct EvTelemetry {
     pub aux_battery_v: Option<f64>,
     pub bms_energy_wh: Option<u32>,
     pub learned_capacity_wh: Option<u32>,
+    /// Hysteresis-stabilized 500 Wh-quantised usable pack capacity (`#57`), preventing `0.5%` SoC vs
+    /// `2 Wh` `0x25C` sawtooth chatter (`70,000 <-> 69,500 Wh`) and mid-drive upward `batteryWh` jumps.
+    pub stable_capacity_wh: Option<u32>,
+    pub last_capacity_soc: Option<f64>,
     /// State of health of the pack, cut to whole percent. Scales the battery presets.
     pub soh_pct: Option<u8>,
     pub hvac_on: Option<bool>,
@@ -1029,8 +1078,8 @@ impl EvTelemetry {
 
     pub fn effective_capacity_wh(&self, profile: &EvProfile) -> u32 {
         if profile.auto_capacity {
-            self.learned_capacity_wh
-                .map(|w| ((w + 250) / 500) * 500)
+            self.stable_capacity_wh
+                .or_else(|| self.learned_capacity_wh.map(|w| ((w + 250) / 500) * 500))
                 .unwrap_or(profile.battery_wh)
         } else {
             profile.capacity_at_soh(self.soh_pct)
@@ -1046,11 +1095,24 @@ impl EvTelemetry {
         if let (Some(wh), Some(soc)) = (self.bms_energy_wh, self.soc_pct)
             && (25.0..=100.0).contains(&soc)
         {
+            // Once seeded, only re-sample when `0x2FC` Display SoC steps to a new `0.5%` boundary:
+            // continuous `2 Wh` `0x25C` drain within a stationary `0.5%` SoC plateau creates a ~600 Wh
+            // downward sawtooth that made `batteryMaxWh` chatter between 69,500 and 70,000 Wh (#57).
+            if self.learned_capacity_wh.is_some() && self.last_capacity_soc == Some(soc) {
+                return;
+            }
             let est = ((f64::from(wh) * 100.0) / soc).round() as u32;
             if (32_000..=92_000).contains(&est) {
-                self.learned_capacity_wh = Some(match self.learned_capacity_wh {
-                    Some(prev) => ((u64::from(prev) * 3 + u64::from(est) + 2) / 4) as u32,
+                let next = match self.learned_capacity_wh {
+                    Some(prev) => ((u64::from(prev) * 7 + u64::from(est) + 4) / 8) as u32,
                     None => est,
+                };
+                self.learned_capacity_wh = Some(next);
+                self.last_capacity_soc = Some(soc);
+                let quant = ((next + 250) / 500) * 500;
+                self.stable_capacity_wh = Some(match self.stable_capacity_wh {
+                    Some(cur) if next.abs_diff(cur) < 750 => cur,
+                    _ => quant,
                 });
             }
         }
@@ -1354,6 +1416,9 @@ pub fn status_value(
     let mut map = serde_json::Map::new();
     map.insert("batteryMinWh".into(), serde_json::json!(0));
     map.insert("batteryMaxWh".into(), serde_json::json!(cap_wh));
+    if let Some(c) = tel.outside_temp_c.filter(|c| (-40.0..=60.0).contains(c)) {
+        map.insert("outsideTemperature".into(), serde_json::json!(c.round() as i64));
+    }
 
     // Hyundai/Kia instrument clusters and EV screens truncate 0.5% BMS Display SoC half-steps
     // (`72.5% -> 72%`), whereas iOS rounds half-up (`72.5% -> 73%`), which could make Apple Maps
@@ -1651,6 +1716,7 @@ async fn request_greencar_initial() {
 #[cfg(target_os = "linux")]
 pub async fn follow_live(
     vehicle: Arc<Vehicle>,
+    models: EvModels,
     profile: EvProfile,
     can_iface: String,
     soc_file: String,
@@ -1833,6 +1899,7 @@ pub async fn follow_live(
                                     dirty = false;
                                     first_fix_deadline = None;
                                     if fixed_soc.or(tel.soc_pct).is_some() {
+                                        models.set_aux_power_w(carplay_aux_power_w(&tel));
                                         let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                                         vehicle.push_status(&val);
                                         write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
@@ -1912,6 +1979,7 @@ pub async fn follow_live(
         if last_frame.is_some_and(|t| t.elapsed() >= BUS_QUIET) {
             last_frame = None;
             if tel.forget_live_climate() {
+                models.set_aux_power_w(carplay_aux_power_w(&tel));
                 let _ = std::fs::remove_file(TMP_12V_FILE);
                 let _ = std::fs::remove_file(TMP_TEMP_MAX_FILE);
                 if fixed_soc.or(tel.soc_pct).is_some() {
@@ -1923,6 +1991,7 @@ pub async fn follow_live(
             let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
             if soc.is_some() && soc != last_file_soc {
                 tel.soc_pct = soc;
+                models.set_aux_power_w(carplay_aux_power_w(&tel));
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
@@ -1936,6 +2005,7 @@ pub async fn follow_live(
 #[cfg(not(target_os = "linux"))]
 pub async fn follow_live(
     vehicle: Arc<Vehicle>,
+    models: EvModels,
     profile: EvProfile,
     _can_iface: String,
     soc_file: String,
@@ -1950,6 +2020,7 @@ pub async fn follow_live(
             let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
             if soc.is_some() && soc != last {
                 tel.soc_pct = soc;
+                models.set_aux_power_w(carplay_aux_power_w(&tel));
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
@@ -2042,7 +2113,7 @@ pub fn with_models_for(models: &EvModels, frame: Vec<u8>) -> Vec<u8> {
         _ => None,
     });
     params.push((CHARGING_MODEL, models.charging_bytes_for_max_wh(frame_max_wh)));
-    params.push((CONSUMPTION_MODEL, models.consumption.to_vec()));
+    params.push((CONSUMPTION_MODEL, models.consumption_bytes()));
     params.sort_by_key(|(id, _)| *id);
 
     let mut out = vec![0x40, 0x40, 0, 0, 0xA1, 0x01];
@@ -2177,7 +2248,9 @@ impl<C: ControlChannel + Send> ControlChannel for EvChannel<C> {
                             std::future::pending::<()>().await;
                         }
                     } => {
-                        if let Some(frame) = self.last_status.clone() {
+                        if let Some(prev) = self.last_status.clone() {
+                            let frame = with_models_for(&self.models, prev);
+                            self.last_status = Some(frame.clone());
                             self.last_status_at = Some(tokio::time::Instant::now());
                             if self.inner.send(frame).await.is_err() {
                                 self.subscribed = false;
@@ -3663,6 +3736,98 @@ mod tests {
             Some(u64::from(cap_wh)),
             "CHARGING_MODEL max Wh must match param 23 batteryMaxWh so Apple Maps does not start 6% low"
         );
+    }
+
+    #[test]
+    fn ev6_issue57_linear_energy_w_per_h_stabilized_capacity_and_ambient_aux_power() {
+        // Reproduces Issue #57 (2022 Kia EV6 AWD 77.4 kWh, 12 C outside, 7.28 km drive from
+        // 59.0% -> 58.5% -> 58.0% -> 57.5% Display SoC with continuous 0x25C 2 Wh ticks):
+        // 1) `energy_w_per_h` maps linear `batteryWh` (57% * cap_wh) to 57.00% (never +1.3..+1.5% high),
+        //    so with 1.1 km (~230 Wh) left at 57% cluster SoC, Apple Maps predicts 56.67% -> 57% (never 59%).
+        // 2) `effective_capacity_wh` latches cleanly at 70,000 Wh without chattering 70,000 <-> 69,500 Wh
+        //    or jumping `batteryWh` upwards mid-drive as `0x25C` drains within a 0.5% SoC step.
+        // 3) Live `outsideTemperature` (param 4 = 12 C) and ambient `vehicle_auxiliary_power_w` (600.0 W)
+        //    are populated in `0xA101`.
+        let p_auto = EvProfile::from_params(None, None, "metric", false);
+        let models = EvModels::for_profile(&p_auto);
+        let mut tel = EvTelemetry::default();
+
+        // 12 C outside from 0x226 (raw = 12 + 40 = 52)
+        assert!(tel.apply_can_frame(false, false, 0x226, &[0, 0, 0, 52, 208, 1 << 4]));
+        assert_eq!(tel.outside_temp_c, Some(12.0));
+        assert_eq!(carplay_aux_power_w(&tel), 600);
+        models.set_aux_power_w(carplay_aux_power_w(&tel));
+
+        // Drive trace from 59.0% down to 57.5% with intra-step 0x25C drain across the old 69,750 Wh boundary
+        let trace: &[(u8, &[u32])] = &[
+            (118, &[41_300, 41_150, 41_010]), // 59.0% (41,010 / 0.59 = 69,508 Wh intra-step)
+            (117, &[40_950, 40_800, 40_610]), // 58.5% (40,610 / 0.585 = 69,419 Wh intra-step)
+            (116, &[40_600, 40_420, 40_260]), // 58.0% (40,260 / 0.58 = 69,414 Wh intra-step)
+            (115, &[40_250, 40_050, 39_910]), // 57.5% (39,910 / 0.575 = 69,409 Wh intra-step)
+        ];
+
+        let mut prev_wh = u32::MAX;
+        for &(raw_soc_half, wh_samples) in trace {
+            tel.apply_can_frame(false, false, 0x2FC, &[0, 0, 12, 0, 0, 0, 0, raw_soc_half]);
+            for &bms_wh in wh_samples {
+                let u = ((bms_wh / 2) as u16).to_le_bytes();
+                tel.apply_can_frame(false, false, 0x25C, &[0, 0, 0, 0, u[0], u[1]]);
+                let st = status_value(&p_auto, &tel, None, Some(203));
+                assert_eq!(
+                    st["batteryMaxWh"].as_u64(),
+                    Some(70_000),
+                    "batteryMaxWh must stay rock-solid at 70,000 Wh across 0.5% SoC steps (bms_wh={bms_wh})"
+                );
+                assert_eq!(st["outsideTemperature"].as_i64(), Some(12));
+                let sent_wh = st["batteryWh"].as_u64().unwrap() as u32;
+                assert!(
+                    sent_wh <= prev_wh,
+                    "batteryWh must never jump upwards while discharging ({prev_wh} -> {sent_wh})"
+                );
+                prev_wh = sent_wh;
+            }
+        }
+
+        // At 57.5% raw (57% cluster) with 1.1 km (~230 Wh) left:
+        let st_57 = status_value(&p_auto, &tel, None, Some(203));
+        assert_eq!(st_57["batteryPercentE3"].as_u64(), Some(57_000));
+        assert_eq!(st_57["batteryWh"].as_u64(), Some(39_900));
+
+        let mut vs = VehicleStatus::default();
+        vs.merge(&st_57);
+        let frame = with_models_for(
+            &models,
+            vs.update(Fuels { electric: true, ..Default::default() }).encode(),
+        );
+        let decoded = VehicleStatusUpdate::decode(&frame).unwrap();
+        assert_eq!(decoded.outside_temperature, Some(12));
+
+        let p = params(&frame);
+        let chg_bytes = &p.iter().find(|(id, _)| *id == CHARGING_MODEL).unwrap().1;
+        let chg_json = serde_json_value(std::str::from_utf8(&chg_bytes[..chg_bytes.len() - 1]).unwrap());
+        let wph: Vec<f64> = chg_json["vehicle_parameters"]["energy_w_per_h"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(wph.len(), 21);
+        assert_eq!(wph[0], 0.0);
+        assert_eq!(wph[11], 38_500.0); // exact 55% of 70,000 Wh
+        assert_eq!(wph[12], 42_000.0); // exact 60% of 70,000 Wh
+        assert_eq!(wph[20], 70_000.0); // exact 100% of 70,000 Wh
+
+        // Interpolate arrival Wh (39,900 - 230 = 39,670 Wh) on `energy_w_per_h` [55%..60%]:
+        let arrival_wh = 39_900.0 - 230.0;
+        let arrival_pct = 55.0 + 5.0 * (arrival_wh - wph[11]) / (wph[12] - wph[11]);
+        assert!(
+            (arrival_pct - 56.671).abs() < 0.05 && arrival_pct.round() == 57.0,
+            "expected ~56.67% (rounds to 57%, never >57%), got {arrival_pct:.3}%"
+        );
+
+        let con_bytes = &p.iter().find(|(id, _)| *id == CONSUMPTION_MODEL).unwrap().1;
+        let con_json = serde_json_value(std::str::from_utf8(&con_bytes[..con_bytes.len() - 1]).unwrap());
+        assert_eq!(con_json["vehicle_parameters"]["vehicle_auxiliary_power_w"], 600.0);
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {
