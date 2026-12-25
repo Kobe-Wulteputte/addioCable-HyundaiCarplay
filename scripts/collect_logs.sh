@@ -48,7 +48,11 @@ if [ -f "$RW_OM/iap2/wpa5.conf" ]; then
 fi
 for _cf in "$RW_OM/iap2/boot.conf" "$RW_OM/iap2/boot-ap.conf"; do
 	[ -f "$_cf" ] || continue
-	_p=$(sed -n 's/^[[:space:]]*\(wpa_\)*\(passphrase\|psk\)="*\([^"]*\)"*$/\3/p' "$_cf" 2>/dev/null | head -n 1)
+	_p=$(sed -n \
+		-e 's/^[[:space:]]*wpa_passphrase="*\([^"]*\)"*$/\1/p' \
+		-e 's/^[[:space:]]*passphrase="*\([^"]*\)"*$/\1/p' \
+		-e 's/^[[:space:]]*wpa_psk="*\([^"]*\)"*$/\1/p' \
+		-e 's/^[[:space:]]*psk="*\([^"]*\)"*$/\1/p' "$_cf" 2>/dev/null | head -n 1)
 	[ -n "$_p" ] && add_secret "$_p"
 done
 export ADDIO_SECRETS
@@ -225,16 +229,16 @@ redact_stream() {
 			gsub("Some\\(" qstr "\\)$", "Some(\"<DESC-REDACTED>\")", str)
 		}
 		# 2. Structured snake_case & CamelCase road / destination / maneuver description fields
-		val_re = "(Some\\(" qstr "\\)|" qstr "|" sqstr "|\\[[^\\]]*\\])"
+		val_re = "(Some\\(" qstr "\\)|" qstr "|" sqstr "|\\[[^]]*\\])"
 		road_k = "([Cc]urrent_?[Rr]oad_?[Nn]ame|[Aa]fter_?[Mm]aneuver_?[Rr]oad_?[Nn]ame|[Nn]ext_?[Rr]oad_?[Nn]ame|[Tt]urn_?[Rr]oad_?[Nn]ame|[Rr]oad_?[Nn]ame|[Ss]treet_?[Nn]ame|road|street|toward)"
 		dest_k = "([Dd]estination_?[Nn]ame|[Dd]est_?[Nn]ame|destination|dest)"
 		desc_k = "([Mm]aneuver_?[Dd]escription|[Ll]ane_?[Gg]uidance_?[Dd]escription|[Ll]ane_?[Dd]escription|[Tt]urn_?[Dd]escription|[Ss]tep_?[Dd]escription|maneuver_text|instruction|description|desc)"
 		str = mask_key_val(str, road_k "[[:space:]]*[:=][[:space:]]*" val_re, "ROAD-REDACTED")
-		str = mask_key_val(str, road_k "\\[[^\\]]+\\]", "ROAD-REDACTED")
+		str = mask_key_val(str, road_k "\\[[^]]+\\]", "ROAD-REDACTED")
 		str = mask_key_val(str, dest_k "[[:space:]]*[:=][[:space:]]*" val_re, "DEST-REDACTED")
-		str = mask_key_val(str, dest_k "\\[[^\\]]+\\]", "DEST-REDACTED")
+		str = mask_key_val(str, dest_k "\\[[^]]+\\]", "DEST-REDACTED")
 		str = mask_key_val(str, desc_k "[[:space:]]*[:=][[:space:]]*" val_re, "DESC-REDACTED")
-		str = mask_key_val(str, desc_k "\\[[^\\]]+\\]", "DESC-REDACTED")
+		str = mask_key_val(str, desc_k "\\[[^]]+\\]", "DESC-REDACTED")
 		# 3. Unquoted DLT / prose lines for explicit CamelCase / snake_case navigation fields
 		str = mask_key_val(str, "([Cc]urrent_?[Rr]oad_?[Nn]ame|[Aa]fter_?[Mm]aneuver_?[Rr]oad_?[Nn]ame|[Rr]oad_?[Nn]ame|[Ss]treet_?[Nn]ame)[[:space:]]*[:=][[:space:]]*[^[:space:]\"\047\\[,;\\r\\n][^,;\\}\\r\\n]*", "ROAD-REDACTED")
 		str = mask_key_val(str, "([Dd]estination_?[Nn]ame|[Dd]est_?[Nn]ame)[[:space:]]*[:=][[:space:]]*[^[:space:]\"\047\\[,;\\r\\n][^,;\\}\\r\\n]*", "DEST-REDACTED")

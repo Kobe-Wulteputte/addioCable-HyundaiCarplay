@@ -4,6 +4,24 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.30 — 2026-12-25 — Stronger Privacy Protection in Shared Logs & `flight-box` Snapshots, Plus [`IONIQ Tools v2.8.7`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.7)
+
+- **Keeps CarPlay Wi-Fi passwords, phone names, and song titles out of shared diagnostic logs and `flight-box` snapshots** *(contributed by `@Kobe-Wulteputte` in PR #52)*:
+  - **No packet payloads in bridge logs:** Previously, `iap2bt` logged the first 48 bytes of each iAP2 packet as hex, which included the start of the `0x5703` Wi-Fi credential message (the CarPlay Wi-Fi name and start of the CarPlay Wi-Fi password), and `iap2_bridge.sh` logged a 2-character password prefix (`'Ma...'`). `iap2bt` now logs only the 15-byte iAP2 packet header and message ID (`ff5a...5703..`) — never packet contents — and `iap2_bridge.sh` logs only the password length.
+  - **Hex password scrubbing & raw dump trimming in `collect_logs.sh`:** For logs recorded on older releases, the log collector now removes known CarPlay passwords in hex as well as plain text, trims raw `TX len=`, `RX ch=`, `iap2sock`, and `bplist-hex` dumps down to the message ID (`<HEX-REDACTED>`), and recognizes additional Hyundai/Kia VIN prefixes (`KM8`, `KND`, `U5Y`, `U6Y`, `NLH`, `NLJ`, `3KP`, `7YA`, `LBE`, `Z94`, and more).
+  - **Full privacy filtering for `flight-box`:** Every text log, config inventory file, and live `FLIGHT-LIVE.log` written by `flight-box` now passes through the exact same privacy filter as `addioCable-bugreport.txt` (skipping binary packet captures such as `*snoop*` / `*.pcap*`, and refusing to write unredacted snapshots if `collect_logs.sh` is missing).
+- **Bundles [`IONIQ Tools v2.8.7`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.7)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`ioniqApp#19`, contributed by `@Kobe-Wulteputte`)*:
+  - Applies the same hex password & raw dump redaction to `ioniqApp-bugreport.txt` and hides saved and connected home/hotspot Wi-Fi network names (`<SSID-REDACTED>`).
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/main.rs` & `templates/iap2_bridge.sh.in`: Added `packet_head()` (caps `0xFF 0x5A` / `0xFF 0x55` frames at 15 bytes = 9-byte link header + 6-byte control header through the 2-byte `msg_id`, returning `""` for mid-packet reads) and removed the 2-char `cut -c1-2` PSK preview from `ap_creds()`.
+- `scripts/collect_logs.sh`, `scripts/flight_collect.sh`, `scripts/flight_watch.sh`, `tests/redact.sh`, `.github/workflows/release.yml`: Discovers `boot.conf` / `boot-ap.conf` PSKs via portable POSIX BRE `sed` rules, encodes secrets in lower/upper hex (`to_hex`), truncates raw iAP2 / `iap2sock` / `bplist-hex` dumps via `mask_hex_dump()`, fixes `mask_nav` bracketed-field regexes (`"\\[[^]]+\\]"`) for Gen5W_L `BusyBox v1.23.2` `awk` (`regcomp` POSIX ERE), pipes all `flight_collect.sh` outputs and `FLIGHT-LIVE.log` through `collect_logs.sh --redact-stdin`, and adds `tests/redact.sh` to CI (verified against Gen5W_L `BusyBox v1.23.2` `awk`, `gawk --posix`, `mawk`, and BSD `awk`).
+</details>
+
+---
+
 ## v1.2.29 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.6`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.6) (Remote Climate Duration Auto-Extend: `1x` | `2x` | `3x` Cycles)
 
 - **Bundles [`IONIQ Tools v2.8.6`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.6)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`#51`, requested & captured on 2023 Hyundai IONIQ 6 `260820` by `@rsingh1987`)*:

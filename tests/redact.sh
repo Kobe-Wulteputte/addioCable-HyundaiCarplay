@@ -22,13 +22,14 @@ bplist-hex: 62706c6973743030$(hex "$NAME")
   iap2sock rx len=64 $(hex "$NAME")
 AP credentials: ssid='IONIQ6-CarPlay' passphrase 13 chars 'Ma...' from store
 other dump $(hex "$PSK") $(hex "$OLD" | tr a-f A-F) $PSK
+nav road[Secret Oak St]
 vin KM8ABCDEFGH123456 U5YABCDEFGH123456 KMHABCDEFGH123456
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
 cp "$om/iap2bt.log" "$tmp/log_data/BT/vbt1.log"
 echo "$PSK" > "$tmp/log_data/BT/btsnoop_hci.log"
 clean(){
-    ! grep -rqiE "$PSK|$OLD|$(hex MadeUp)|$(hex Older)|$NAME|$(hex Testers)|'Ma\.\.\.'|(KM8|U5Y|KMH)ABC" "$@"
+    ! grep -rqiE "$PSK|$OLD|$(hex MadeUp)|$(hex Older)|$NAME|$(hex Testers)|Secret Oak|'Ma\.\.\.'|(KM8|U5Y|KMH)ABC" "$@"
 }
 # The check itself must see the secrets in the raw log.
 if clean "$om/iap2bt.log"; then echo "test is blind"; exit 1; fi
