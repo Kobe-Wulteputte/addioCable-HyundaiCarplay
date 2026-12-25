@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.29 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.6`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.6) (Remote Climate Duration Auto-Extend: `1x` | `2x` | `3x` Cycles)
+
+- **Bundles [`IONIQ Tools v2.8.6`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.6)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`#51`, requested & captured on 2023 Hyundai IONIQ 6 `260820` by `@rsingh1987`)*:
+  - **Extend Bluelink / Kia Connect Remote Climate beyond a single 10–15 minute cycle (`1x` | `2x` | `3x`)**: adds a new **Remote Climate: Duration** selector in **IONIQ Control → Vehicle & Controls** so you can keep cabin heating, defrost, or A/C (plus **Remote Climate: Front Seats**, if enabled) running for **2 cycles (~20–30 min)** or **3 cycles (~30–45 min)** after starting Remote Climate once in Bluelink.
+  - **Automatic safety stops**: only starts an extra cycle while the car stays **parked and locked** with HV battery **≥ 20%**, and immediately stops if you **cancel climate in Bluelink**, **open any door, trunk, or hood**, or **turn the car ON (`ACC` / `IGN` / `READY`)**.
+  - Translated across all 6 languages (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**).
+
+<details>
+<summary>Technical details</summary>
+
+- `IONIQ-AIO-USB-*.zip` (`ioniqApp` `v2.8.6` `backend/ioniq-rclimate.sh`, `backend/ioniqappd.c`, `backend/ioniqapp-ctl.sh`, `ui/IoniqControlApp.qml`): Captures `TmsRemoteApp`'s Cycle-1 non-zero `TMU11` C-CAN `0x039B` (`0x0596` on 2GEN) start & hold frames verbatim from DLT and replays `TmsRemoteApp`'s Micom D-Bus wakeup + hold sequence (`SetTMUServiceControl`, `SetTMUOBCWakeUp`, `SetCANFixedMicomRecv` `0x04F1` `12`, `SetCCANMicomRecv`) 3 s after natural `IGN3: 1 -> 0` expiry (`>= 120 s` cycle duration, `Open[0000]`, `Unlock[0000]`, `ACC[0]`, `IGN[0]`, `EvRdy[0]`, `SoC >= 20%`), with immediate `0x039B` `d6=0x04` -> `00..00` cancel + `0x4A2` neutral teardown on `/evc/startFATC/stop`, door/trunk/hood open, `ACC`/`IGN`/`READY`, VCU `IGN3` refusal, or 16-minute per-cycle deadline.
+</details>
+
+---
+
 ## v1.2.28 — 2026-12-24 — Bundle [`IONIQ Tools v2.8.5`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.5) (Fix Split-Screen EV Dashboard Not Loading Since `v2.8.3`)
 
 - **Bundles [`IONIQ Tools v2.8.5`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.5)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages *(`ioniqApp#18`, diagnosed & reported by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
