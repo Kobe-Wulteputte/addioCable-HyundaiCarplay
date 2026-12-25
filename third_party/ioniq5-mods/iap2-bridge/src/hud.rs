@@ -1407,10 +1407,8 @@ impl Hud {
             if self.route.aa_charging_station != Some(cs) {
                 self.route.aa_charging_station = Some(cs);
                 log!(
-                    "hud(aa): destination is EV charging station (max_power_kw={:?}, connectors={:?}/{:?})",
-                    cs.max_power_kw,
-                    cs.available_count,
-                    cs.connector_count
+                    "hud(aa): destination is EV charging station (max_power_kw={:?})",
+                    cs.max_power_kw
                 );
             }
         } else {
@@ -2351,8 +2349,6 @@ struct AaNavStep {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AaChargingStation {
-    connector_count: Option<i32>,
-    available_count: Option<i32>,
     max_power_kw: Option<i32>,
 }
 
@@ -2450,9 +2446,11 @@ fn parse_aa_nav_notification(buf: &[u8]) -> Option<AaNavNotification> {
                             let mut cpos = 0;
                             while let Some((cf, cv)) = aa_pb_next(cb, &mut cpos)? {
                                 match (cf, cv) {
-                                    (1, AaPbVal::Varint(v)) => cs.connector_count = Some(v as i32),
-                                    (2, AaPbVal::Varint(v)) => cs.available_count = Some(v as i32),
-                                    (3, AaPbVal::Varint(v)) => cs.max_power_kw = Some(v as i32),
+                                    // {1: departure energy in Wh, 2: rated power in W, 3: planned charging time in s},
+                                    // -1 for none. Seen at a 300 kW charger: 49203, 300000, -1.
+                                    (2, AaPbVal::Varint(v)) => {
+                                        cs.max_power_kw = i32::try_from(v / 1000).ok().filter(|kw| *kw > 0);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -4343,9 +4341,10 @@ mod tests {
         let mut n6_chg = Vec::new();
         {
             let mut cs = Vec::new();
-            pb_tag_var(&mut cs, 1, 6);   // connector_count = 6
-            pb_tag_var(&mut cs, 2, 4);   // available_count = 4
-            pb_tag_var(&mut cs, 3, 350); // max_power_kw = 350
+            // Google Maps on the way to a 300 kW charger, 2026-12-25
+            pb_tag_var(&mut cs, 1, 49_203);
+            pb_tag_var(&mut cs, 2, 300_000);
+            pb_tag_var(&mut cs, 3, u64::MAX); // -1
             let mut dst = Vec::new();
             pb_tag_bytes(&mut dst, 1, b"IONITY Fast Charger");
             pb_tag_bytes(&mut dst, 2, &cs);
@@ -4355,11 +4354,7 @@ mod tests {
         assert_eq!(parsed.destinations, vec!["IONITY Fast Charger".to_string()]);
         assert_eq!(
             parsed.charging_station,
-            Some(AaChargingStation {
-                connector_count: Some(6),
-                available_count: Some(4),
-                max_power_kw: Some(350),
-            })
+            Some(AaChargingStation { max_power_kw: Some(300) })
         );
     }
 
