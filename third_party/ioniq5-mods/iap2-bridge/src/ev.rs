@@ -1061,6 +1061,7 @@ impl EvTelemetry {
     fn forget_live_climate(&mut self) -> bool {
         let known = self.outside_temp_c.is_some()
             || self.battery_temp_c.is_some()
+            || self.battery_temp_max_c.is_some()
             || self.aux_battery_v.is_some()
             || self.hvac_on.is_some()
             || self.aux_w.is_some()

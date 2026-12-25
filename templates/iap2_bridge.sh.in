@@ -428,6 +428,7 @@ p2p_disabled_wanted(){ [ -f "$OM/iap2/p2p_on" ] && return 1; for m in $(usb_moun
 apsd_off_wanted(){ [ -f "$OM/iap2/apsd_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_apsd_on" ] && return 1; done; return 0; }
 ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_stock" ] && return 1; done; return 0; }
 ampdu_txaggr_off_wanted(){ [ -f "$OM/iap2/ampdu_txaggr_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_txaggr_on" ] && return 1; done; return 0; }
+ampdu_tid_off_wanted(){ [ -f "$OM/iap2/ampdu_tid_off" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_tid_off" ] && return 0; done; return 1; }
 band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_band_24" ] && return 0; done; return 1; }
 conf_24(){
   if [ ! -d "$USB_WIFI" ] && [ -f "$OWNER_AP_CONF" ]; then
@@ -540,13 +541,16 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     "$_wlc" -i wlan0 PM 0 >/dev/null 2>&1 || true
     if [ "$_llat" = "1" ]; then
       # Gen5W_L's bcmdhd.ko (dhd_preinit_ioctls) defaults CYW88359 to bulk-OTA aggregation
-      # (ampdu_ba_wsize=64, ampdu_mpdu=48, ampdu_release=32, txbf=1, roam_off=0). Even at 8/16,
-      # CYW88359's SoftAP TX A-MPDU initiator (wlc_ampdu_tx) hits 3.9 s wlc_ampdu_dotxstatus
-      # ("bail: bad ini or ba_state (-1)") -> wlc_ampdu_cleanup_tid_ini DELBA (0x27) freezes across
-      # TID 0/4/6 on iPhone 15 Pro (#34). Disable SoftAP TX-only A-MPDU (`ampdu_txaggr 0`: Car->Phone
-      # is <150 kbps ACKs/clock/touch/iAP2/call-mic, so unaggregated QoS MPDUs eliminate TX ADDBA
-      # initiator sessions and cut jitter) while explicitly keeping SoftAP RX A-MPDU (`ampdu_rxaggr 1`)
-      # enabled for full 10-20 Mbps Phone->Car H.264 60fps video + 48 kHz audio throughput.
+      # (ampdu_ba_wsize=64, ampdu_mpdu=48, ampdu_release=32, txbf=1, roam_off=0). Even at 8/16
+      # on 40 MHz HT40 (chanspec 149l), CYW88359's SoftAP TX A-MPDU initiator (wlc_ampdu_tx) hits
+      # 2.5-3.9 s wlc_ampdu_dotxstatus ("bail: bad ini or ba_state (-1)") -> DELBA (0x27) freezes
+      # across TID 0/4/6 on iPhone 15 Pro (#34). Note: per-BSS `ampdu_txaggr 0` alone is wiped back
+      # to `AUTO tid:0..7 status:1` when wpa_supplicant START_AP runs bcmdhd's
+      # `wl_cfg80211_bcn_bringup_ap` (WLC_DOWN -> apsta 0 -> WLC_SET_AP 1 -> WLC_UP), and cannot be
+      # re-set while the AP BSS is UP (IOVF_BSS_SET_DOWN). Therefore we also disable chip-global
+      # `ampdu_tx 0` while wlan0 is DOWN and assert `ampdu_manual_mode 1` (live-settable IOVT_BOOL,
+      # prevents CYW88359 from ever initiating outbound Car->Phone TX ADDBA sessions) while keeping
+      # inbound Phone->Car RX A-MPDU (`ampdu_rx 1`) 100% enabled for 60fps video + 48 kHz audio.
       "$_wlc" -i wlan0 txbf 0 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 txbf_bfe_cap 0 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 txbf_bfr_cap 0 >/dev/null 2>&1 || true
@@ -555,11 +559,18 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
       "$_wlc" -i wlan0 ampdu_mpdu 8 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 ampdu_release 8 >/dev/null 2>&1 || true
       if ampdu_txaggr_off_wanted; then
+        "$_wlc" -i wlan0 ampdu_tx 0 >/dev/null 2>&1 || true
+        "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
+        "$_wlc" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
         "$_wlc" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_rxaggr 1 >/dev/null 2>&1 || true
       else
+        "$_wlc" -i wlan0 ampdu_tx 1 >/dev/null 2>&1 || true
+        "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
+        "$_wlc" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
         "$_wlc" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_rxaggr 1 >/dev/null 2>&1 || true
+      fi
+      if ampdu_tid_off_wanted; then
+        for _tid in 0 1 2 3 4 5 6 7; do "$_wlc" -i wlan0 ampdu_tid "$_tid" 0 >/dev/null 2>&1 || true; done
       fi
       "$_wlc" -i wlan0 roam_off 1 >/dev/null 2>&1 || true
     fi
@@ -572,15 +583,17 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     _cur_ss=$("$_wlc" -i wlan0 scansuppress 2>&1 | tr '\n' ' ')
     _cur_mpdu=$("$_wlc" -i wlan0 ampdu_mpdu 2>&1 | tr '\n' ' ')
     _cur_wsize=$("$_wlc" -i wlan0 ampdu_ba_wsize 2>&1 | tr '\n' ' ')
+    _cur_atx=$("$_wlc" -i wlan0 ampdu_tx 2>&1 | tr '\n' ' ')
+    _cur_arx=$("$_wlc" -i wlan0 ampdu_rx 2>&1 | tr '\n' ' ')
+    _cur_aman=$("$_wlc" -i wlan0 ampdu_manual_mode 2>&1 | tr '\n' ' ')
     _cur_txaggr=$("$_wlc" -i wlan0 ampdu_txaggr 2>&1 | tr '\n' ' ')
-    _cur_rxaggr=$("$_wlc" -i wlan0 ampdu_rxaggr 2>&1 | tr '\n' ' ')
     _cur_txbf=$("$_wlc" -i wlan0 txbf 2>&1 | tr '\n' ' ')
     if [ "$_is5" = "1" ]; then
       _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
       _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
-      L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1}vhtmode=${_cur_vm:-$_r2}mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}txaggr=${_cur_txaggr}rxaggr=${_cur_rxaggr}txbf=${_cur_txbf})"
+      L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1}vhtmode=${_cur_vm:-$_r2}mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
     else
-      L "2.4 GHz firmware AP tuning -> (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}txaggr=${_cur_txaggr}rxaggr=${_cur_rxaggr}txbf=${_cur_txbf})"
+      L "2.4 GHz firmware AP tuning -> (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
     fi
   elif [ "$_is5" = "1" ]; then
     wl "vhtmode $_vm" >/dev/null 2>&1 || true
@@ -686,16 +699,19 @@ chanim_apply(){
       "$_wln" -i wlan0 ampdu_mpdu 8 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_release 8 >/dev/null 2>&1 || true
       if ampdu_txaggr_off_wanted; then
+        "$_wln" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
         "$_wln" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
-        "$_wln" -i wlan0 ampdu_rxaggr 1 >/dev/null 2>&1 || true
       else
+        "$_wln" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
         "$_wln" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
-        "$_wln" -i wlan0 ampdu_rxaggr 1 >/dev/null 2>&1 || true
+      fi
+      if ampdu_tid_off_wanted; then
+        for _tid in 0 1 2 3 4 5 6 7; do "$_wln" -i wlan0 ampdu_tid "$_tid" 0 >/dev/null 2>&1 || true; done
       fi
       "$_wln" -i wlan0 roam_off 1 >/dev/null 2>&1 || true
     fi
   fi
-  L "channel: chanspec $(wl_ chanspec) / chanim_mode $(wl_ chanim_mode) / scansuppress $(wl_ scansuppress) / ampdu_mpdu $(wl_ ampdu_mpdu) / ba_wsize $(wl_ ampdu_ba_wsize) / txaggr $(wl_ ampdu_txaggr) / rxaggr $(wl_ ampdu_rxaggr) / txbf $(wl_ txbf) / PM $(wl_ PM)"
+  L "channel: chanspec $(wl_ chanspec) / chanim_mode $(wl_ chanim_mode) / scansuppress $(wl_ scansuppress) / ampdu_mpdu $(wl_ ampdu_mpdu) / ba_wsize $(wl_ ampdu_ba_wsize) / ampdu_tx $(wl_ ampdu_tx) / ampdu_rx $(wl_ ampdu_rx) / manual_mode $(wl_ ampdu_manual_mode) / txaggr $(wl_ ampdu_txaggr) / txbf $(wl_ txbf) / PM $(wl_ PM)"
   if chanim_wanted; then
     if [ -n "$_wln" ]; then
       _cim_rc=$("$_wln" -i wlan0 chanim_mode 0 2>&1 | tr '\n' ' ')
@@ -1716,7 +1732,15 @@ boot_check(){
       restart_ap >/dev/null; i=0
       while [ $i -lt 40 ]; do ok_a=$(shim_pid) && break; sleep 0.5; i=$((i+1)); done
     fi
-    [ -n "$ok_a" ] && { sleep 5; kill -0 "$ok_a" 2>/dev/null || { L "AppProjection pid $ok_a with the shim went away"; ok_a=""; }; }
+    if [ -n "$ok_a" ]; then
+      sleep 5
+      if ! kill -0 "$ok_a" 2>/dev/null; then
+        L "AppProjection pid $ok_a recycled during boot settle - waiting for respawned instance"
+        ok_a=""; i=0
+        while [ $i -lt 30 ]; do ok_a=$(shim_pid) && break; sleep 0.5; i=$((i+1)); done
+        [ -n "$ok_a" ] && { sleep 2; kill -0 "$ok_a" 2>/dev/null || { L "AppProjection pid $ok_a with the shim went away"; ok_a=""; }; }
+      fi
+    fi
     if [ -n "$ok_a" ]; then L "media audio fix: ON - AppProjection pid $ok_a runs with libcpaac.so from its start"
     else L "media audio fix: no live AppProjection with the shim (pids '$(pidof AppProjection)')"; fi
   fi
