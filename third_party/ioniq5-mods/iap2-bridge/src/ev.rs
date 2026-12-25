@@ -56,6 +56,9 @@ const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 /// 12 V battery voltage for the IONIQ Tools split panel, only there while the CAN bus is live.
 #[cfg(target_os = "linux")]
 const TMP_12V_FILE: &str = "/run/iap2bt/ev-12v";
+/// Warmest part of the battery for the same panel.
+#[cfg(target_os = "linux")]
+const TMP_TEMP_MAX_FILE: &str = "/run/iap2bt/ev-temp-max";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
 pub const AA_EV_FORCE_PATH: &str = "/run/iap2bt/aa.ev_force";
@@ -920,7 +923,10 @@ pub struct EvTelemetry {
     pub outside_temp_c: Option<f32>,
     /// `outside_temp_c` came from `0x31C` (0.5 C steps), so `0x226` (1 C steps) no longer sets it.
     pub outside_from_31c: bool,
+    /// Coldest part of the battery
     pub battery_temp_c: Option<f32>,
+    /// Warmest part of the battery (IONIQ 6), only for the IONIQ Tools panel
+    pub battery_temp_max_c: Option<f32>,
     /// Voltage of the 12 V system at the DC/DC converter, from `0x0942_5502` byte 1.
     pub aux_battery_v: Option<f64>,
     pub bms_energy_wh: Option<u32>,
@@ -1069,6 +1075,7 @@ impl EvTelemetry {
         self.outside_temp_c = None;
         self.outside_from_31c = false;
         self.battery_temp_c = None;
+        self.battery_temp_max_c = None;
         self.aux_battery_v = None;
         self.hvac_on = None;
         self.hvac_run_field = None;
@@ -1164,6 +1171,11 @@ impl EvTelemetry {
                         self.has_disp_soc = true;
                         if data[7] > 0 {
                             self.battery_temp_c = self.battery_temp(data[2]).or(self.battery_temp_c);
+                            // The can0 copy leaves out d3, and the checksum in d0-1 with it
+                            let max = data[3] as i8;
+                            if id == 0x0BC2_FA02 && data[..2] != [0, 0] && (-40..=85).contains(&max) {
+                                self.battery_temp_max_c = Some(f32::from(max));
+                            }
                         }
                         self.refresh_learned_capacity();
                     }
@@ -1835,10 +1847,15 @@ pub async fn follow_live(
                                             had_soc = true;
                                             disk_fallback_deadline = None;
                                         }
-                                        match tel.aux_battery_v {
-                                            Some(v) => write_soc_atomic(TMP_12V_FILE, v),
-                                            None => {
-                                                let _ = std::fs::remove_file(TMP_12V_FILE);
+                                        for (file, value) in [
+                                            (TMP_12V_FILE, tel.aux_battery_v),
+                                            (TMP_TEMP_MAX_FILE, tel.battery_temp_max_c.map(f64::from)),
+                                        ] {
+                                            match value {
+                                                Some(v) => write_soc_atomic(file, v),
+                                                None => {
+                                                    let _ = std::fs::remove_file(file);
+                                                }
                                             }
                                         }
                                         if let Some(soc) = tel.soc_pct {
@@ -1902,6 +1919,7 @@ pub async fn follow_live(
             last_frame = None;
             if tel.forget_live_climate() {
                 let _ = std::fs::remove_file(TMP_12V_FILE);
+                let _ = std::fs::remove_file(TMP_TEMP_MAX_FILE);
                 if fixed_soc.or(tel.soc_pct).is_some() {
                     write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
                 }
@@ -2347,6 +2365,30 @@ mod tests {
         assert!(!tel.apply_can_frame(false, false, 0x2000_02FC, &[0, 0, 0, 0, 0, 0, 0, 80]));
         assert!(!tel.apply_can_frame(false, false, 0x410, &[0, 0, 72]));
         assert_eq!(tel.soc_pct, Some(50.0));
+    }
+
+    #[test]
+    fn real_ioniq6_warmest_battery_part() {
+        // IONIQ 6 on the motorway, 2026-12-25: 18 to 25 C on can1, the can0 copy only has the 18
+        let mut tel = EvTelemetry::default();
+        let can0 = [0, 0, 0x12, 0, 0, 0, 0, 0x81];
+        tel.apply_can_frame(false, false, 0x8BC2_FA02, &can0);
+        assert_eq!((tel.battery_temp_c, tel.battery_temp_max_c), (Some(18.0), None));
+        for (frame, want) in [
+            ([0x7B, 0xFF, 0x12, 0x19, 0, 0, 0x90, 0x81], 25.0),
+            (can0, 25.0),
+            ([0, 0, 0, 0, 0, 0, 0, 0x81], 25.0), // can1 right after a start
+            ([0x7B, 0xFF, 0xFB, 0, 0, 0, 0x90, 0x81], 0.0),
+            ([0x7B, 0xFF, 0xFB, 0xFE, 0, 0, 0x90, 0x81], -2.0),
+        ] {
+            tel.apply_can_frame(false, false, 0x8BC2_FA02, &frame);
+            assert_eq!(tel.battery_temp_max_c, Some(want), "{frame:X?}");
+        }
+        assert!(tel.forget_live_climate());
+        assert_eq!(tel.battery_temp_max_c, None);
+        // Not checked on an IONIQ 5
+        tel.apply_can_frame(false, false, 0x2FC, &[0x7B, 0xFF, 0x12, 0x19, 0, 0, 0x90, 0x81]);
+        assert_eq!((tel.battery_temp_c, tel.battery_temp_max_c), (Some(18.0), None));
     }
 
     #[test]
