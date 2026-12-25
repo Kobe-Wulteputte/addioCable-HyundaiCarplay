@@ -90,7 +90,7 @@ jobs:
           ./scripts/build-socketonly-shim.sh
           PUBLIC_RELEASE=1 CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
           ./scripts/make-release.sh --zips-dir dist/zips
-          git clone --depth 1 https://github.com/LocalPaperAI/ioniqApp.git /tmp/ioniqApp-src
+          git clone --depth 1 --branch feat/evpanel-heater-power https://github.com/Kobe-Wulteputte/ioniqApp.git /tmp/ioniqApp-src
           make -C /tmp/ioniqApp-src release
           ./scripts/make-aio.sh --ioniqapp-dir /tmp/ioniqApp-src --zips-dir dist/zips
 
