@@ -52,8 +52,9 @@ Before writing `addioCable-bugreport.txt` and `addioCable-logs.tar.gz` to your U
 
 | Item | How it is protected |
 |---|---|
-| **Your car's 5 GHz Wi-Fi password (`ap.psk` / `wpa5.conf` / `aa.env`)** | Never copied; any literal occurrence in logs is replaced with `<PSK-REDACTED>` |
+| **Your car's 5 GHz Wi-Fi password (`ap.psk` / `wpa5.conf` / `aa.env`)** | Never copied; any occurrence in logs, as text or as hex, is replaced with `<PSK-REDACTED>` |
 | **Phone & car Bluetooth / Wi-Fi MAC addresses** | Middle bytes masked (`AA:BB:CC:xx:xx:FF`) — keeps manufacturer type (e.g. Apple vs. Samsung) and distinguishes Phone 1 vs. Phone 2 without exposing your unique hardware ID |
+| **Raw message dumps (hex) in the bridge and shim logs** | Only the length and message number are kept; the contents (Wi-Fi password, phone name, song titles) become `<HEX-REDACTED>` |
 | **17-character Vehicle Identification Numbers (VINs)** | Replaced with `<VIN-REDACTED>` |
 | **Caller / dialled phone numbers in Bluetooth logs** | Replaced with `<PHONE-REDACTED>`; raw phonebook/packet captures (`.pcap`) are never included |
 
@@ -77,5 +78,5 @@ Before writing `addioCable-bugreport.txt` and `addioCable-logs.tar.gz` to your U
 
 If an issue happens randomly **30+ minutes into a drive** (like a sudden disconnect or audio drop) and you can't plug in a stick right away:
 1. Create an empty file named **`flight-box`** on your `addioCable` USB stick and plug it into the car once for 15 seconds (no reboot). This starts a zero-flash-wear RAM watcher that snapshots crashes/disconnects the instant they happen.
-2. After the glitch occurs, plug the same USB stick in again for 15 seconds (or run `collect.txt`) and attach **`addioCable-bugreport.txt`** + **`FLIGHT-SUMMARY.txt`** to your GitHub Issue.
+2. After the glitch occurs, plug the same USB stick in again and leave it in for about two minutes, because every file passes the privacy filter (or run `collect.txt`) and attach **`addioCable-bugreport.txt`** + **`FLIGHT-SUMMARY.txt`** to your GitHub Issue.
 3. To turn the flight recorder off later, create an empty **`flight-off`** file on the stick and plug it in once.

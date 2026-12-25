@@ -299,7 +299,12 @@ record_event() {
 	for m in $(usb_mounts); do
 		if [ -f "$m/flight-box" ] || [ -f "$m/FLIGHT-LIVE.log" ]; then
 			mount -o remount,rw "$m" 2>/dev/null || true
-			cat "$tmp" >> "$m/FLIGHT-LIVE.log" 2>/dev/null
+			# Same privacy filter as the bug report; without it, nothing goes to the stick.
+			for _rf in "$m/scripts/collect_logs.sh" "$OM/iap2/collect_logs.sh"; do
+				[ -f "$_rf" ] || continue
+				sh "$_rf" --redact-stdin < "$tmp" >> "$m/FLIGHT-LIVE.log" 2>/dev/null
+				break
+			done
 			sync 2>/dev/null || true
 		fi
 	done
