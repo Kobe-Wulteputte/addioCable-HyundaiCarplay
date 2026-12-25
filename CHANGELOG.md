@@ -4,6 +4,24 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.31 — 2026-12-25 — Live Climate & Battery-Heater Power for Google Maps EV Routing and Steady AC Charging Status on Hyundai IONIQ 6
+
+- **More accurate Google Maps EV arrival-charge predictions on the Hyundai IONIQ 6** *(contributed & verified against 4 IONIQ 6 CAN captures by `@Kobe-Wulteputte` in PR #54)*:
+  - Previously, EV routing on the IONIQ 6 estimated cabin climate and 12 V power use from an outside-temperature curve, and battery temperature only updated when the state of charge moved by 0.5 %.
+  - `iap2bt` now reads the IONIQ 6's live 29-bit CAN measurements for **cabin climate power** (`400–1,000 W` combined with **12 V converter power**), **battery pre-conditioning heater power** (`5.3–5.5 kW`), **0.5 °C outside temperature**, and **2-second battery temperature**, giving Google Maps live measured auxiliary and battery-heater consumption right from the start of a drive.
+- **Fixes AC charging status flickering on and off on the Hyundai IONIQ 6** *(contributed & verified against a 5.5-minute AC charging capture by `@Kobe-Wulteputte` in PR #53)*:
+  - During AC charging on the IONIQ 6, one battery-management frame (`0x0C832001`) reported AC charging on a separate byte (`data[6]` bit 0) while leaving `data[4]` at `0`, causing the charging state to flip between *"charging"* and *"not charging"* ~10 times per second (`3,360` times over a 5.5-minute AC session).
+  - The charging status now stays steady at **"charging" (AC)** from plug-in start to charge stop without flickering or briefly reporting DC at the start of the next AC session.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/ev.rs` (PR #54): Extended `AuxPower::apply_can_frame()`, `EvTelemetry::apply_can_frame()`, and `open_can_socket()` (`!is_2d`) with the IONIQ 6 29-bit equivalents of the IONIQ 5 power & temperature frames: `0x0240_9002` (`0x092` climate power in 20 W steps), `0x0942_5502` (`0x257` 12 V DC/DC converter power in 10 W steps), `0x0942_5A03` (`0x25D` battery heater power in 100 W steps, matching the frame's 0.1 kWh counter within 2 %), `0x0C43_1A02` (`0x31C` outside temperature in 0.5 °C steps), and `0x0541_5002` (`data[0]` minimum battery temperature every ~2 s on `can1` with `data[6..8] != [0, 0]` `can0` filtering, 2 °C step hysteresis, and `battery_temp()` near-zero `0 °C` guard).
+- `third_party/ioniq5-mods/iap2-bridge/src/ev.rs` (PR #53): Updated `0x0C83_2001` active-charge check to `(data[4] & 0x04) != 0 || (data[6] & 0x01) != 0`, added `EvTelemetry::bms_idle()` (`self.has_bms_200ms && self.charging == Some(false)`) to gate `0x0EC3_B501`, `0x0EC3_B502`, `0x0C83_2501` (`ac == 1`), and `0x0942_5A02` (`dc == 1`) during the 3 s pre-charge / 0.5 s post-charge OBC overlap, and cleared `has_obc_status` when `!bms_chg`.
+</details>
+
+---
+
 ## v1.2.30 — 2026-12-25 — Stronger Privacy Protection in Shared Logs & `flight-box` Snapshots, Plus [`IONIQ Tools v2.8.7`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.7)
 
 - **Keeps CarPlay Wi-Fi passwords, phone names, and song titles out of shared diagnostic logs and `flight-box` snapshots** *(contributed by `@Kobe-Wulteputte` in PR #52)*:
