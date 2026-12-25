@@ -1007,6 +1007,12 @@ impl EvTelemetry {
         self.charging.unwrap_or(false) || self.dc_charging || self.ac_charging
     }
 
+    /// The BMS says the car does not charge. It decides; the other frames only tell AC from DC. They start up to
+    /// 3 s before it and stop 0.5 s after it, so without this the state flips with every frame.
+    fn bms_idle(&self) -> bool {
+        self.has_bms_200ms && self.charging == Some(false)
+    }
+
     pub fn effective_capacity_wh(&self, profile: &EvProfile) -> u32 {
         if profile.auto_capacity {
             self.learned_capacity_wh
@@ -1156,16 +1162,18 @@ impl EvTelemetry {
                         if !self.has_disp_soc {
                             self.soc_pct = Some(data[7] as f64 * 0.5);
                         }
-                        let bms_chg = (data[4] & 0x04) != 0;
+                        // AC charging can leave data[4] at 0 for the whole session; data[6] is 1 in every capture of it
+                        let bms_chg = (data[4] & 0x04) != 0 || (data[6] & 0x01) != 0;
                         self.has_bms_200ms = true;
                         self.charging = Some(bms_chg);
                         if !bms_chg {
+                            self.has_obc_status = false; // AC or DC: asked again for the next charge
                             self.ac_charging = false;
                             self.dc_charging = false;
                         }
                     }
                 }
-                0x0EC3_B501 if data.len() >= 4 => {
+                0x0EC3_B501 if data.len() >= 4 && !self.bms_idle() => {
                     let obc_ac = (data[3] & 0x20) != 0;
                     self.has_obc_status = true;
                     self.ac_charging = obc_ac;
@@ -1173,7 +1181,7 @@ impl EvTelemetry {
                         self.charging = Some(true);
                     }
                 }
-                0x0EC3_B502 if data.len() >= 4 => {
+                0x0EC3_B502 if data.len() >= 4 && !self.bms_idle() => {
                     if (1..=0xFD).contains(&data[3]) {
                         self.ac_charging = true;
                         self.charging = Some(true);
@@ -1252,7 +1260,7 @@ impl EvTelemetry {
                         self.charging = Some(false);
                     }
                     let ac = (data[3] >> 2) & 0x03;
-                    if ac == 1 {
+                    if ac == 1 && !self.bms_idle() {
                         self.ac_charging = true;
                     } else if ac == 0 && !self.has_obc_status {
                         self.ac_charging = false;
@@ -1263,7 +1271,7 @@ impl EvTelemetry {
                     if dc <= 1 {
                         // On 29-bit CAN-FD IONIQ 6, 0x0942_5A02 (0x25A chunk 2) can carry bits 5:4 == 1
                         // while unplugged; 0x0C83_2001 (BMS_01_200MS) is authoritative for active charging.
-                        if id == 0x25C || !self.has_bms_200ms || self.charging != Some(false) {
+                        if id == 0x25C || !self.bms_idle() {
                             self.dc_charging = dc == 1;
                         }
                     }
@@ -3444,6 +3452,44 @@ mod tests {
             extract_max_dc_w(&encode_aa_energy_model_live(&p_explicit_100, 33_000, 74_000, None)),
             100_000
         );
+    }
+
+    #[test]
+    fn real_ioniq6_ac_charging_does_not_flip() {
+        // IONIQ 6 at an AC charger, 2026-12-25: data[4] of 0x0C83_2001 stays 0
+        let bms = |on: u8| [0x32, 0xEF, 0x14, 0x44, 0, 0x04, on, 0x7F];
+        let obc = |ac: u8| [0xA5, 0x54, 0x5E, ac, 0, 0, 0, 0x40];
+        let power = |w: u8| [0x40, 0, 0, w, 0x89, 0x28, 0x07, 0x07];
+        let state = |tel: &EvTelemetry| (tel.is_charging(), tel.ac_charging);
+        let mut tel = EvTelemetry::default();
+
+        // Plugged in: the charger frames come first
+        tel.apply_can_frame(false, false, 0x8C83_2001, &bms(0));
+        for (id, data) in [
+            (0x8C83_2501, [0, 0, 0, 0x14, 0, 0, 0, 0]),
+            (0x8EC3_B501, obc(0x2B)),
+            (0x8EC3_B502, power(1)),
+            (0x8C83_2001, bms(0)),
+        ] {
+            tel.apply_can_frame(false, false, id, &data);
+            assert_eq!(state(&tel), (false, false), "{id:X}");
+        }
+        // Charging
+        tel.apply_can_frame(false, false, 0x8C83_2001, &bms(1));
+        let eu = test_profile(false, BATTERY_WH, PLUGS, false);
+        assert_ne!(status_value(&eu, &tel, None, None)["activeConnector"], serde_json::json!(1), "not DC yet");
+        tel.apply_can_frame(false, false, 0x8EC3_B501, &obc(0x2B));
+        for _ in 0..3 {
+            for (id, data) in [(0x8C83_2001, bms(1)), (0x8EC3_B502, power(0x5B)), (0x8EC3_B501, obc(0x30))] {
+                tel.apply_can_frame(false, false, id, &data);
+                assert_eq!(state(&tel), (true, true), "{id:X}");
+            }
+        }
+        // Stopped: the charger frames follow later
+        for (id, data) in [(0x8C83_2001, bms(0)), (0x8EC3_B501, obc(0x30)), (0x8EC3_B501, obc(0))] {
+            tel.apply_can_frame(false, false, id, &data);
+            assert_eq!(state(&tel), (false, false), "{id:X}");
+        }
     }
 
     #[test]
