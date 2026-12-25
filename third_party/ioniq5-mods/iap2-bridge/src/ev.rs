@@ -929,7 +929,7 @@ pub struct EvTelemetry {
     pub battery_heater_w: u32,
 }
 
-/// Smooths the measured auxiliary power of the IONIQ 5 for `EvTelemetry::aux_w`. The raw values change
+/// Smooths the measured auxiliary power of the IONIQ 5 and 6 for `EvTelemetry::aux_w`. The raw values change
 /// several times a second, and Google Maps plans a new route once the power moves by 500 W.
 #[derive(Default)]
 struct AuxPower {
@@ -939,19 +939,27 @@ struct AuxPower {
 }
 
 impl AuxPower {
-    /// 0x092 and 0x257 come several times a second (longest gap with the car awake: 7 s).
+    /// 0x092 and 0x257 come several times a second (longest gap with the car awake: 7 s, IONIQ 6: 14 s).
     const STALE: Duration = Duration::from_secs(30);
     const SMOOTH_S: f64 = 60.0;
     const STEP_W: f64 = 400.0;
 
     /// Returns whether `tel` changed.
     fn apply_can_frame(&mut self, tel: &mut EvTelemetry, raw_can_id: u32, data: &[u8], now: Instant) -> bool {
-        // 11-bit frames, only checked on the IONIQ 5
-        if !tel.is_ioniq5 || raw_can_id & 0x6000_0000 != 0 {
+        if raw_can_id & 0x6000_0000 != 0 {
             return false;
         }
+        let id = match raw_can_id & 0x1FFF_FFFF {
+            // The IONIQ 6 sends the same bytes under a 29-bit ID
+            0x0240_9002 => 0x092,
+            0x0942_5502 => 0x257,
+            0x0942_5A03 => 0x25D,
+            // 11-bit frames, only checked on the IONIQ 5
+            id if tel.is_ioniq5 => id,
+            _ => return false,
+        };
         let before = (tel.aux_w, tel.battery_heater_w, tel.hvac_on);
-        match raw_can_id & 0x1FFF_FFFF {
+        match id {
             // whole climate system (compressor, PTC, blower), 20 W steps
             0x092 if data.len() >= 8 => {
                 let w = (u32::from(data[4] >> 4) | u32::from(data[5] & 0x3F) << 4) * 20;
@@ -1064,6 +1072,14 @@ impl EvTelemetry {
         known
     }
 
+    /// Battery temperature from a frame byte. The can0 copy of a frame has 0 for what it leaves out, so a 0
+    /// only counts after a temperature near 0.
+    fn battery_temp(&self, raw: u8) -> Option<f32> {
+        let tc = raw as i8;
+        ((-40..=85).contains(&tc) && (tc != 0 || self.battery_temp_c.is_some_and(|c| c.abs() <= 2.0)))
+            .then(|| f32::from(tc))
+    }
+
     fn refresh_hvac(&mut self) {
         if self.hvac_blower.is_some_and(|b| b > 0) {
             self.hvac_on = Some(true);
@@ -1140,14 +1156,19 @@ impl EvTelemetry {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
                         self.has_disp_soc = true;
                         if data[7] > 0 {
-                            // The can0 copy of a frame has 0 for what it leaves out, so a 0 only counts as a
-                            // temperature after one near 0.
-                            let tc = data[2] as i8;
-                            if (-40..=85).contains(&tc) && (tc != 0 || self.battery_temp_c.is_some_and(|c| c.abs() <= 2.0)) {
-                                self.battery_temp_c = Some(f32::from(tc));
-                            }
+                            self.battery_temp_c = self.battery_temp(data[2]).or(self.battery_temp_c);
                         }
                         self.refresh_learned_capacity();
+                    }
+                }
+                // IONIQ 6, every 2 s on can1: d0 = lowest battery temperature. There from the start, where
+                // 0x0BC2_FA02 waits for the charge to change. It moves back and forth by 1 C, so only take steps
+                // of 2 C. d6-7 are 0 in the can0 copy.
+                0x0541_5002 if data.len() >= 8 && data[6..8] != [0, 0] => {
+                    if let Some(c) = self.battery_temp(data[0])
+                        && self.battery_temp_c.is_none_or(|old| (c - old).abs() >= 2.0)
+                    {
+                        self.battery_temp_c = Some(c);
                     }
                 }
                 // 0x257 of the IONIQ 6, about once a second: 0.1 V steps, 0 in the can0 copy. 0x0BC2_FA02 byte 6
@@ -1228,9 +1249,9 @@ impl EvTelemetry {
                         }
                     }
                 }
-                // IONIQ 5: d0 / 2 - 41 C. Finer than 0x226 and there within seconds of the start,
-                // where 0x226 can take minutes. Other models: not checked, so they keep 0x226.
-                0x31C if self.is_ioniq5 && data.len() >= 8 => {
+                // IONIQ 5 and 6 (29-bit ID): d0 / 2 - 41 C. Finer than 0x226 and there within seconds of the
+                // start, where 0x226 can take minutes. Other models: not checked, so they keep 0x226.
+                0x31C | 0x0C43_1A02 if (self.is_ioniq5 || id == 0x0C43_1A02) && data.len() >= 8 => {
                     if (2..=202).contains(&data[0]) {
                         self.outside_temp_c = Some(f32::from(data[0]) * 0.5 - 41.0);
                         self.outside_from_31c = true;
@@ -1547,6 +1568,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     } else {
         ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x0140_5502]);
+        ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002]);
     }
     // Exact OEM AppHomeScreen::Initialize_raw_socket filter masks:
     // 0x1FFF_FFFF for 29-bit CAN-FD sub-frame IDs, 0x0000_07FF for 11-bit IDs.
@@ -3341,6 +3363,51 @@ mod tests {
         assert!(!aux.apply_can_frame(&mut tel, 0x092, &[0xFF; 8], at(331)));
         assert!(!aux.apply_can_frame(&mut tel, 0x25D, &[0xFF; 8], at(331)));
         assert_eq!((tel.aux_w, tel.battery_heater_w), (None, 0));
+    }
+
+    #[test]
+    fn real_ioniq6_auxiliary_power_and_temperatures() {
+        // IONIQ 6 drive, 2026-12-24: climate 340 W and 12 V 340 W on can1, 13.5 C outside, battery 14 C
+        let t0 = Instant::now();
+        let mut aux = AuxPower::default();
+        let mut tel = EvTelemetry::default();
+        assert!(aux.apply_can_frame(&mut tel, 0x8240_9002, &[0x0D, 0x40, 0, 0, 0x10, 0x01, 0, 0], t0));
+        assert_eq!((tel.aux_w, tel.hvac_on), (None, Some(true)));
+        assert!(aux.apply_can_frame(&mut tel, 0x8942_5502, &[0, 0x8D, 0x39, 0x22, 0x7D, 0x07, 0, 0x8D], t0));
+        assert_eq!(tel.aux_w, Some(700));
+
+        // Battery heater from the captures of 2026-12-25: on, the can0 copy, off
+        assert!(aux.apply_can_frame(&mut tel, 0x8942_5A03, &[0, 0xC8, 0x37, 0, 0, 0x80, 0xC0, 0x71], t0));
+        assert_eq!((tel.battery_heater_w, tel.aux_w), (5_500, Some(700)));
+        assert!(!aux.apply_can_frame(&mut tel, 0x8942_5A03, &[0, 0, 0x37, 0, 0, 0x80, 0, 0], t0));
+        assert!(aux.apply_can_frame(&mut tel, 0x8942_5A03, &[0, 0xC8, 0, 0x11, 0, 0x80, 0xC0, 0x71], t0));
+        assert_eq!(tel.battery_heater_w, 0);
+
+        assert!(tel.apply_can_frame(false, false, 0x8882_2501, &[0x85, 0x9B, 0x34, 0x36, 0xAD, 0xD1, 0xFF, 0x41]));
+        assert_eq!(tel.outside_temp_c, Some(14.0));
+        let outside = [0x6D, 0x7C, 0xFF, 0x01, 0x01, 0x5A, 0x69, 0xFF];
+        assert!(tel.apply_can_frame(false, false, 0x8C43_1A02, &outside));
+        assert_eq!(tel.outside_temp_c, Some(13.5));
+
+        let battery = |raw: u8| [raw, 0x0E, 0x0E, 0, 0x20, 0, 0x34, 0x6C];
+        let can0 = [0, 0, 0, 0, 0x21, 0, 0, 0];
+        assert!(!tel.apply_can_frame(false, false, 0x8541_5002, &can0));
+        assert!(tel.apply_can_frame(false, false, 0x8541_5002, &battery(14)));
+        assert_eq!(tel.battery_temp_c, Some(14.0));
+        for same in [battery(13), battery(15), battery(0), can0] {
+            assert!(!tel.apply_can_frame(false, false, 0x8541_5002, &same));
+        }
+        for (raw, want) in [(16, 16.0), (2, 2.0), (0, 0.0), (0xFE, -2.0)] {
+            assert!(tel.apply_can_frame(false, false, 0x8541_5002, &battery(raw)));
+            assert_eq!(tel.battery_temp_c, Some(want));
+            assert!(!tel.apply_can_frame(false, false, 0x8541_5002, &can0));
+        }
+
+        // Not checked on a 2D car
+        let mut inster = EvTelemetry::default();
+        inster.apply_can_frame(true, false, 0x8C43_1A02, &outside);
+        inster.apply_can_frame(true, false, 0x8541_5002, &battery(14));
+        assert_eq!(inster, EvTelemetry::default());
     }
 
     #[test]
