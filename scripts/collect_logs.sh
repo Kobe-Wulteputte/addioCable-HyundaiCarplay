@@ -46,6 +46,11 @@ if [ -f "$RW_OM/iap2/wpa5.conf" ]; then
 	_p=$(sed -n 's/^[[:space:]]*wpa_passphrase=//p' "$RW_OM/iap2/wpa5.conf" 2>/dev/null | head -n 1)
 	[ -n "$_p" ] && add_secret "$_p"
 fi
+for _cf in "$RW_OM/iap2/boot.conf" "$RW_OM/iap2/boot-ap.conf"; do
+	[ -f "$_cf" ] || continue
+	_p=$(sed -n 's/^[[:space:]]*\(wpa_\)*\(passphrase\|psk\)="*\([^"]*\)"*$/\3/p' "$_cf" 2>/dev/null | head -n 1)
+	[ -n "$_p" ] && add_secret "$_p"
+done
 export ADDIO_SECRETS
 
 # ---- Privacy & secret redaction helper (POSIX / BusyBox 1.23 awk compatible: no {m,n}) -----
@@ -53,20 +58,24 @@ redact_stream() {
 	awk '
 	BEGIN {
 		n_sec = split(ENVIRON["ADDIO_SECRETS"], sec, "\n")
+		for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = sprintf("%02x", i)
+		for (i = n_sec; i >= 1; i--) {
+			h = to_hex(sec[i])
+			if (length(sec[i]) < 4 || h == "") continue
+			sec[++n_sec] = h
+			sec[++n_sec] = toupper(h)
+		}
 		hx = "[0-9A-Fa-f][0-9A-Fa-f]"
 		mac_re = hx ":" hx ":" hx ":" hx ":" hx ":" hx
 		mac_us_re = hx "_" hx "_" hx "_" hx "_" hx "_" hx
 		mac_hy_re = hx "-" hx "-" hx "-" hx "-" hx "-" hx
 		mac_sp_re = hx " " hx " " hx " " hx " " hx " " hx
 		hex12_re = hx hx hx hx hx hx
-		asc_hx = "(3[0-9]|[46][1-6])"
-		asc_byte = asc_hx asc_hx
-		asc_mac_re = asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte "3[Aa]" asc_byte
 		dbyte = "[0-9][0-9]?[0-9]?"
 		cs = ",[[:space:]]*"
 		dec_arr_re = "\\[[[:space:]]*" dbyte cs dbyte cs dbyte cs dbyte cs dbyte cs dbyte "[[:space:]]*\\]"
 		vc = "[A-HJ-NPR-Z0-9]"
-		vin_re = "(KMH|KNA|KNM|KNC|TMA|5NM|5XY|5XX|MAL)" vc vc vc vc vc vc vc vc vc vc vc vc vc vc
+		vin_re = "(K[MN][A-Z0-9]|U[56]Y|TMA|NLH|NLJ|5N[MPT]|5X[XY]|3KP|7YA|MAL|MZB|LBE|LJD|Z94|XWE|9BH)" vc vc vc vc vc vc vc vc vc vc vc vc vc vc
 		qstr = "\"([^\"\\\\]|\\\\.)*\""
 		sqstr = "\047[^\047]*\047"
 	}
@@ -125,15 +134,26 @@ redact_stream() {
 		}
 		return out str
 	}
-	function mask_bplist_hex_macs(str,    out, m) {
-		if (index(str, "bplist-hex:") == 0) return str
+	function to_hex(str,    out, j, c) {
 		out = ""
-		while (match(str, asc_mac_re)) {
-			m = substr(str, RSTART, RLENGTH)
-			out = out substr(str, 1, RSTART - 1) substr(m, 1, 18) "7878" substr(m, 23, 2) "7878" substr(m, 29, 6)
-			str = substr(str, RSTART + RLENGTH)
+		for (j = 1; j <= length(str); j++) {
+			c = substr(str, j, 1)
+			if (!(c in ord)) return ""
+			out = out ord[c]
 		}
-		return out str
+		return out
+	}
+	# Raw messages in the bridge and shim logs hold the Wi-Fi password, phone name and song titles.
+	# Keep only the iAP2 header and message id (15 bytes).
+	function mask_hex_dump(str,    h, head) {
+		if (str !~ /(TX len=|RX ch=|iap2sock [rt]x len=|bplist-hex:)/) return str
+		if (!match(str, / [0-9A-Fa-f]+(\.\.)?[[:space:]]*$/)) return str
+		head = substr(str, 1, RSTART)
+		h = substr(str, RSTART + 1)
+		sub(/[^0-9A-Fa-f]+$/, "", h)
+		if (h !~ /^[Ff][Ff]5[5Aa]/) return head "<HEX-REDACTED>"
+		if (length(h) <= 30) return str
+		return head substr(h, 1, 30) "<HEX-REDACTED>"
 	}
 	function mask_hex12_macs(str,    out, m, h, low) {
 		out = ""
@@ -165,7 +185,6 @@ redact_stream() {
 			str = mask_sep_macs(str, mac_sp_re, " ")
 		}
 		str = mask_hex12_macs(str)
-		str = mask_bplist_hex_macs(str)
 		str = mask_dec_macs(str)
 		gsub(/(wps_uuid|uuid)[[:space:]]*=[[:space:]]*[0-9A-Fa-f-]+/, "uuid=<UUID-REDACTED>", str)
 		gsub(/SerialNumber[[:space:]]*[:=][[:space:]]*[^[:space:],;]+/, "SerialNumber=<SERIAL-REDACTED>", str)
@@ -243,6 +262,8 @@ redact_stream() {
 		gsub(/psk[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "psk=<PSK-REDACTED>", line)
 		gsub(/PSK[[:space:]]*=[[:space:]]*"[^"]*"/, "PSK=\"<PSK-REDACTED>\"", line)
 		gsub(/PSK[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "PSK=<PSK-REDACTED>", line)
+		gsub(/ chars \047.*\.\.\.\047 from /, " chars from ", line)
+		line = mask_hex_dump(line)
 		line = mask_macs(line)
 		line = mask_nav(line)
 		gsub(vin_re, "<VIN-REDACTED>", line)
@@ -410,8 +431,9 @@ mkdir -p "$STAGE/logs" || exit 1
 redact_file() {
 	_src=$1; _dst=$2; _max=${3:-0}
 	[ -f "$_src" ] || return 0
-	if [ "$_max" -gt 0 ] 2>/dev/null; then
-		( tail -c "$_max" "$_src" 2>/dev/null || cat "$_src" 2>/dev/null ) | redact_stream > "$_dst"
+	if [ "$_max" -gt 0 ] 2>/dev/null && [ "$(wc -c < "$_src")" -gt "$_max" ]; then
+		# Drop the first line: tail can cut off the label the filter needs.
+		tail -c "$_max" "$_src" 2>/dev/null | sed 1d | redact_stream > "$_dst"
 	else
 		redact_stream < "$_src" > "$_dst"
 	fi

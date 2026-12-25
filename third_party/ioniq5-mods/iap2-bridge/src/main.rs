@@ -60,6 +60,12 @@ fn hex(d: &[u8], max: usize) -> String {
     if d.len() > max { format!("{s}..") } else { s }
 }
 
+/// Link header + message id of an iAP2 packet, never its contents (Wi-Fi password, phone name).
+/// A read that starts mid-packet has no header, so nothing of it is shown.
+fn packet_head(d: &[u8]) -> String {
+    if d.starts_with(&[0xFF, 0x5A]) || d.starts_with(&[0xFF, 0x55]) { hex(d, 15) } else { String::new() }
+}
+
 /// Milestones, one per line, for the car script's summary.
 fn state(stage: &str) {
     let Some(c) = CONF.get() else { return };
@@ -1216,7 +1222,7 @@ async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Optio
             Ok(n) => n,
         };
         let data = buf[..n].to_vec();
-        log!("TX len={n} {}", hex(&data, 48));
+        log!("TX len={n} {}", packet_head(&data));
         let ch = match tokio::time::timeout(Duration::from_secs(3), chan.wait_for(Option::is_some)).await {
             Ok(Ok(v)) => v.unwrap_or(0),
             _ => {
@@ -2182,7 +2188,7 @@ async fn run(mut c: conf::Conf) {
                 }
 
                 log!("RX ch={} ls=0x{:04x} ev={} len={} {}", rec.channel, rec.layer_specific,
-                     rec.event, rec.data.len(), hex(&rec.data, 48));
+                     rec.event, rec.data.len(), packet_head(&rec.data));
                 let marker = find(&rec.data, &DETECT_MARKER);
                 if session.is_none() {
                     if marker.is_some() || fresh_conn {
@@ -3539,6 +3545,14 @@ mod tests {
             iface: "com.lge.car.vbt.Device".to_string(),
             methods: vec!["ConnectSPP".to_string(), "getConnectedAttribute".to_string()],
         }
+    }
+
+    #[test]
+    fn packet_head_hides_message_contents() {
+        let mut p = vec![0xFF, 0x5A, 0, 40, 0x40, 1, 1, 1, 0, 0x40, 0x40, 0, 30, 0x57, 0x03];
+        p.extend_from_slice(b"MadeUpPassword");
+        assert_eq!(packet_head(&p), "ff5a002840010101004040001e5703..");
+        assert_eq!(packet_head(b"MadeUpPassword"), "");
     }
 
     #[test]

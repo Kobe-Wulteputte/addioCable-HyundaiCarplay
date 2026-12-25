@@ -4,7 +4,7 @@
 # Captures:
 #   - Live RAM time-series telemetry (/tmp/flight_watch/telemetry.tsv) & filtered D-Bus tap (dbus-events.log)
 #   - Real-time anomaly log (/rw_data/om/flight-recorder.log), last-session tmpfs backup, 3-boot history
-#   - All bridge, cpaac audio/display/iAP2, NowPlaying, and libhudshim cluster TBT logs (NEVER copies AP.txt/PSK)
+#   - All bridge, cpaac audio/display/iAP2, NowPlaying, and libhudshim cluster TBT logs (everything is redacted by collect_logs.sh)
 #   - Decoded ASCII DLT extracts via `dlt-convert -a`:
 #       1) dlt-carplay-bt-wifi.txt (AppProjection, iAP2, vbtd, Wi-Fi, AppCamera, Watchdog, crashes)
 #       2) dlt-micom-nav-can.txt   (MMUS CAN/IPC writes 0x4CC/0x4E8/0x63E/0x640/0x641/0x680/0x681/0x6E7/Inster)
@@ -23,6 +23,23 @@ OM=/rw_data/om
 R=/run/iap2bt
 W=/tmp/flight_watch
 BASE="$USB/flight-logs"
+
+# Everything written to the stick goes through the same privacy filter as the bug report.
+FILTER="$(dirname "$0")/collect_logs.sh"
+[ -f "$FILTER" ] || FILTER="$OM/iap2/collect_logs.sh"
+if [ ! -f "$FILTER" ]; then
+	echo "No snapshot: scripts/collect_logs.sh (privacy filter) is missing on this stick." > "$USB/FLIGHT-SUMMARY.txt"
+	exit 1
+fi
+redact() { sh "$FILTER" --redact-stdin; }
+copy_redacted() { redact < "$1" > "$2" 2>/dev/null; }
+copy_redacted_dir() {
+	( cd "$1" && find . -type f ) 2>/dev/null | while IFS= read -r _f; do
+		mkdir -p "$(dirname "$2/$_f")" 2>/dev/null
+		copy_redacted "$1/$_f" "$2/$_f"
+	done
+}
+
 mkdir -p "$BASE" 2>/dev/null
 
 # If the stick was left plugged in across a cold boot (uptime < 25 s), refresh boot-latest/
@@ -56,11 +73,10 @@ if [ "$cnt" -gt 20 ]; then
 fi
 
 # 1. Flight recorder, preserved last-session tmpfs logs, RAM telemetry/D-Bus tap, and 3-boot history
-#    (Explicitly excludes AP.txt / wpa5.conf so shared diagnostic bundles never leak Wi-Fi PSKs.)
 for f in flight-recorder.log iap2bt.log iap2-bridge-boot.log iap2-hudshim.log iap2-bridge-on.log iap2-bridge-status.log \
          iap2-ap.log iap2-dhcp.log iap2-wpa5.log iap2-ap-recipe.log vbt-capture.log cpaac-live.log cluster-dbus.log \
          settings-capture.log settings-capture-sys.log; do
-	[ -f "$OM/$f" ] && cp -f "$OM/$f" "$OUT/om/$f" 2>/dev/null
+	[ -f "$OM/$f" ] && copy_redacted "$OM/$f" "$OUT/om/$f"
 done
 {
 	echo "=== /rw_data/om inventory (redacted PSK files) ==="
@@ -69,31 +85,30 @@ done
 		[ -f "$cf" ] || continue
 		case "$cf" in *wpa5.conf*|*AP.txt*) continue ;; esac
 		echo "--- $cf ---"
-		cat "$cf" 2>/dev/null
+		sed -e 's/^\([[:space:]]*psk=\).*/\1<redacted>/' -e 's/^\([[:space:]]*passphrase=\).*/\1<redacted>/' "$cf" 2>/dev/null
 	done
-} > "$OUT/om/config-inventory.txt" 2>&1
+} 2>&1 | redact > "$OUT/om/config-inventory.txt"
 
 if [ -d "$OM/flight-last-session" ]; then
-	mkdir -p "$OUT/flight-last-session" 2>/dev/null
-	cp -rf "$OM/flight-last-session"/* "$OUT/flight-last-session/" 2>/dev/null || true
+	copy_redacted_dir "$OM/flight-last-session" "$OUT/flight-last-session"
 fi
 if [ -d "$OM/history" ]; then
-	cp -rf "$OM/history"/* "$OUT/history/" 2>/dev/null || true
+	copy_redacted_dir "$OM/history" "$OUT/history"
 fi
 for f in cpaac.log cpaac-prev.log state cpaac.ids cpaac.pk cpaac.display cpaac.smooth cpaac.delay cpaac.margin \
          iap2-chanmon.log hud-shim.log pid apkeeper.pid dhcpd.pid flightwatch.pid; do
-	[ -f "$R/$f" ] && cp -f "$R/$f" "$OUT/run/$f" 2>/dev/null
+	[ -f "$R/$f" ] && copy_redacted "$R/$f" "$OUT/run/$f"
 done
 for wf in telemetry.tsv dbus-events.log; do
-	[ -f "$W/$wf" ] && cp -f "$W/$wf" "$OUT/run/$wf" 2>/dev/null
+	[ -f "$W/$wf" ] && copy_redacted "$W/$wf" "$OUT/run/$wf"
 done
-ls -la "$R" /run/om_hud_own "$W" > "$OUT/run/_inventory.txt" 2>&1 || true
+ls -la "$R" /run/om_hud_own "$W" 2>&1 | redact > "$OUT/run/_inventory.txt"
 
 # Copy text-only dashcam logs if present (never video recordings)
 for dl in /rw_data/dashcam/*.log /rw_data/gen5w_dashcam/*.log /tmp/dashcam*.log /run/dashcam*.log; do
 	[ -f "$dl" ] || continue
 	mkdir -p "$OUT/dashcam" 2>/dev/null
-	tail -c 262144 "$dl" > "$OUT/dashcam/$(basename "$dl")" 2>/dev/null
+	tail -c 262144 "$dl" 2>/dev/null | redact > "$OUT/dashcam/$(basename "$dl")"
 done
 
 # 2. Persistent head-unit logs across past reboots (/log_data/* - captures issues from earlier drives!)
@@ -104,10 +119,15 @@ copy_capped_dir() {
 	max_bytes=$4
 	[ -d "$src_dir" ] || return 0
 	mkdir -p "$OUT/log_data/$dst_name" 2>/dev/null
-	ls -la "$src_dir" > "$OUT/log_data/$dst_name/_index.txt" 2>&1
+	ls -la "$src_dir" 2>&1 | redact > "$OUT/log_data/$dst_name/_index.txt"
 	for f in $(ls -1t "$src_dir" 2>/dev/null | head -n "$max_files"); do
 		[ -f "$src_dir/$f" ] || continue
-		tail -c "$max_bytes" "$src_dir/$f" > "$OUT/log_data/$dst_name/$f" 2>/dev/null
+		case "$f" in *snoop*|*.pcap*|*.cfa) continue ;; esac # raw packet captures cannot be redacted
+		if [ "$(wc -c < "$src_dir/$f")" -gt "$max_bytes" ]; then
+			tail -c "$max_bytes" "$src_dir/$f" 2>/dev/null | sed 1d | redact > "$OUT/log_data/$dst_name/$f"
+		else
+			copy_redacted "$src_dir/$f" "$OUT/log_data/$dst_name/$f"
+		fi
 	done
 }
 
@@ -139,7 +159,7 @@ dlt_dump_one() {
 			dlt_dump_one "$dd/$df" | grep -aE ' APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|iAP2|vbtd|wlan0|bcmdhd|wpa_supplicant|SigNum|segfault|backtrace|Watchdog|oom|AppCamera|dashcam' 2>/dev/null | tail -n 600
 		done
 	done
-} > "$OUT/log_data/dlt-carplay-bt-wifi.txt" 2>&1
+} 2>&1 | redact > "$OUT/log_data/dlt-carplay-bt-wifi.txt"
 
 {
 	for dd in /log_data/dltlog /log_data/standarddlt; do
@@ -150,7 +170,7 @@ dlt_dump_one() {
 			dlt_dump_one "$dd/$df" | grep -aE 'MMUS.*WRITE Data|04 cc|04 e8|06 3e|06 40|06 41|06 80|06 81|06 e7|01 15|01 23|01 e7|04 9b|sendTurnData|sendCluster|PE02|AppNavi' 2>/dev/null | tail -n 450
 		done
 	done
-} > "$OUT/log_data/dlt-micom-nav-can.txt" 2>&1
+} 2>&1 | redact > "$OUT/log_data/dlt-micom-nav-can.txt"
 
 # 3. Deep live system, boot, Smack, Wi-Fi RF, BlueZ, ALSA audio, sockets, DRM, and Dashcam snapshot
 proc_summary() {
@@ -304,8 +324,8 @@ proc_summary() {
 
 	echo "=== TOP ==="
 	top -bn1 2>/dev/null | head -n 45
-} > "$OUT/live-state.txt" 2>&1
-dmesg > "$OUT/dmesg-full.txt" 2>/dev/null || true
+} 2>&1 | redact > "$OUT/live-state.txt"
+dmesg 2>/dev/null | redact > "$OUT/dmesg-full.txt"
 
 # 4. Update top-level FLIGHT-SUMMARY.txt on the USB stick for instant reading on Mac
 {
@@ -354,7 +374,7 @@ dmesg > "$OUT/dmesg-full.txt" 2>/dev/null || true
 	echo ""
 	echo "Saved boot history slots (/rw_data/om/history):"
 	ls -la "$OM/history" 2>/dev/null | sed 's/^/  /' || echo "  (none yet)"
-} > "$USB/FLIGHT-SUMMARY.txt" 2>&1
+} 2>&1 | redact > "$USB/FLIGHT-SUMMARY.txt"
 
 sync 2>/dev/null || true
 for _fsb in "$OM/b/iap2vs" "$OM/iap2/iap2vs" "$OM/b/iap2bt" "$OM/iap2/iap2bt"; do

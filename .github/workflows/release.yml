@@ -82,6 +82,7 @@ jobs:
           ./tests/usb-workers.sh
           ./tests/ap-evict.sh
           ./tests/usb-failed.sh
+          sh tests/redact.sh
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |
