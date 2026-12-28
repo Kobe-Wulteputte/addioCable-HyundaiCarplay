@@ -205,8 +205,8 @@ int main(void)
 	poll_vehicle_gui_theme();
 	assert(g_cp_sess_calls == 2 && g_cp_sess_last == 1);
 
-	/* Switch live to theme=sensor after 3 minutes of sensor=0 -> pushes light immediately without sensor toggle */
-	g_now += NIGHT_HOLD_MS;
+	/* Switch live to theme=sensor after 10 minutes of sensor=0 -> pushes light immediately without sensor toggle */
+	g_now += DAY_HOLD_MS;
 	set_file(THEME_CONF, "theme=sensor\n");
 	poll_vehicle_gui_theme();
 	assert(g_cp_sess_calls == 3 && g_cp_sess_last == 0);
@@ -293,10 +293,25 @@ int main(void)
 	aaw_poll_vehicle_gui_theme();
 	aaw_poll_vehicle_gui_theme();
 	assert(g_aa_night_calls == calls + 3 && g_aa_night_last == 1);
+	/* Then flips every 4 minutes: stays dark */
+	calls = g_aa_night_calls;
+	for (int s = 0; s < 40 * 60; s++) {
+		if (s % 240 == 0) aaw_hook_aa_send_night_mode(&fake_aa, (s / 240) & 1);
+		aaw_poll_vehicle_gui_theme();
+		assert(g_aa_night_last == 1);
+		g_now += 1000.0;
+	}
+	assert(g_aa_night_calls == calls + 10);
+	/* Light for 10 minutes: back to light */
+	aaw_hook_aa_send_night_mode(&fake_aa, 0);
+	assert(g_aa_night_last == 1);
+	g_now += DAY_HOLD_MS;
+	aaw_poll_vehicle_gui_theme();
+	assert(g_aa_night_last == 0);
 	/* theme=stock stays the raw value */
 	set_file(THEME_CONF, "theme=stock\n");
-	aaw_hook_aa_send_night_mode(&fake_aa, 0);
-	assert(g_aa_night_last == 0);
+	aaw_hook_aa_send_night_mode(&fake_aa, 1);
+	assert(g_aa_night_last == 1);
 	aaw_hook_aa_iface_dtor(&fake_aa);
 	g_aa_night_calls = 5;
 
