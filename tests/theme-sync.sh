@@ -2,6 +2,7 @@
 # tests/theme-sync.sh - verifies Issue #166 Day/Night theme sync across CarPlay (vendor/cpaac.c),
 # Android Auto (vendor/aawireless.c), and USB marker handling (usb-control/payload.sh):
 #   - All 5 modes: vehicle (default), sensor, either (dark if vehicle OR sensor), dark, light
+#   - theme=sensor at dusk: a flipping light sensor does not flip the phone
 #   - CarPlay live transitions via poll_vehicle_gui_theme() including live cpaac.theme changes
 #   - Android Auto CAndroidAutoInterface::{init,deinit,dtor,sendNightModeData} + aaw_poll_vehicle_gui_theme()
 #   - cpaac.off passthrough and post-deinit/post-dtor safety (zero calls on torn-down AA iface)
@@ -54,7 +55,8 @@ cat > "$TMP/t.c" <<'E2'
 #define GUI_THEME_NIGHT_PATH "./GUI_THEME_NIGHT"
 
 static int disabled(void) { return access(OFF_FLAG, F_OK) == 0; }
-static double mono_ms(void) { return 1000.0; }
+static double g_now = 1000.0;
+static double mono_ms(void) { return g_now; }
 static void note_send_time(const char *tag, double ms) { (void)tag; (void)ms; }
 static void L(const char *fmt, ...) { (void)fmt; }
 static void cpaac_log_ext(const char *fmt, ...) { (void)fmt; }
@@ -203,7 +205,8 @@ int main(void)
 	poll_vehicle_gui_theme();
 	assert(g_cp_sess_calls == 2 && g_cp_sess_last == 1);
 
-	/* Switch live to theme=sensor while sensor=0 -> pushes light immediately without sensor toggle */
+	/* Switch live to theme=sensor after 3 minutes of sensor=0 -> pushes light immediately without sensor toggle */
+	g_now += NIGHT_HOLD_MS;
 	set_file(THEME_CONF, "theme=sensor\n");
 	poll_vehicle_gui_theme();
 	assert(g_cp_sess_calls == 3 && g_cp_sess_last == 0);
@@ -264,6 +267,38 @@ int main(void)
 	set_file(THEME_CONF, "theme=dark\n");
 	aaw_poll_vehicle_gui_theme();
 	assert(g_aa_night_calls == 5);
+
+	/* 4. theme=sensor at dusk with a dark vehicle UI: 20 flips, 30 s apart, change nothing */
+	set_gui(1);
+	set_file(THEME_CONF, "theme=sensor\n");
+	aaw_hook_aa_iface_ctor(&fake_aa, 1);
+	assert(aaw_hook_aa_iface_init(&fake_aa, 0) == 1);
+	aaw_hook_aa_send_night_mode(&fake_aa, 0); /* first value counts at once */
+	assert(g_aa_night_last == 0);
+	for (int i = 0; i < 20; i++) {
+		g_now += 30000.0;
+		aaw_hook_aa_send_night_mode(&fake_aa, !(i & 1));
+		assert(g_aa_night_last == 0);
+		aaw_poll_vehicle_gui_theme();
+		assert(g_aa_night_last == 0);
+	}
+	/* Dark for 3 minutes: one switch, from the poll; a repeated value does not restart the wait */
+	int calls = g_aa_night_calls;
+	aaw_hook_aa_send_night_mode(&fake_aa, 1);
+	g_now += NIGHT_HOLD_MS - 1000.0;
+	aaw_hook_aa_send_night_mode(&fake_aa, 1);
+	aaw_poll_vehicle_gui_theme();
+	assert(g_aa_night_calls == calls + 2 && g_aa_night_last == 0);
+	g_now += 1000.0;
+	aaw_poll_vehicle_gui_theme();
+	aaw_poll_vehicle_gui_theme();
+	assert(g_aa_night_calls == calls + 3 && g_aa_night_last == 1);
+	/* theme=stock stays the raw value */
+	set_file(THEME_CONF, "theme=stock\n");
+	aaw_hook_aa_send_night_mode(&fake_aa, 0);
+	assert(g_aa_night_last == 0);
+	aaw_hook_aa_iface_dtor(&fake_aa);
+	g_aa_night_calls = 5;
 
 	/* cpaac.off passes raw sensor directly through */
 	set_file(OFF_FLAG, "");

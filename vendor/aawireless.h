@@ -15,6 +15,7 @@ int cpaac_carplay_session_active(void);
 int cpaac_teardown_wireless_session(void);
 int cpaac_dual_nav_enabled(void);
 int cpaac_resolve_night_mode(int sensor_night);
+void cpaac_note_light_sensor(int night);
 
 /* Entry points provided by aawireless.c */
 void aaw_init(const char *exe);
