@@ -401,7 +401,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `ht40-on` / `vht80-on` / `no-vht` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on EU units to avoid `5795–5815 MHz` DSRC toll interference), 80 MHz `VHT80`, or 20 MHz single-channel (`no-vht`, `vht-on` clears) |
 | `band-24` / `band-5` | Yes | Pin the Wi-Fi AP to 2.4 GHz (`ch 6`) or restore 5 GHz (`ch 36/149`, default) |
 | `corners-on` / `corners-off` | No | Edge-to-edge square CarPlay video without black rounded corner triangles (default: off; reconnect CarPlay; see [docs/CORNERS.md](docs/CORNERS.md)) |
-| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | No | Sync CarPlay Light/Dark mode with the car's own Day/Night GUI theme (`theme-vehicle`, default), stock ambient sensor, or pinned Dark/Light |
+| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | No | Sync CarPlay and Android Auto Light/Dark mode with the car's own Day/Night GUI theme (`theme-vehicle`, default), the ambient light sensor (switches after 3 minutes of steady light or dark), or pinned Dark/Light |
 | `vs-on` / `vs-off` | No | Enable or disable CarPlay Climate Bar, live Car Page telemetry, Car Volume & Car Notices (read-only unless `cmd-temp` or `cmd-all` is set; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
 | `cmd-temp` / `cmd-all` / `cmd-off` | No | Controls permitted with `vs-on`: `cmd-temp` allows dual-zone set temperatures; `cmd-all` enables full HVAC, blower, AUTO, A/C, SYNC, defrost, vents, seat heating/ventilation, heated steering wheel & Car Volume sliders; `cmd-off` returns to read-only |
 | `vs-classic` / `vs-ultra` | No | `vs-classic` (default): rock-solid bottom-dock Climate & Car Page with zero re-pairing; `vs-ultra`: opt-in Full CarPlay Ultra theme (`Climate` & `Vehicle` apps; requires *Forget This Car* once on first activation) |
@@ -470,7 +470,7 @@ If you use **addioCable standalone**, you can configure the same options offline
 | `vs-ultra` / `vs-classic` | `vs-classic` *(default)*: bottom-dock climate + Car Page with zero re-pairing · `vs-ultra`: opt-in Full CarPlay Ultra (`Climate` & `Vehicle` apps; requires *Forget This Car* once on iPhone with mobile data active) |
 | `corners-on` / `corners-off` | Edge-to-edge square CarPlay corners (removes the 4 black rounded corner triangles) or stock iOS rounded corners |
 | `dock-bottom` / `dock-default` | Pin horizontal bottom dock or classic vertical side dock |
-| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | Sync CarPlay Day/Night mode with the car's GUI theme *(default)*, stock ambient light sensor, or pinned Dark / Light |
+| `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | Sync CarPlay and Android Auto Day/Night mode with the car's GUI theme *(default)*, the ambient light sensor (after 3 minutes of steady light or dark), or pinned Dark / Light |
 | `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` / `lang-pl` / `lang-es` / `lang-sk` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**, **Polski**, **Español**, **Slovenčina**, or **English** |
 
 Full protocol and CAN/D-Bus documentation: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).

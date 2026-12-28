@@ -1191,7 +1191,8 @@ static int apps_effective(void)
  * whereas AppProjection's stock Auto mode follows the raw LCD ambient sensor (flipping to dark mode early
  * at dusk while the car UI is still light). THEME_CONF (/run/iap2bt/cpaac.theme):
  *   "vehicle" (default) -> follow /tmp/GUI_THEME_NIGHT (1) / /tmp/GUI_THEME_DAY (0), else sensor_night
- *   "sensor" / "stock"  -> stock AppProjection ambient sensor value (sensor_night)
+ *   "sensor"            -> ambient sensor, but only after it stays the same for NIGHT_HOLD_MS
+ *   "stock"             -> stock AppProjection ambient sensor value (sensor_night)
  *   "either"            -> dark (1) when EITHER /tmp/GUI_THEME_NIGHT or sensor_night==1, else light (0)
  *   "dark" / "night"    -> always dark (1)
  *   "light" / "day"     -> always light (0) */
@@ -1205,6 +1206,34 @@ static int apps_effective(void)
 static int g_cp_raw_night;
 static int g_cp_raw_night_seen;
 static int g_cp_applied_night = -1;
+
+/* At dusk the sensor flips with every tree and street light */
+#define NIGHT_HOLD_MS (3 * 60 * 1000.0)
+static pthread_mutex_t g_light_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_light_raw = -1, g_light_calm = -1;
+static double g_light_since;
+
+/* Every sensor value from AppProjection; -1 = new session, the next value counts at once */
+void cpaac_note_light_sensor(int night)
+{
+	pthread_mutex_lock(&g_light_mu);
+	if (night != g_light_raw) {
+		g_light_raw = night;
+		g_light_since = mono_ms();
+	}
+	if (night < 0 || g_light_calm < 0) g_light_calm = night;
+	pthread_mutex_unlock(&g_light_mu);
+}
+
+static int calm_light_sensor(int sensor_night)
+{
+	pthread_mutex_lock(&g_light_mu);
+	if (g_light_raw != g_light_calm && mono_ms() - g_light_since >= NIGHT_HOLD_MS)
+		g_light_calm = g_light_raw;
+	int calm = g_light_calm;
+	pthread_mutex_unlock(&g_light_mu);
+	return calm >= 0 ? calm : sensor_night;
+}
 
 int cpaac_resolve_night_mode(int sensor_night)
 {
@@ -1223,7 +1252,8 @@ int cpaac_resolve_night_mode(int sensor_night)
 	}
 	const char *m = b;
 	if (strncmp(m, "theme=", 6) == 0) m += 6;
-	if (strcmp(m, "sensor") == 0 || strcmp(m, "stock") == 0) return sensor_night;
+	if (strcmp(m, "sensor") == 0) return calm_light_sensor(sensor_night);
+	if (strcmp(m, "stock") == 0) return sensor_night;
 	if (strcmp(m, "dark") == 0 || strcmp(m, "night") == 0) return 1;
 	if (strcmp(m, "light") == 0 || strcmp(m, "day") == 0) return 0;
 	int gui = -1;
@@ -7107,6 +7137,7 @@ EXPORT int32_t _Z31CarPlayAppFrameworkSetNightModeP26CarPlayAppFrameworkPrivatei
 	int raw = is_night ? 1 : 0;
 	__atomic_store_n(&g_cp_raw_night, raw, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_cp_raw_night_seen, 1, __ATOMIC_RELEASE);
+	cpaac_note_light_sensor(raw);
 	if (disabled()) return real(priv, is_night);
 	int want = cpaac_resolve_night_mode(raw);
 	if (want < 0) want = raw;
