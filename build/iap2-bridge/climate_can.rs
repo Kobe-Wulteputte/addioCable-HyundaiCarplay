@@ -1073,8 +1073,12 @@ impl Frames {
         }
         if self.has_3dhigh_climate_frames() {
             let seat_desc = |n: usize| -> Option<String> {
+                let opt = self.field(n, 0, 0, 3);
+                if (n == 32 || n == 33) && !matches!(opt, Some(1..=6)) {
+                    return None;
+                }
                 let state = self.field(n, 0, 3, 4)?;
-                let two = two_steps(self.field(n, 0, 0, 3));
+                let two = two_steps(opt);
                 match state {
                     2 => Some(off_word.into()),
                     s @ 6..=8 if two => Some(format!("{heat_word} {}", if s == 6 { 1 } else { 2 })),
@@ -1090,6 +1094,15 @@ impl Frames {
                     "seats",
                     format!("{} · {}", d.as_deref().unwrap_or("-"), p.as_deref().unwrap_or("-")),
                 )),
+            }
+            if self.rear_seat_options().iter().any(|o| matches!(o, Some(1..=6))) {
+                match (seat_desc(32), seat_desc(33)) {
+                    (None, None) => {}
+                    (rl, rr) => v.push((
+                        "rear_seats",
+                        format!("{} · {}", rl.as_deref().unwrap_or("-"), rr.as_deref().unwrap_or("-")),
+                    )),
+                }
             }
         } else if self.has_2d_climate_frames() {
             let seat_desc_2d = |byte: usize| -> Option<String> {
@@ -1877,6 +1890,8 @@ mod tests {
         let c_none = f_none.climate();
         assert!(!c_none.contains_key("rearLeftSeatHeating"));
         assert!(!c_none.contains_key("rearRightSeatHeating"));
+        let lines_none: Map<String, Value> = f_none.car_lines_lang("en").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert!(!lines_none.contains_key("rear_seats"));
 
         // 3-step heat (opt 2): RL heat 3 (8<<3|2=0x42), RR off (2<<3|2=0x12)
         let f_heat = frames(&format!("{climate} 438#42 453#12"));
@@ -1884,6 +1899,8 @@ mod tests {
         let c_heat = f_heat.climate();
         assert_eq!(c_heat["rearLeftSeatHeating"], json!(3));
         assert_eq!(c_heat["rearRightSeatHeating"], json!(0));
+        let lines_heat: Map<String, Value> = f_heat.car_lines_lang("en").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines_heat["rear_seats"], json!("heating 3 · off"));
         // Live bits 32 and 33 work with u64 live_mask
         let mut live = Frames::default();
         assert!(live.take(0x438, &[0x42, 0, 0, 0, 0, 0, 0, 0]));
@@ -1899,6 +1916,8 @@ mod tests {
         let c_mix = f_mix.climate();
         assert_eq!(c_mix["rearLeftSeatHeating"], json!(2));
         assert_eq!(c_mix["rearRightSeatHeating"], json!(-3));
+        let lines_mix: Map<String, Value> = f_mix.car_lines_lang("en").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines_mix["rear_seats"], json!("heating 2 · ventilation 3"));
 
         // Service step gating: default [0,0] hides 1065/1069; [2,6] exposes exact ranges
         set_rear_seats([0, 0]);

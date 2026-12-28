@@ -1607,7 +1607,7 @@ port_owner(){
 # and rewrites cpaac.vspi; vs_info makes the same description at boot, before the car has said anything.
 vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, Ultra/Classic mode, and command setting
   _vi=$(dirname "$0")/iap2vs; [ -s "$_vi" ] || _vi="$OM/iap2/iap2vs"
-  _st=$(sed -n '1s/^\([0-7]\) \([0-7]\)$/\1 \2/p' "$OM/iap2/vs_seats" 2>/dev/null)
+  _st=$(sed -n '1s/^\([0-7] [0-7]\)\( [0-7] [0-7]\)\{0,1\}$/\1\2/p' "$OM/iap2/vs_seats" 2>/dev/null)
   if [ -s "$_vi" ] && cp "$_vi" "$B/vs-describe" 2>/dev/null && chmod 755 "$B/vs-describe" &&
      { chsmack -a '_' "$B/vs-describe" 2>/dev/null; :; } &&
      "$B/vs-describe" describe $_st "$OM/iap2/vs_cmd" > "$1" 2>/dev/null && [ "$(head -c 8 "$1")" = bplist00 ]; then

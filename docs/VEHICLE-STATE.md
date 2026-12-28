@@ -230,7 +230,10 @@ the permission can change during a session; without `cmd-all` a tap is refused a
 - **Climate**: on/off, front defrost (MAX), and the car's four air directions. Switching the chosen
   direction off gives AUTO.
 - **Seats**: the current levels, then one button per seat for heating and for ventilation (only what the seat has).
-  A tap goes 3, 2, 1, off.
+  A tap goes 3, 2, 1, off. On 3Gen cars whose CAN frames `0x438`/`0x453` report rear heated or ventilated seats,
+  a rear-seat status line and rear left/right buttons appear in this same **Seats** section of the CarPlay
+  **Vehicle / Car** app (including in Classic mode), because Apple's 2-zone Climate app renders cards only for
+  the front temperature zones.
 
 They use the same closed command list as the Climate app. The classic mode is unchanged.
 

@@ -39,6 +39,11 @@ use crate::log;
 
 const NEAR_M: u32 = 400; // the built-in nav switches from the far form to the turn arrow here
 const NEAR_EXIT_M: u32 = 450; // hysteresis: return to far form only past 450 m
+const LANES_M: u32 = 1000; // 0x640 has no kilometres, so lanes only within 1 km
+const LANES_EXIT_M: u32 = 1050; // hysteresis: lanes on the cluster go only past this
+/// 0x640 without metres. The cluster keeps drawing the last lanes for as long as the metres are there, so this
+/// goes with every empty lane message.
+const NO_LANES: (u16, [u8; 8]) = (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]);
 const HUD_QUEUE_CAP: usize = 32;
 const REFRESH: Duration = Duration::from_secs(1);
 /// 0x4CC/0x4E8 again this often: while CarPlay navigates, the head unit's own nav still sends
@@ -2395,6 +2400,7 @@ impl Hud {
                 Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [mode, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push(NO_LANES);
                     f.dest = r.dest.as_deref().map(text_destination);
                 }
                 Profile::Classic2D => {
@@ -2423,6 +2429,7 @@ impl Hud {
                 Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push(NO_LANES);
                     f.dest = r.dest.as_deref().map(text_destination);
                 }
                 Profile::Classic2D => {
@@ -2505,8 +2512,8 @@ impl Hud {
                 // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
-                // 0x640 has no kilometres, so lanes only within 1 km
-                if r.lanes_shown && !arrived && dist_known && dist < 1000 {
+                let lanes_to = if self.sent.lanes.is_some() { LANES_EXIT_M } else { LANES_M };
+                if r.lanes_shown && !arrived && dist_known && dist < lanes_to {
                     f.lanes = r.lane_index.and_then(|i| r.lanes.get(&i)).map(lanes_msg);
                 }
                 // The metres in 0x640 are the distance to the lanes: the cluster keeps drawing the last lanes for
@@ -3613,6 +3620,39 @@ mod tests {
             h.on_frame(&upd(to, 11_300, shown));
             let f = h.frames().unwrap();
             assert_eq!((f.can[2].1[..4].to_vec(), f.lanes), (vec![0xFF, 0xFF, 0xFF, 0], None), "{to} m");
+        }
+
+        // A missed turn while lanes are shown: calculating, rerouting, or no maneuver yet. No lanes, so no metres.
+        for state in [3, 5] {
+            h.on_frame(&upd(250, 670, true));
+            assert!(h.frames().unwrap().lanes.is_some());
+            h.route.state = Some(state);
+            let f = h.frames().unwrap();
+            assert!(f.lanes.is_none() && f.can.contains(&NO_LANES), "state {state}: {:02X?}", f.can);
+        }
+        h.on_frame(&upd(250, 670, true));
+        h.route.current.clear();
+        h.route.maneuvers.clear();
+        let f = h.frames().unwrap();
+        assert!(f.lanes.is_none() && f.can.contains(&NO_LANES), "no maneuver: {:02X?}", f.can);
+    }
+
+    #[test]
+    fn lanes_do_not_flicker_around_1_km() {
+        let mut h = hud();
+        for (_, f) in demo_route().into_iter().take(4) {
+            h.on_frame(&f);
+        }
+        for (to, lanes) in [(1_010, false), (990, true), (1_010, true), (1_049, true), (1_050, false), (1_010, false)] {
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.distance_to_maneuver = Some(to);
+            u.lane_guidance_shown = Some(true);
+            u.lane_guidance_index = Some(0);
+            h.on_frame(&u.encode());
+            let f = h.frames().unwrap();
+            let metres = if lanes { [0xDE, 0x03] } else { [0xFF, 0xFF] };
+            assert_eq!((f.lanes.is_some(), &f.can[2].1[..2]), (lanes, &metres[..]), "{to} m");
+            h.sent = f; // as render() keeps it once it is sent
         }
     }
 

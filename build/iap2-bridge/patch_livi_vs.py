@@ -182,12 +182,22 @@ pub struct SettingRow {
 
 pub(super) const AUTOMAKER_SETTINGS: i64 = 1280;
 const ROWS_FROM: i64 = 1312;
-pub(super) const ROWS_MAX: usize = 27;
+const ROWS_INLINE_MAX: usize = 27;
+const ROWS_EXTRA_FROM: i64 = 5120;
+pub(super) const ROWS_MAX: usize = 48;
 const LINE_ROW: i64 = 0x1600_0015;
 const SWITCH_ROW: i64 = 0x1600_0001;
 const BUTTON_ROW: i64 = 0x1600_0002;
 const BUTTON_READY: i64 = 0;
 pub(super) const BUTTON_PRESSED: i64 = 1;
+
+fn slot_iid(slot: usize) -> i64 {
+    if slot < ROWS_INLINE_MAX {
+        ROWS_FROM + 8 * slot as i64
+    } else {
+        ROWS_EXTRA_FROM + 8 * (slot - ROWS_INLINE_MAX) as i64
+    }
+}
 
 fn row_service(iid: i64, r: &SettingRow, order: i64) -> Service {
     let (kind, value) = match &r.kind {
@@ -217,8 +227,10 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
             sections.push(&r.section);
         }
     }
-    let (mut services, mut values, mut iid) = (Vec::new(), Vec::new(), ROWS_FROM);
+    let (mut services, mut values, mut slot) = (Vec::new(), Vec::new(), 0usize);
     for (n, name) in sections.iter().enumerate() {
+        let iid = slot_iid(slot);
+        slot += 1;
         services.push(Service {
             iid,
             kind: 0x1600_0020,
@@ -228,28 +240,26 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
                 car(iid + 3, 0x3600_0004, "sectionName", Format::String, Value::str(name)).fixed(),
             ],
         });
-        iid += 8;
     }
     let mut order: Vec<i64> = vec![0; sections.len()];
     for r in rows.iter().take(ROWS_MAX.saturating_sub(sections.len())) {
         let at = sections.iter().position(|s| *s == r.section).unwrap_or(0);
+        let iid = slot_iid(slot);
+        slot += 1;
         services.push(row_service(iid, r, order[at]));
         values.push((iid + 3, r.clone()));
         order[at] += 1;
-        iid += 8;
     }
     (Accessory { name: "automaker settings", iid: AUTOMAKER_SETTINGS, kind: 0x0500_0001, services }, values)
 }
 
-/// Rows of one section that come and go (drive.rs), in ids page() leaves free: LIVI's own lines stood at
-/// 1281..=1300, and 1528..=1535 is the last place before the next accessory. So the other rows keep their
-/// ids. A fifth row needs a place page() did not use.
+/// Rows of one section that come and go (drive.rs), in dedicated ids page() never uses:
+/// 1284..=1311 and 1528..=1535 sit around the inline page() range, and 5504..=5511 sits well above
+/// the overflow range (5120..=5287), so other rows keep their ids regardless of page length.
 const BETA_SECTION: i64 = 1284;
-const BETA_ROWS: [i64; 4] = [1288, 1296, 1304, 1528];
+const BETA_ROWS: [i64; 5] = [1288, 1296, 1304, 1528, 5504];
 pub(super) fn beta_rows(page: &Accessory, rows: &[SettingRow]) -> (Vec<Service>, Vec<(i64, SettingRow)>) {
     let sections = page.services.iter().filter(|s| s.kind == 0x1600_0020).count() as i64;
-    let used = page.services.len();
-    let fifth = (used < ROWS_MAX).then_some(ROWS_FROM + 8 * used as i64);
     let (mut services, mut values) = (Vec::new(), Vec::new());
     let Some(name) = rows.first().map(|r| r.section.as_str()) else {
         return (services, values);
@@ -263,7 +273,7 @@ pub(super) fn beta_rows(page: &Accessory, rows: &[SettingRow]) -> (Vec<Service>,
             car(BETA_SECTION + 3, 0x3600_0004, "sectionName", Format::String, Value::str(name)).fixed(),
         ],
     });
-    for (n, (r, iid)) in rows.iter().zip(BETA_ROWS.into_iter().chain(fifth)).enumerate() {
+    for (n, (r, iid)) in rows.iter().zip(BETA_ROWS.into_iter()).enumerate() {
         services.push(row_service(iid, r, n as i64));
         values.push((iid + 3, r.clone()));
     }

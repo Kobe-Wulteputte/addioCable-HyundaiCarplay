@@ -2,6 +2,12 @@
 
 Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen5W_L head units). Older entries are in [docs/CHANGELOG-ARCHIVE.md](docs/CHANGELOG-ARCHIVE.md).
 
+## v1.2.94 (2026-12-28)
+
+- Exposes rear seat heating and ventilation controls in the Seats section of the CarPlay Vehicle / Car app across Classic, Apps, and Ultra modes (`#145`): adds a live rear-seat status line (`rear_seats`) and localized rear left/right buttons (all 9 languages) stepping through `0x4A2` byte 5 whenever `0x438`/`0x453` reports equipped rear seats, since Apple's 2-zone Climate app renders cards only for front temperature zones.
+- Raises the CarPlay Car Page service capacity in `patch_livi_vs.py` from 27 to 48 slots by overflowing slots `>= 27` into `5120+` and assigning Drive data's 5th row a dedicated IID (`5504`), preventing silent truncation on fully equipped EV and ICE profiles.
+- Fixes `vs_info()` in `templates/iap2_bridge.sh.in` to parse both 2-seat and 4-seat `vs_seats` lines on boot (so persisted rear-seat capabilities are present in `cpaac.vspi` from the very first connection), and adds `0x438`/`0x453` to `iap2vs can-probe`.
+
 ## v1.2.93 (2026-12-28)
 
 - Exposes Drive data (beta) rows inside the CarPlay Car Page (`#172`): `iap2vs` reads `/run/ioniqapp/drive-data` every 2 s when fresh (`<= 5 s`) and displays live fuel consumption, trip fuel/cost (ICE/HEV), 0-100 and 80-120 km/h sprint times, peak braking/acceleration/cornering g-forces, and hard event counts in all 9 languages while keeping `cpaac.vspi` byte-identical when inactive.

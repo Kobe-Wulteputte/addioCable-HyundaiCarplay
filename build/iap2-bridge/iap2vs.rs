@@ -840,6 +840,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
         ),
     );
     rows.extend(comfort);
+    rows.extend(rear_seat_rows(p));
 
     // Always advertise Rear window defogger (both 2D 0x038/0x15E and 3DHigh 0x4A1/0x414) and
     // Heated steering wheel (!is_2d) in CarPlay's Car Page regardless of cmd_all:
@@ -911,6 +912,12 @@ const SEAT_ROWS: [(&str, &str, bool); 4] = [
     ("seat_vent_driver", "driverSeatHeating", false),
     ("seat_heat_passenger", "passengerSeatHeating", true),
     ("seat_vent_passenger", "passengerSeatHeating", false),
+];
+const REAR_SEAT_ROWS: [(&str, &str, bool); 4] = [
+    ("seat_heat_rear_left", "rearLeftSeatHeating", true),
+    ("seat_vent_rear_left", "rearLeftSeatHeating", false),
+    ("seat_heat_rear_right", "rearRightSeatHeating", true),
+    ("seat_vent_rear_right", "rearRightSeatHeating", false),
 ];
 
 /// Car page rows for what the side-dock Climate card has no room for (the bottom dock's popover shows it all).
@@ -1087,6 +1094,136 @@ fn comfort_rows(p: &Profile) -> Vec<SettingRow> {
     rows
 }
 
+/// Rear seat status line and buttons on the Car page whenever 0x438/0x453 reports equipped rear seats.
+/// Apple's 2-zone Climate app renders only front temperature cards, so surfacing rear seats in the
+/// Car page's Seats section works across Classic, Apps, and Ultra modes.
+fn rear_seat_rows(p: &Profile) -> Vec<SettingRow> {
+    let rear = if p.rear_seats != [0, 0] { p.rear_seats } else { climate_can::rear_seats() };
+    let steps = rear.map(|o| if (1..=6).contains(&o) { climate_can::seat_steps(o) } else { (0, 0) });
+    if steps == [(0, 0), (0, 0)] {
+        return Vec::new();
+    }
+    let (section, line_label, labels): (&str, &str, [&str; 4]) = match p.lang {
+        Lang::De => (
+            "Sitze",
+            "Fond-Sitze (links · rechts)",
+            [
+                "Sitzheizung hinten links",
+                "Sitzbelüftung hinten links",
+                "Sitzheizung hinten rechts",
+                "Sitzbelüftung hinten rechts",
+            ],
+        ),
+        Lang::Fr => (
+            "Sièges",
+            "Sièges arrière (gauche · droite)",
+            [
+                "Siège chauffant arrière gauche",
+                "Siège ventilé arrière gauche",
+                "Siège chauffant arrière droit",
+                "Siège ventilé arrière droit",
+            ],
+        ),
+        Lang::It => (
+            "Sedili",
+            "Sedili posteriori (sinistra · destra)",
+            [
+                "Sedile riscaldato post. sinistro",
+                "Sedile ventilato post. sinistro",
+                "Sedile riscaldato post. destro",
+                "Sedile ventilato post. destro",
+            ],
+        ),
+        Lang::Sv => (
+            "Säten",
+            "Baksäten (vänster · höger)",
+            [
+                "Stolsvärme bak vänster",
+                "Stolsventilation bak vänster",
+                "Stolsvärme bak höger",
+                "Stolsventilation bak höger",
+            ],
+        ),
+        Lang::Tr => (
+            "Koltuklar",
+            "Arka koltuklar (sol · sağ)",
+            [
+                "Koltuk ısıtma, arka sol",
+                "Koltuk havalandırma, arka sol",
+                "Koltuk ısıtma, arka sağ",
+                "Koltuk havalandırma, arka sağ",
+            ],
+        ),
+        Lang::Pl => (
+            "Fotele",
+            "Tylne fotele (lewy · prawy)",
+            [
+                "Grzanie fotela z tyłu lewy",
+                "Wentylacja fotela z tyłu lewy",
+                "Grzanie fotela z tyłu prawy",
+                "Wentylacja fotela z tyłu prawy",
+            ],
+        ),
+        Lang::Es => (
+            "Asientos",
+            "Asientos traseros (izquierdo · derecho)",
+            [
+                "Calefacción asiento trasero izq.",
+                "Ventilación asiento trasero izq.",
+                "Calefacción asiento trasero der.",
+                "Ventilación asiento trasero der.",
+            ],
+        ),
+        Lang::Sk => (
+            "Sedadlá",
+            "Zadné sedadlá (ľavé · pravé)",
+            [
+                "Vyhrievanie zadného sedadla ľavé",
+                "Vetranie zadného sedadla ľavé",
+                "Vyhrievanie zadného sedadla pravé",
+                "Vetranie zadného sedadla pravé",
+            ],
+        ),
+        Lang::En => (
+            "Seats",
+            "Rear seats (left · right)",
+            [
+                "Heated seat, rear left",
+                "Ventilated seat, rear left",
+                "Heated seat, rear right",
+                "Ventilated seat, rear right",
+            ],
+        ),
+    };
+    let mut rows = vec![SettingRow {
+        id: "rear_seats".into(),
+        label: line_label.into(),
+        symbol: "carseat.left".into(),
+        section: section.into(),
+        kind: RowKind::Line("-".into()),
+    }];
+    for (n, (id, _, heating)) in REAR_SEAT_ROWS.iter().enumerate() {
+        let (heat, vent) = steps[n / 2];
+        if (if *heating { heat } else { vent }) == 0 {
+            continue;
+        }
+        let symbol = match (n < 2, *heating) {
+            (true, true) => "carseat.left.and.heat.waves",
+            (true, false) => "carseat.left.fan",
+            (false, true) => "carseat.right.and.heat.waves",
+            (false, false) => "carseat.right.fan",
+        };
+        rows.push(SettingRow {
+            id: (*id).into(),
+            label: labels[n].into(),
+            symbol: symbol.into(),
+            section: section.into(),
+            kind: RowKind::Button,
+        });
+    }
+    rows
+}
+
 /// What the car shows for the comfort_rows() switches; only what it said
 fn comfort_switches(frames: &climate_can::Frames) -> Vec<(&'static str, &'static str, bool)> {
     let c = frames.climate();
@@ -1123,6 +1260,22 @@ fn comfort_wish(
         let shown = frames.climate().get(*key).cloned();
         let level = goals.target(key).cloned().or(shown)?.as_i64()?;
         let (level, top, sign) = if *heating { (level, heat, 1) } else { (-level, vent, -1) };
+        return Some((key, json!(sign * if level > 0 { level - 1 } else { top })));
+    }
+    if let Some((_, key, heating)) = REAR_SEAT_ROWS.iter().find(|(r, _, _)| *r == row) {
+        let seat = usize::from(*key == "rearRightSeatHeating");
+        let opt = frames.rear_seat_options()[seat]?;
+        if !(1..=6).contains(&opt) {
+            return None;
+        }
+        let (heat, vent) = climate_can::seat_steps(opt);
+        let top = if *heating { heat } else { vent };
+        if top == 0 {
+            return None;
+        }
+        let shown = frames.climate().get(*key).cloned();
+        let level = goals.target(key).cloned().or(shown)?.as_i64()?;
+        let (level, sign) = if *heating { (level, 1) } else { (-level, -1) };
         return Some((key, json!(sign * if level > 0 { level - 1 } else { top })));
     }
     match row {
@@ -2824,7 +2977,7 @@ fn probe_climate_can(ms: u64) {
             0x30A, 0x30B, 0x30D, 0x30E, 0x30F, 0x310, 0x312, 0x31B, 0x31D, 0x323, 0x324, 0x32D,
             0x337, 0x33A, 0x33F, 0x350, 0x357,
             // 3DHigh / ThirdHigh
-            0x380, 0x381, 0x382, 0x383, 0x384, 0x414, 0x418, 0x475, 0x496,
+            0x380, 0x381, 0x382, 0x383, 0x384, 0x414, 0x418, 0x438, 0x453, 0x475, 0x496,
             // 3DExtend (29-bit CAN-FD)
             0x0E03_8001, 0x0E03_8201, 0x0E03_8301, 0x0E03_8401,
         ];
@@ -3068,7 +3221,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: iap2vs describe [<driver> <passenger>] [<allow>]\n       \
+                "usage: iap2vs describe [<driver> <passenger> [<rear_left> <rear_right>]] [<allow>]\n       \
                  iap2vs decode <ID#hex>...\n       \
                  iap2vs call <11 bytes>\n       \
                  iap2vs call-pair <delay_ms> <press_hex> <release_hex>\n       \
@@ -3589,12 +3742,10 @@ mod tests {
                         // what was there stays, in the same order
                         let new: Vec<i64> = with.iter().copied().filter(|i| !without.contains(i)).collect();
                         assert!(with.iter().filter(|i| !new.contains(i)).eq(&without));
-                        assert!(new.iter().all(|i| (1281..1536).contains(i)), "{new:?}");
+                        assert!(new.iter().all(|i| (1281..1536).contains(i) || (5504..5512).contains(i)), "{new:?}");
 
                         let rows = drive::rows(lang, !is_ev);
-                        // the page of a car with everything has no room for the last row
-                        let ultra_full = full && style > 0;
-                        let shown = if ultra_full { rows.len() - 1 } else { rows.len() };
+                        let shown = rows.len();
                         assert_eq!(new.len(), 4 + 8 * shown, "{lang} style {style} seats {seats:?} ev {is_ev}");
                         let mut car = build_car(&on);
                         let _ = car.restore_followed(&with);
@@ -3915,5 +4066,104 @@ mod tests {
 
         climate_can::set_seats(prev_front);
         climate_can::set_rear_seats(prev_rear);
+    }
+
+    #[test]
+    fn rear_seat_car_page_rows_never_truncate_and_step_0x4a2() {
+        climate_can::with_2d_for_test(false, || {
+            let prev_front = climate_can::seats();
+            let prev_rear = climate_can::rear_seats();
+            climate_can::set_seats([6, 6]);
+
+            // Without rear seats ([0, 0]), no rear rows are added.
+            climate_can::set_rear_seats([0, 0]);
+            let p_no_rear = Profile { seats: [6, 6], rear_seats: [0, 0], drive: true, ..full_profile() };
+            let rows_no_rear = car_rows(&p_no_rear);
+            assert!(!rows_no_rear.iter().any(|r| r.id == "rear_seats" || r.id.starts_with("seat_heat_rear")));
+
+            // Full EV Ultra profile with drive + all tools + front heat/vent + rear 3-step heat:
+            // exceeds 27 services and must overflow cleanly into 5120+ with zero duplicate IIDs or dropped rows.
+            climate_can::set_rear_seats([2, 2]);
+            let p_full = Profile { seats: [6, 6], rear_seats: [2, 2], drive: true, lang: Lang::En, ..full_profile() };
+            let rows = car_rows(&p_full);
+            assert!(rows.iter().any(|r| r.id == "rear_seats" && r.section == "Seats" && r.label == "Rear seats (left · right)"));
+            assert!(rows.iter().any(|r| r.id == "seat_heat_rear_left" && r.section == "Seats" && r.kind == RowKind::Button));
+            assert!(rows.iter().any(|r| r.id == "seat_heat_rear_right" && r.section == "Seats" && r.kind == RowKind::Button));
+            assert!(!rows.iter().any(|r| r.id == "seat_vent_rear_left" || r.id == "seat_vent_rear_right"));
+
+            let desc = names(&p_full);
+            for r in &rows {
+                assert!(desc.contains(&format!("{:?}", r.id)), "row {} truncated from vspi", r.id);
+            }
+            for r in drive::rows("en", false) {
+                assert!(desc.contains(&format!("{:?}", r.id)), "beta row {} missing", r.id);
+            }
+            let v = build_car(&p_full).info_entry().1;
+            let mut iids = Vec::new();
+            all_iids(&v, &mut iids);
+            let total = iids.len();
+            iids.sort_unstable();
+            iids.dedup();
+            assert_eq!(iids.len(), total, "duplicate IID in overflowed Car Page description");
+
+            // Classic mode also exposes rear seats in its own Seats section when equipped.
+            let p_classic = Profile { ultra: false, apps: false, ..p_full.clone() };
+            let c_rows = car_rows(&p_classic);
+            assert!(c_rows.iter().any(|r| r.id == "rear_seats" && r.section == "Seats"));
+            assert!(c_rows.iter().any(|r| r.id == "seat_heat_rear_left" && r.section == "Seats"));
+            assert!(c_rows.iter().any(|r| r.id == "seat_heat_rear_right" && r.section == "Seats"));
+
+            // Step behavior: 3-step rear left (opt 2) cycles 0 -> 3 -> 2 -> 1 -> 0 and produces 0x4A2 d5 frames.
+            let mut f = climate_can::Frames::default();
+            for (id, d) in "E038001#0000001010101001 E038201#0000000100080800 E038301#0000001001000000 E038401#000000010DFF0003 438#12 453#11"
+                .split_whitespace()
+                .filter_map(climate_can::parse)
+            {
+                f.take(id, &d);
+            }
+            let now = Instant::now();
+            let mut goals = Commands::default();
+            for (want_level, want_d5) in [(3, 0x8Fu8), (2, 0x7Fu8), (1, 0x6Fu8), (0, 0x2Fu8)] {
+                let (key, val) = comfort_wish("seat_heat_rear_left", true, &f, &goals).unwrap();
+                assert_eq!((key, val.clone()), ("rearLeftSeatHeating", json!(want_level)));
+                let wish = Map::from_iter([(key.to_string(), val)]);
+                goals.ask(Allowed::All, &[key], &wish, &f, now);
+                if want_level == 3 {
+                    let (sent, _) = goals.next(&f, now);
+                    assert_eq!(sent.len(), 2);
+                    assert!(sent.iter().all(climate_cmd::known));
+                    assert_eq!((sent[0][0], sent[0][1], sent[0][8]), (0x04, 0xA2, want_d5));
+                }
+            }
+            // Verify each individual target maps to its exact 0x4A2 d5 nibble (including off -> 0x2F).
+            for (want_level, want_d5) in [(3, 0x8Fu8), (2, 0x7Fu8), (1, 0x6Fu8)] {
+                goals.clear();
+                let wish = Map::from_iter([("rearLeftSeatHeating".to_string(), json!(want_level))]);
+                goals.ask(Allowed::All, &["rearLeftSeatHeating"], &wish, &f, now);
+                let (sent, _) = goals.next(&f, now);
+                assert_eq!((sent[0][0], sent[0][1], sent[0][8]), (0x04, 0xA2, want_d5));
+                assert_eq!(sent[1][8], 0xFF);
+            }
+            let mut f_on = f.clone();
+            f_on.take(0x438, &[0x42, 0, 0, 0, 0, 0, 0, 0]);
+            goals.clear();
+            let wish_off = Map::from_iter([("rearLeftSeatHeating".to_string(), json!(0))]);
+            goals.ask(Allowed::All, &["rearLeftSeatHeating"], &wish_off, &f_on, now);
+            let (sent_off, _) = goals.next(&f_on, now);
+            assert_eq!((sent_off[0][0], sent_off[0][1], sent_off[0][8]), (0x04, 0xA2, 0x2Fu8));
+            assert_eq!(sent_off[1][8], 0xFF);
+            // 2-step rear right (opt 1): cycles 0 -> 2 -> 1 -> 0
+            goals.clear();
+            for want_level in [2, 1, 0] {
+                let (key, val) = comfort_wish("seat_heat_rear_right", true, &f, &goals).unwrap();
+                assert_eq!((key, val.clone()), ("rearRightSeatHeating", json!(want_level)));
+                let wish = Map::from_iter([(key.to_string(), val)]);
+                goals.ask(Allowed::All, &[key], &wish, &f, now);
+            }
+            assert!(comfort_wish("seat_vent_rear_left", true, &f, &goals).is_none());
+
+            climate_can::set_seats(prev_front);
+            climate_can::set_rear_seats(prev_rear);
+        });
     }
 }
