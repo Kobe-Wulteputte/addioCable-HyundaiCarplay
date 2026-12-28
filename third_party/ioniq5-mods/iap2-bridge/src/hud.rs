@@ -13,7 +13,8 @@
 //!                    03 guidance ended
 //!   0x63E distances  `<t1<<4|u1> <u2<<4|t2> <d1 LE> <d2 LE> <d3 LE>` (this turn, next turn;
 //!                    u=0 m, 1 km, 2 mi, 4 yd, F none; t = tenths). 0x641 only on guidance end.
-//!   0x640 approach   `<metres to the turn LE> 00 00 ff ff ff <bar %>` (bar 90..10 over 400 m)
+//!   0x640 approach   `<metres to the lanes LE> 00 00 ff ff ff <bar %>` (bar 90..10 over 400 m), no lanes:
+//!                    `ff ff ff 00 ff ff ff <bar %>`
 //!   0x4E8 destination `<tenths<<4 | unit> <ETA h> <ETA m> <arrow> <distance LE> 60 00`
 //!   text, via the micom's own ISO-TP (`AA 04 03 <n> <id> <len> <msg> 00 <xor>`), on 0x6E7:
 //!     F4 00 <destination>, F0 <street> 00 00, F2 <count> <3 HUD codes> <street> 00 00 00
@@ -2504,12 +2505,18 @@ impl Hud {
                 // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
-                // the built-in nav sends no metres in 0x640 for a roundabout: `ff ff ff 00 ff ff ff <bar>`
+                // 0x640 has no kilometres, so lanes only within 1 km
+                if r.lanes_shown && !arrived && dist_known && dist < 1000 {
+                    f.lanes = r.lane_index.and_then(|i| r.lanes.get(&i)).map(lanes_msg);
+                }
+                // The metres in 0x640 are the distance to the lanes: the cluster keeps drawing the last lanes for
+                // as long as they are there. Without lanes, and for a roundabout, the built-in nav sends
+                // `ff ff ff 00 ff ff ff <bar>`.
                 if !dist_known {
                     f.can.push((0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
                 } else {
                     let d_q = le(quantize_small(dist).min(990));
-                    f.can.push((0x640, if is_roundabout_code(lk.code) {
+                    f.can.push((0x640, if f.lanes.is_none() || is_roundabout_code(lk.code) {
                         [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar(dist, near)]
                     } else {
                         [d_q[0], d_q[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
@@ -2534,9 +2541,6 @@ impl Hud {
                     );
                 }
                 f.list = Some(text_list(&codes, &street));
-                if r.lanes_shown && !arrived {
-                    f.lanes = r.lane_index.and_then(|i| r.lanes.get(&i)).map(lanes_msg);
-                }
             }
             Profile::Classic2D => {
                 // OEM 2D AppNavi (`sendClusterTurnData_Linux`, HU_CLU_PE_02 0x115):
@@ -3587,7 +3591,7 @@ mod tests {
         // far: the HUD code (43 right) in d0, 600 m; 300 m on to the next turn
         assert_eq!(f.can[0], (0x4CC, [0x43, 0, 0, 0xFF, 0x58, 0x02, 0xF0, 0]));
         assert_eq!(f.can[1], (0x63E, [0, 0, 0x58, 0x02, 0x2C, 0x01, 0x78, 0x00]));
-        assert_eq!(f.can[2], (0x640, [0x58, 0x02, 0, 0, 0xFF, 0xFF, 0xFF, 0]));
+        assert_eq!(f.can[2], (0x640, [0xFF, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0]), "no lanes: no metres");
         // 1.0 km to go, ETA 18:15 (17:12 UTC + 3 min, UTC+1)
         assert_eq!(f.can[3], (0x4E8, [0x01, 18, 15, 0xFF, 1, 0, 0x60, 0]));
         assert_eq!(f.street, Some(text_street("Testvej")));
@@ -3598,11 +3602,18 @@ mod tests {
         h.on_frame(&upd(250, 670, true));
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x4CC, [0x0D, 0, 0, 0x0C, 0xFA, 0, 0, 0]), "near: turn, arrow right, 250 m");
-        assert_eq!(f.can[2].1[7], 70, "approach bar");
+        assert_eq!(f.can[2], (0x640, [0xFA, 0, 0, 0, 0xFF, 0xFF, 0xFF, 70]), "250 m to the lanes, approach bar");
         assert_eq!(f.can[3], (0x4E8, [0x00, 18, 15, 0x0C, 0x9E, 0x02, 0x60, 0]), "670 m in metres, arrow");
         let l = f.lanes.expect("lanes");
         assert_eq!(&l[..7], &[0xF1, 4, 0, 0x03, 0x03, 0x05, 0x01], "lanes 3 and 4 to take");
         assert_eq!(&l[19..31], &[0x07, 0, 0, 0x01, 0, 0, 0x10, 0x12, 0, 0x03, 0, 0]);
+
+        // The next turn has no lanes, or they are too far away for 0x640 (cluster showed old lanes, 2026-12-28)
+        for (to, shown) in [(240, false), (8_300, true)] {
+            h.on_frame(&upd(to, 11_300, shown));
+            let f = h.frames().unwrap();
+            assert_eq!((f.can[2].1[..4].to_vec(), f.lanes), (vec![0xFF, 0xFF, 0xFF, 0], None), "{to} m");
+        }
     }
 
     #[test]
