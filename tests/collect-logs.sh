@@ -39,7 +39,7 @@ done
 grep -q '^shim <PSK' "$c/cpaac-run.log" || fail "cpaac-run.log"
 ! grep -rq "$PSK" "$tmp/usb" || fail "secret in the output"
 [ "$(wc -l < "$tmp/dlt.calls")" -eq 1 ] || fail "DLT decoded $(wc -l < "$tmp/dlt.calls") times"
-grep -q 'CarPlay up' "$c/dlt-projection-bt-wifi.txt" && grep -q 'MMUS' "$c/dlt-cluster-tbt-can.txt" || fail "DLT extracts"
+grep -q 'CarPlay up' "$c/dlt-projection-bt-wifi.log" && grep -q 'MMUS' "$c/dlt-cluster-tbt-can.log" || fail "DLT extracts"
 grep -q '^addioCable: v1.2.3-4-gabc1234$' "$tmp/usb/LOGS-READY.txt" || fail "LOGS-READY.txt"
 grep -q '^version: v1.2.3-4-gabc1234$' "$tmp/usb/addioCable-bugreport.txt" || fail "no version in the report"
 [ "$(grep -n '^== Start times' "$tmp/usb/addioCable-bugreport.txt" | cut -d: -f1)" -lt 20 ] || fail "no start times near the top of the report"

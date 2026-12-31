@@ -39,6 +39,11 @@ use crate::log;
 
 const NEAR_M: u32 = 400; // the built-in nav switches from the far form to the turn arrow here
 const NEAR_EXIT_M: u32 = 450; // hysteresis: return to far form only past 450 m
+const LANES_M: u32 = 1000; // 0x640 has no kilometres, so lanes only within 1 km
+const LANES_EXIT_M: u32 = 1050; // hysteresis: lanes on the cluster go only past this
+/// 0x640 without metres. The cluster keeps drawing the last lanes for as long as the metres are there, so this
+/// goes with every empty lane message.
+const NO_LANES: (u16, [u8; 8]) = (0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]);
 const HUD_QUEUE_CAP: usize = 32;
 const REFRESH: Duration = Duration::from_secs(1);
 /// 0x4CC/0x4E8 again this often: while CarPlay navigates, the head unit's own nav still sends
@@ -102,19 +107,24 @@ where
     I: IntoIterator<Item = Vec<String>>,
 {
     match setting.trim().to_ascii_lowercase().as_str() {
-        "2d" | "classic" | "inster" | "casper" | "pe02" | "i30" | "elantra" | "avante" | "cn7" => {
+        "2d" | "classic" | "inster" | "casper" | "pe02" | "i30" | "elantra" | "avante" | "cn7"
+        | "kona" | "os_e" => {
             return (Profile::Classic2D, "config");
         }
-        "3gen" | "gen3" | "3d" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" | "ev9" | "gv60" => {
+        "3gen" | "gen3" | "3d" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" | "ev9"
+        | "ev3" | "ev5" | "gv60" | "gv70" | "gv80" | "g80" | "genesis" | "tucson" | "nx4"
+        | "sportage" | "nq5" | "sorento" | "mq4" | "santa" | "santafe" | "palisade" | "niro"
+        | "sg2" => {
             return (Profile::Gen3, "config");
         }
         _ => {}
     }
 
-    // 2) Live CANService cmdline (`args[2]` = `ecCanDBGeneration`: 0/1 = 2D, 2/3 = 3Gen).
-    // 3) Live HMI cmdline flags: check explicit 2D `-vv:`/`-pvv:` BEFORE `-dt:`, and NEVER match
-    //    `-pvv:0x1D` (Kia EV6 is `-vv:29 -dt:4 -et:8 -pvv:0x1D` -> Gen3).
-    let mut flag_explicit_2d: Option<&'static str> = None;
+    // 2) Live CANService cmdline (`args[2]` = `ecCanDBGeneration`: 0/1 = 2D, 2/3/4 = 3Gen).
+    // 3) Live HMI cmdline flags: check explicit 2D and 3Gen `-vv:`/`-pvv:` BEFORE `-dt:`, because
+    //    `-dt:3` is display size (10.25" LCD) and Tucson NX4 (`-vv:75 -pvv:0x22 -dt:3`) runs a
+    //    3Gen cluster (`CANService 1 2 0 0`). NEVER match `-pvv:0x1D` as 2D (EV6 is Gen3).
+    let mut flag_explicit: Option<(Profile, &'static str)> = None;
     let mut flag_dt: Option<(Profile, &'static str)> = None;
     for args in cmdlines {
         let Some(exe) = args.first() else { continue };
@@ -124,7 +134,7 @@ where
         {
             match args[2].as_str() {
                 "0" | "1" => return (Profile::Classic2D, "auto: CANService 2D"),
-                "2" | "3" => return (Profile::Gen3, "auto: CANService 3Gen"),
+                "2" | "3" | "4" => return (Profile::Gen3, "auto: CANService 3Gen"),
                 _ => {}
             }
         }
@@ -136,7 +146,7 @@ where
             || exe.ends_with("/AppVH")
         {
             if args.iter().any(|a| a == "-vv:85" || a.eq_ignore_ascii_case("-pvv:0x55")) {
-                flag_explicit_2d = Some("auto: -vv:85");
+                flag_explicit = Some((Profile::Classic2D, "auto: -vv:85"));
             } else if args.iter().any(|a| {
                 a == "-vv:74"
                     || a == "-vv:92"
@@ -144,7 +154,33 @@ where
                     || a.eq_ignore_ascii_case("-pvv:0x3d")
                     || a.eq_ignore_ascii_case("-pvv:0x3f")
             }) {
-                flag_explicit_2d = Some("auto: -pvv:0x12");
+                flag_explicit = Some((Profile::Classic2D, "auto: -pvv:0x12"));
+            } else if args.iter().any(|a| {
+                a == "-vv:36"
+                    || a.eq_ignore_ascii_case("-pvv:0x0d")
+                    || a.eq_ignore_ascii_case("-pvv:0x24")
+            }) {
+                flag_explicit = Some((Profile::Classic2D, "auto: -vv:36"));
+            } else if args.iter().any(|a| {
+                a == "-vv:34" || a == "-vv:75" || a.eq_ignore_ascii_case("-pvv:0x22")
+            }) {
+                flag_explicit = Some((Profile::Gen3, "auto: -pvv:0x22"));
+            } else if args.iter().any(|a| {
+                a == "-vv:26" || a == "-vv:77" || a.eq_ignore_ascii_case("-pvv:0x1a")
+            }) {
+                flag_explicit = Some((Profile::Gen3, "auto: -pvv:0x1a"));
+            } else if args.iter().any(|a| {
+                a == "-vv:29" || a.eq_ignore_ascii_case("-pvv:0x1d")
+            }) {
+                flag_explicit = Some((Profile::Gen3, "auto: -pvv:0x1d"));
+            } else if args.iter().any(|a| {
+                a == "-vv:38"
+                    || a == "-vv:70"
+                    || a.eq_ignore_ascii_case("-pvv:0x26")
+                    || a.eq_ignore_ascii_case("-pvv:0x37")
+                    || a.eq_ignore_ascii_case("-pvv:0x46")
+            }) {
+                flag_explicit = Some((Profile::Gen3, "auto: -vv:egmp"));
             } else if flag_dt.is_none() {
                 if args.iter().any(|a| a == "-dt:3") {
                     flag_dt = Some((Profile::Classic2D, "auto: -dt:3"));
@@ -154,8 +190,8 @@ where
             }
         }
     }
-    if let Some(why) = flag_explicit_2d {
-        return (Profile::Classic2D, why);
+    if let Some(res) = flag_explicit {
+        return res;
     }
     if let Some(res) = flag_dt {
         return res;
@@ -168,13 +204,31 @@ where
         || name_lc.contains("i30")
         || name_lc.contains("elantra")
         || name_lc.contains("avante")
+        || name_lc.contains("kona")
     {
         return (Profile::Classic2D, "auto: VBTConfig name");
     }
     if name_lc.contains("ioniq")
         || name_lc.contains("ev6")
         || name_lc.contains("ev9")
+        || name_lc.contains("ev3")
+        || name_lc.contains("ev5")
         || name_lc.contains("gv60")
+        || name_lc.contains("gv70")
+        || name_lc.contains("gv80")
+        || name_lc.contains("g80")
+        || name_lc.contains("genesis")
+        || name_lc.contains("tucson")
+        || name_lc.contains("nx4")
+        || name_lc.contains("sportage")
+        || name_lc.contains("nq5")
+        || name_lc.contains("sorento")
+        || name_lc.contains("mq4")
+        || name_lc.contains("santa")
+        || name_lc.contains("santafe")
+        || name_lc.contains("palisade")
+        || name_lc.contains("niro")
+        || name_lc.contains("sg2")
     {
         return (Profile::Gen3, "auto: VBTConfig name");
     }
@@ -433,12 +487,15 @@ pub fn look_for_profile_with_side(
         // 2D AppNavi has only 0x48 for far U-turn (0x49 is 3D-High only); near is 0x1F + 0x0C/0x24.
         Profile::Classic2D => Look { code: 0x48, arrow: if left_hand { 0x0C } else { 0x24 }, mode: 0x1F },
     };
+    // Use universal 3Gen slight-right (`0x42`) / slight-left (`0x47`) far-icon codes instead of
+    // directionless `0xA4` (IONIQ 6 capture), which MY21/22 IONIQ 5 AR-HUD does not recognize and
+    // blanks out along with the km distance from ~10 km down to 400 m (#219).
     let off_ramp_right = match profile {
-        Profile::Gen3 | Profile::Unknown => l(0xA4, 0x06),
+        Profile::Gen3 | Profile::Unknown => l(0x42, 0x06),
         Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
     };
     let off_ramp_left = match profile {
-        Profile::Gen3 | Profile::Unknown => l(0xA4, 0x2A),
+        Profile::Gen3 | Profile::Unknown => l(0x47, 0x2A),
         Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
     };
     let highway_right = match profile {
@@ -876,6 +933,7 @@ struct Route {
     lane_index: Option<u16>,
     lanes_shown: bool,
     near: bool,
+    last_valid_primary: Option<u16>,
     maneuvers: BTreeMap<u16, RouteGuidanceManeuverUpdate>,
     lanes: BTreeMap<u16, LaneGuidanceInformation>,
 }
@@ -929,8 +987,10 @@ impl Route {
     ///     junction completes, so `list_after_idx == b` (`active.last()`).
     fn primary_and_list_base(&self, arrived: bool) -> (Option<u16>, Option<u16>) {
         let active = self.active_current();
-        if let Some(&first) = active.first() {
-            let list_base = match active.last().copied() {
+        if let Some(pos) = active.iter().position(|idx| self.maneuvers.contains_key(idx)) {
+            let first = active[pos];
+            let rest = &active[pos..];
+            let list_base = match rest.last().copied() {
                 Some(last)
                     if last > first
                         && !self.is_google_maps()
@@ -945,6 +1005,9 @@ impl Route {
                 _ => first,
             };
             return (Some(first), Some(list_base));
+        }
+        if let Some(prev) = self.last_valid_primary.filter(|idx| self.maneuvers.contains_key(idx)) {
+            return (Some(prev), Some(prev));
         }
         if !arrived && self.dist_to_maneuver.is_some() {
             let fallback = self
@@ -974,6 +1037,8 @@ pub struct Hud {
     out_drops: u64,
     pub profile: Profile,
     profile_auto_fallback: bool,
+    canservice_confirmed: bool,
+    profile_redetect_at: Option<Instant>,
     car_name: String,
     route: Route,
     tz_min: i32,
@@ -987,14 +1052,17 @@ pub struct Hud {
     arrived_at: Option<Instant>,
     arrived_latched: bool,
     sent: Frames,
+    /// the idle batch met a full queue: Some(the lanes too). Sent by `tick`, or in front of new guidance
+    idle_pending: Option<bool>,
     active: bool,
+    cp_session_alive: bool,
     aa_guiding: bool,
     aa_rich_nav: bool,
     last_refresh: Instant,
     last_fast: Instant,
     last_note: String,
-    /// the clock for ETA (UTC seconds), replaceable in tests
-    pub now_utc: fn() -> u64,
+    /// the clock for ETA (UTC milliseconds), replaceable in tests
+    pub now_utc_ms: fn() -> u64,
     /// the flag file for libhudshim.so ("" = none)
     pub own: String,
     owned_at: Option<Instant>,
@@ -1198,8 +1266,8 @@ fn lenient_decode_5204(frame: &[u8]) -> Option<LaneGuidanceInformation> {
     Some(m)
 }
 
-fn system_utc() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+fn system_utc_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Hud {
@@ -1213,6 +1281,7 @@ impl Hud {
         let (profile, why) = detect_profile(profile_setting, car_name);
         let mut h = Self::new_with_profile(tty, profile, why);
         h.profile_auto_fallback = matches!(profile, Profile::Unknown);
+        h.canservice_confirmed = why == "config" || why.starts_with("auto: CANService");
         h.car_name = car_name.to_string();
         h
     }
@@ -1235,6 +1304,8 @@ impl Hud {
             out_drops: 0,
             profile,
             profile_auto_fallback: false,
+            canservice_confirmed: true,
+            profile_redetect_at: None,
             car_name: String::new(),
             route: Route::default(),
             tz_min: 0,
@@ -1248,13 +1319,15 @@ impl Hud {
             arrived_at: None,
             arrived_latched: false,
             sent: Frames::default(),
+            idle_pending: None,
             active: false,
+            cp_session_alive: false,
             aa_guiding: false,
             aa_rich_nav: false,
             last_refresh: Instant::now(),
             last_fast: Instant::now(),
             last_note: String::new(),
-            now_utc: system_utc,
+            now_utc_ms: system_utc_ms,
             own: String::new(),
             owned_at: None,
             onboard_tbt_paths: vec![
@@ -1271,18 +1344,38 @@ impl Hud {
         }
     }
 
-    fn redetect_profile(&mut self) {
-        if !self.profile_auto_fallback {
+    fn redetect_profile_with<I>(&mut self, cmdlines: I)
+    where
+        I: IntoIterator<Item = Vec<String>>,
+    {
+        if self.canservice_confirmed {
             return;
         }
-        let (p, why) = detect_profile("auto", &self.car_name);
-        if p != Profile::Unknown {
+        let (p, why) = detect_profile_from_cmdlines("auto", &self.car_name, cmdlines);
+        if why.starts_with("auto: CANService") {
+            self.canservice_confirmed = true;
             self.profile_auto_fallback = false;
             if p != self.profile {
                 self.profile = p;
-                log!("hud: late profile switch -> {} [{}]", p.name(), why);
+                self.sent = Frames::default();
+                log!("hud: CANService confirmed profile -> {} [{}]", p.name(), why);
             }
+        } else if self.profile == Profile::Unknown && p != Profile::Unknown {
+            self.profile = p;
+            self.profile_auto_fallback = false;
+            log!("hud: late profile switch -> {} [{}]", p.name(), why);
         }
+    }
+
+    fn redetect_profile(&mut self) {
+        if self.canservice_confirmed {
+            return;
+        }
+        if self.profile_redetect_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.profile_redetect_at = Some(Instant::now());
+        self.redetect_profile_with(read_proc_cmdlines());
     }
 
     /// Every iAP2 message from the phone (Bluetooth link or the CarPlay session's tunnel).
@@ -1358,9 +1451,13 @@ impl Hud {
                     // New maneuver table arriving during an in-place reroute (`state == 5` without an
                     // intervening `state == 0`/`3`): drop stale tail indices from the previous route.
                     self.route.maneuvers.clear();
+                    self.route.last_valid_primary = None;
                 }
                 self.route.maneuvers.insert(i, m);
                 let (cur, list_base) = self.route.primary_and_list_base(self.route.state == Some(2));
+                if cur.is_some() {
+                    self.route.last_valid_primary = cur;
+                }
                 while self.route.maneuvers.len() > MAX_MANEUVERS {
                     let evict_first = self.route.maneuvers.keys().next().copied()
                         .is_some_and(|first| cur.is_some_and(|c| first < c));
@@ -1454,6 +1551,7 @@ impl Hud {
             r.maneuvers.clear();
             r.lanes.clear();
             r.current.clear();
+            r.last_valid_primary = None;
             r.dist_to_maneuver = None;
             r.near = false;
         }
@@ -1485,6 +1583,9 @@ impl Hud {
             .or(r.dist_to_maneuver_units);
         }
         let next_primary = r.primary_and_list_base(r.state == Some(2)).0;
+        if next_primary.is_some() {
+            r.last_valid_primary = next_primary;
+        }
         if prev_primary != next_primary {
             r.near = false;
         }
@@ -1559,6 +1660,7 @@ impl Hud {
                 // AppNavi's active cluster arrows are never overwritten; switching back to phone
                 // TBT later will re-emit a complete frame set cleanly.
                 self.active = false;
+                self.idle_pending = None;
                 self.sent = Frames::default();
                 self.last_note.clear();
             } else {
@@ -1571,10 +1673,24 @@ impl Hud {
     /// Every 200 ms: re-send 0x4CC/0x4E8 (the head unit's own idle frames must not win), the other
     /// CAN frames once a second, and end a route the phone stopped talking about.
     pub fn tick(&mut self) {
+        self.tick_with_session(false);
+    }
+
+    /// Like `tick()`, but when `carplay_session_alive` is true and CarPlay guidance is active
+    /// (`state == 1`), keep the active route on screen across long silent highway stretches;
+    /// CarPlay clears immediately on `state != 1` or tunnel/session disconnect.
+    pub fn tick_with_session(&mut self, carplay_session_alive: bool) {
+        self.cp_session_alive = carplay_session_alive;
+        self.redetect_profile();
         let was_onboard = self.onboard_tbt;
         let onboard = self.refresh_onboard_tbt();
+        if let (Some(lanes), false) = (self.idle_pending, self.active) {
+            self.send_idle(lanes);
+        }
         let stale_limit = if self.aa_guiding { AA_STALE } else { STALE };
-        if self.last_rx.is_some_and(|t| t.elapsed() > stale_limit) {
+        let keep_cp_alive =
+            carplay_session_alive && self.active && !self.aa_guiding && self.route.state == Some(1);
+        if !keep_cp_alive && self.last_rx.is_some_and(|t| t.elapsed() > stale_limit) {
             if self.aa_guiding {
                 self.end("no guidance from the phone");
             } else if self.active {
@@ -1747,7 +1863,6 @@ impl Hud {
             self.route = Route::default();
             self.aa_guiding = true;
         }
-        self.aa_rich_nav = true;
 
         if let Some(dest) = notif.destinations.last().filter(|s| !s.is_empty()) {
             self.route.dest = Some(dest.clone());
@@ -1774,49 +1889,55 @@ impl Hud {
 
         let prev_m0 = self.route.maneuvers.get(&0).cloned();
         let prev_dest = self.route.dest.clone();
-        self.route.maneuvers.clear();
-        let mut step_indices = Vec::new();
-        for (idx, step) in notif.steps.iter().take(4).enumerate() {
-            let (mtype, driving_side, exit_angle) = map_aa_rich_maneuver(
-                step.maneuver_type,
-                step.roundabout_exit_number,
-                step.roundabout_turn_angle,
-            );
-            let road_opt = step
-                .road_name
-                .as_ref()
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .or_else(|| step.instruction.as_ref().filter(|s| !s.is_empty()).cloned());
-            let i16_idx = idx as u16;
-            self.route.maneuvers.insert(
-                i16_idx,
-                RouteGuidanceManeuverUpdate {
-                    display_component_id: Some(0),
-                    index: Some(i16_idx),
-                    description: None,
-                    maneuver_type: Some(mtype),
-                    after_maneuver_road_name: road_opt,
-                    distance_between: None,
-                    distance_between_display: None,
-                    distance_between_units: None,
-                    driving_side,
-                    junction_type: exit_angle.map(|_| 1),
-                    junction_element_angles: Vec::new(),
-                    exit_angle,
-                    linked_lane_guidance: if idx == 0 && !step.lanes.is_empty() {
-                        Some(0)
-                    } else {
-                        None
+        if !notif.steps.is_empty() {
+            self.route.maneuvers.clear();
+            let mut step_indices = Vec::new();
+            for (idx, step) in notif.steps.iter().take(4).enumerate() {
+                let (mtype, driving_side, exit_angle) = map_aa_rich_maneuver(
+                    step.maneuver_type,
+                    step.roundabout_exit_number,
+                    step.roundabout_turn_angle,
+                );
+                let road_opt = step
+                    .road_name
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| step.instruction.as_ref().filter(|s| !s.is_empty()).cloned());
+                let i16_idx = idx as u16;
+                self.route.maneuvers.insert(
+                    i16_idx,
+                    RouteGuidanceManeuverUpdate {
+                        display_component_id: Some(0),
+                        index: Some(i16_idx),
+                        description: None,
+                        maneuver_type: Some(mtype),
+                        after_maneuver_road_name: road_opt,
+                        distance_between: None,
+                        distance_between_display: None,
+                        distance_between_units: None,
+                        driving_side,
+                        junction_type: exit_angle.map(|_| 1),
+                        junction_element_angles: Vec::new(),
+                        exit_angle,
+                        linked_lane_guidance: if idx == 0 && !step.lanes.is_empty() {
+                            Some(0)
+                        } else {
+                            None
+                        },
+                        exit_info: None,
                     },
-                    exit_info: None,
-                },
-            );
-            if idx == 0 {
-                step_indices.push(0);
+                );
+                if idx == 0 {
+                    step_indices.push(0);
+                }
             }
+            self.route.current = step_indices;
+            self.route.last_valid_primary = Some(0);
         }
-        self.route.current = step_indices;
+        if !self.route.maneuvers.is_empty() {
+            self.aa_rich_nav = true;
+        }
 
         // Lane guidance from steps[0].lanes -> Gen3 0x680 / 0x681 F1 lane arrows
         if let Some(first_step) = notif.steps.first().filter(|s| !s.lanes.is_empty()) {
@@ -1929,7 +2050,9 @@ impl Hud {
             self.route = Route::default();
             self.aa_guiding = true;
         }
-        self.aa_rich_nav = true;
+        if !self.route.maneuvers.is_empty() {
+            self.aa_rich_nav = true;
+        }
 
         if let Some(road) = ev.current_road.filter(|s| !s.is_empty()) {
             self.route.road = Some(road);
@@ -2212,9 +2335,9 @@ impl Hud {
                     .is_some_and(|t| now.saturating_duration_since(t) <= AA_STALE)
         } else {
             self.route.state == Some(1)
-                && self
-                    .last_rx
-                    .is_some_and(|t| now.saturating_duration_since(t) <= STALE)
+                && self.last_rx.is_some_and(|t| {
+                    self.cp_session_alive || now.saturating_duration_since(t) <= STALE
+                })
         }
     }
 
@@ -2230,11 +2353,15 @@ impl Hud {
         self.explicitly_canceled
     }
 
-    fn eta_elapsed_secs(&self, now: Instant) -> u64 {
+    fn eta_elapsed(&self, now: Instant) -> Duration {
         self.eta_updated_at
             .or(self.last_rx)
-            .map(|t| now.saturating_duration_since(t).as_secs())
-            .unwrap_or(0)
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or_default()
+    }
+
+    fn eta_elapsed_secs(&self, now: Instant) -> u64 {
+        self.eta_elapsed(now).as_secs()
     }
 
     /// The next stop of the active route (Android Auto Google Maps or CarPlay Apple Maps EV Routing),
@@ -2316,8 +2443,22 @@ impl Hud {
         self.active = false;
         log!("hud: guidance blanked ({why}) - cluster/HUD back to no guidance");
         self.disown();
-        let out: Vec<Out> = match self.profile {
-            Profile::Unknown => return,
+        let lanes = self.sent.lanes.is_some();
+        self.sent = Frames::default();
+        self.last_note.clear();
+        self.send_idle(lanes);
+    }
+
+    /// The idle batch. A full queue keeps it pending for `tick`: the cluster must not go on showing the last arrow.
+    fn send_idle(&mut self, lanes: bool) {
+        let out = self.idle_frames(lanes);
+        self.idle_pending = (!self.send(out)).then_some(lanes);
+    }
+
+    /// The built-in nav's "no guidance" frames (`lanes`: the lane display too).
+    fn idle_frames(&self, lanes: bool) -> Vec<Out> {
+        match self.profile {
+            Profile::Unknown => Vec::new(),
             Profile::Gen3 => {
                 let mut v: Vec<Out> = [
                     (0x4CC, [0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]),
@@ -2333,7 +2474,7 @@ impl Hud {
                 v.push(tp(0x6E7, &BLANK_STREET));
                 v.push(tp(0x6E7, &BLANK_LIST));
                 v.push(tp(0x6E7, &BLANK_DEST));
-                if self.sent.lanes.is_some() {
+                if lanes {
                     let mut z = vec![0u8; 81];
                     z[0] = BLANK_LANES[0];
                     v.push(tp(0x680, &z));
@@ -2359,10 +2500,7 @@ impl Hud {
                 v.push(tp(0x49B, &BLANK_DEST_2D));
                 v
             }
-        };
-        self.sent = Frames::default();
-        self.last_note.clear();
-        let _ = self.send(out);
+        }
     }
 
     /// The CarPlay/Android Auto session or the phone went away.
@@ -2372,6 +2510,7 @@ impl Hud {
         self.explicitly_canceled = false;
         self.arrived_at = None;
         self.arrived_latched = false;
+        self.cp_session_alive = false;
         self.aa_guiding = false;
         self.aa_rich_nav = false;
         self.blank_display(why);
@@ -2395,6 +2534,7 @@ impl Hud {
                 Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [mode, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push(NO_LANES);
                     f.dest = r.dest.as_deref().map(text_destination);
                 }
                 Profile::Classic2D => {
@@ -2423,6 +2563,7 @@ impl Hud {
                 Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push(NO_LANES);
                     f.dest = r.dest.as_deref().map(text_destination);
                 }
                 Profile::Classic2D => {
@@ -2446,10 +2587,13 @@ impl Hud {
             } else {
                 self.car_tz_min.unwrap_or(self.tz_min)
             };
-            let now_i = (self.now_utc)().min(i64::MAX as u64) as i64;
-            let rem_i = s.min(i64::MAX as u64) as i64;
+            // As of when the phone said it, so the arrival time stands still while the phone is silent. In
+            // milliseconds: two clocks cut to seconds apart would make the minute go back and forth.
+            let elapsed = self.eta_elapsed(Instant::now()).as_millis() as u64;
+            let rem_ms = s.saturating_mul(1000).saturating_sub(elapsed);
+            let t = (self.now_utc_ms)().saturating_add(rem_ms) / 1000;
             let tz_i = i64::from(tz).saturating_mul(60);
-            let t = now_i.saturating_add(rem_i).saturating_add(tz_i).rem_euclid(86400);
+            let t = (t.min(i64::MAX as u64) as i64).saturating_add(tz_i).rem_euclid(86400);
             ((t / 3600) as u8, ((t % 3600) / 60) as u8)
         } else {
             (0xFF, 0xFF)
@@ -2505,8 +2649,8 @@ impl Hud {
                 // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
-                // 0x640 has no kilometres, so lanes only within 1 km
-                if r.lanes_shown && !arrived && dist_known && dist < 1000 {
+                let lanes_to = if self.sent.lanes.is_some() { LANES_EXIT_M } else { LANES_M };
+                if r.lanes_shown && !arrived && dist_known && dist < lanes_to {
                     f.lanes = r.lane_index.and_then(|i| r.lanes.get(&i)).map(lanes_msg);
                 }
                 // The metres in 0x640 are the distance to the lanes: the cluster keeps drawing the last lanes for
@@ -2571,17 +2715,20 @@ impl Hud {
                 }));
                 // 0x123 HU_CLU_PE_07 (BAR_NOLANE): bytes 0-2 & 4-6 = FF FF FF, byte 7 = bar %
                 f.can.push((0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar_pct]));
-                // 0x1E7 HU_CLU_PE_13: [unit<<4|tenth, HH, MM, 00, dist_hi, dist_lo, 09, 00] (BE)
-                if eh < 24 && em < 60 {
-                    f.can.push((0x1E7, if rem < 1000 {
-                        let x = be(quantize_small(rem).min(990));
-                        [0x00, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
-                    } else {
-                        let x = be((rem / 1000).min(9999));
-                        let tenth = ((rem % 1000) / 100) as u8;
-                        [0x10 | tenth, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
-                    }));
-                }
+                // 0x1E7 HU_CLU_PE_13: [unit<<4|tenth, HH, MM, 00, dist_hi, dist_lo, 09, 00] (BE).
+                // Always emit so FAST_IDS_2D stays complete even when ETA is absent (0xFF sentinel).
+                let (eh_b, em_b) = if eh < 24 && em < 60 { (eh, em) } else { (0xFF, 0xFF) };
+                let f1e7 = if r.dist_remaining.is_none() {
+                    [0xFF, eh_b, em_b, 0x00, 0xFF, 0xFF, 0x09, 0x00]
+                } else if rem < 1000 {
+                    let x = be(quantize_small(rem).min(990));
+                    [0x00, eh_b, em_b, 0x00, x[0], x[1], 0x09, 0x00]
+                } else {
+                    let x = be((rem / 1000).min(9999));
+                    let tenth = ((rem % 1000) / 100) as u8;
+                    [0x10 | tenth, eh_b, em_b, 0x00, x[0], x[1], 0x09, 0x00]
+                };
+                f.can.push((0x1E7, f1e7));
                 // TBT list (AppNavi `sendClusterTBTListInfo_Linux`, as cohaolain/ndg sends it on the
                 // Inster). Above 400 m the cluster shows this list card instead of the junction
                 // arrow; without it, it shows its "loading" bars.
@@ -2707,8 +2854,13 @@ impl Hud {
             log!("hud: -> {note} ({} m)", self.route.dist_to_maneuver.unwrap_or(0));
             self.last_note = note;
         }
+        // what the last route left behind (lanes, a street) and this one may not overwrite
+        if let Some(lanes) = self.idle_pending {
+            out.splice(0..0, self.idle_frames(lanes));
+        }
         let sent_ok = out.is_empty() || self.send(out);
         if sent_ok {
+            self.idle_pending = None;
             self.sent = f;
         }
         if refresh == Refresh::All {
@@ -3565,7 +3717,7 @@ mod tests {
 
     fn hud() -> Hud {
         let mut h = Hud::new("");
-        h.now_utc = || 17 * 3600 + 12 * 60; // 17:12 UTC
+        h.now_utc_ms = || (17 * 3600 + 12 * 60) * 1000 + 500; // 17:12 UTC
         h
     }
 
@@ -3613,6 +3765,39 @@ mod tests {
             h.on_frame(&upd(to, 11_300, shown));
             let f = h.frames().unwrap();
             assert_eq!((f.can[2].1[..4].to_vec(), f.lanes), (vec![0xFF, 0xFF, 0xFF, 0], None), "{to} m");
+        }
+
+        // A missed turn while lanes are shown: calculating, rerouting, or no maneuver yet. No lanes, so no metres.
+        for state in [3, 5] {
+            h.on_frame(&upd(250, 670, true));
+            assert!(h.frames().unwrap().lanes.is_some());
+            h.route.state = Some(state);
+            let f = h.frames().unwrap();
+            assert!(f.lanes.is_none() && f.can.contains(&NO_LANES), "state {state}: {:02X?}", f.can);
+        }
+        h.on_frame(&upd(250, 670, true));
+        h.route.current.clear();
+        h.route.maneuvers.clear();
+        let f = h.frames().unwrap();
+        assert!(f.lanes.is_none() && f.can.contains(&NO_LANES), "no maneuver: {:02X?}", f.can);
+    }
+
+    #[test]
+    fn lanes_do_not_flicker_around_1_km() {
+        let mut h = hud();
+        for (_, f) in demo_route().into_iter().take(4) {
+            h.on_frame(&f);
+        }
+        for (to, lanes) in [(1_010, false), (990, true), (1_010, true), (1_049, true), (1_050, false), (1_010, false)] {
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.distance_to_maneuver = Some(to);
+            u.lane_guidance_shown = Some(true);
+            u.lane_guidance_index = Some(0);
+            h.on_frame(&u.encode());
+            let f = h.frames().unwrap();
+            let metres = if lanes { [0xDE, 0x03] } else { [0xFF, 0xFF] };
+            assert_eq!((f.lanes.is_some(), &f.can[2].1[..2]), (lanes, &metres[..]), "{to} m");
+            h.sent = f; // as render() keeps it once it is sent
         }
     }
 
@@ -3792,7 +3977,7 @@ mod tests {
 
         // Classic 2D near roundabout (103 m -> quantized 100 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
         let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h2.now_utc = || 12 * 3600;
+        h2.now_utc_ms = || 12 * 3600 * 1000 + 500;
         h2.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h2.on_frame(&upd_near(0, 103));
         let f2 = h2.frames().unwrap();
@@ -3810,7 +3995,7 @@ mod tests {
         assert_eq!(Profile::Gen3.blank_dest(), &[0xF4, 0x00, 0x00]);
 
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 12 * 3600; // 12:00 UTC
+        h.now_utc_ms = || 12 * 3600 * 1000 + 500; // 12:00 UTC
         h.on_frame(&RouteGuidanceManeuverUpdate {
             display_component_id: Some(0),
             index: Some(0),
@@ -3871,9 +4056,54 @@ mod tests {
     }
 
     #[test]
+    fn the_arrival_time_stands_still_while_the_phone_is_silent() {
+        for (profile, id) in [(Profile::Gen3, 0x4E8), (Profile::Classic2D, 0x1E7)] {
+            let mut h = Hud::new_with_profile("", profile, "test");
+            let arrival = |h: &Hud| {
+                let f = h.frames().unwrap();
+                let d = f.can.iter().find(|(i, _)| *i == id).unwrap().1;
+                (d[1], d[2])
+            };
+            for (_, f) in demo_route().into_iter().take(4) {
+                h.on_frame(&f);
+            }
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.time_remaining = Some(30 * 60);
+            h.now_utc_ms = || (17 * 3600 + 30) * 1000; // 17:00 UTC
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 30));
+
+            // three minutes later, not a word from the phone (a long straight road)
+            h.now_utc_ms = || (17 * 3600 + 3 * 60 + 30) * 1000;
+            h.eta_updated_at = Some(Instant::now() - Duration::from_secs(3 * 60));
+            assert_eq!(arrival(&h), (17, 30));
+
+            // an update without the time keeps it too
+            u.time_remaining = None;
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 30));
+
+            // a new time counts from now: 5 minutes lost in traffic
+            u.time_remaining = Some(32 * 60);
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 35));
+
+            // the two clocks do not change their second together: no going back and forth between two minutes
+            u.time_remaining = Some(30 * 60 + 29);
+            h.on_frame(&u.encode());
+            h.eta_updated_at = Some(Instant::now() - Duration::from_millis(60_100));
+            h.now_utc_ms = || (17 * 3600 + 90) * 1000 + 900;
+            assert_eq!(arrival(&h), (17, 30));
+            h.eta_updated_at = Some(Instant::now() - Duration::from_millis(60_300));
+            h.now_utc_ms = || (17 * 3600 + 91) * 1000 + 100;
+            assert_eq!(arrival(&h), (17, 30));
+        }
+    }
+
+    #[test]
     fn inster_2d_tbt_list_507_3ca_and_f2_names_match_appnavi() {
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 12 * 3600;
+        h.now_utc_ms = || 12 * 3600 * 1000 + 500;
         let man = |i: u16, kind: u8, angle: Option<i16>, between: Option<u32>, road: &str| {
             RouteGuidanceManeuverUpdate {
                 display_component_id: Some(0),
@@ -3980,7 +4210,7 @@ mod tests {
         // Replays Keevy's 2026-12-20 Inster drive (LHT, driving_side = Some(1)) plus >= 1 km,
         // highway fork/off-ramp, and LHT U-turn opcodes on Profile::Classic2D.
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 21 * 3600 + 18 * 60; // 21:18 UTC
+        h.now_utc_ms = || (21 * 3600 + 18 * 60) * 1000 + 500; // 21:18 UTC
         let man = |i: u16, kind: u8, side: u8, angle: Option<i16>, road: &str| {
             RouteGuidanceManeuverUpdate {
                 display_component_id: Some(0),
@@ -4132,7 +4362,7 @@ mod tests {
 
         for profile in [Profile::Gen3, Profile::Classic2D] {
             let mut h = Hud::new_with_profile("", profile, "test");
-            h.now_utc = || 12 * 3600;
+            h.now_utc_ms = || 12 * 3600 * 1000 + 500;
             h.on_frame(&man(0, 2)); // right turn: far code 0x43, near mode 0x0D
             h.on_frame(&man(1, 1)); // left turn: far code 0x46, near mode 0x0D
 
@@ -4165,6 +4395,43 @@ mod tests {
             h.on_frame(&upd(1, 425));
             assert!(!is_near(&h), "{profile:?}: new maneuver at 425 m starts far");
         }
+    }
+
+    #[test]
+    fn idle_frames_that_met_a_full_queue_are_sent_later() {
+        let idle = wire_can(0x4CC, &[0x08, 0, 0, 0, 0, 0, 0, 0]);
+        let ended_with_a_full_queue = || {
+            let mut h = hud();
+            let (tx, rx) = mpsc::sync_channel(HUD_QUEUE_CAP);
+            h.out = Some(tx);
+            for (_, f) in demo_route().into_iter().take(5) {
+                h.on_frame(&f);
+            }
+            assert!(h.active);
+            while h.send(vec![can(0x4CC, &[0xFF; 8])]) {}
+            h.end("test");
+            h.tick();
+            let sent: Vec<Vec<u8>> = rx.try_iter().flatten().map(|o| match o { Out::Can(w) | Out::Tp(_, w) => w }).collect();
+            assert!(!sent.contains(&idle), "the queue was full");
+            (h, rx)
+        };
+        let count = |rx: &mpsc::Receiver<Vec<Out>>| rx.try_iter().flatten().filter(|o| matches!(o, Out::Can(w) if *w == idle)).count();
+        let (mut h, rx) = ended_with_a_full_queue();
+        h.tick();
+        assert_eq!(count(&rx), 1, "sent when there is room again");
+        h.tick();
+        assert_eq!(count(&rx), 0, "and only once");
+        // a new route: once in front of it, never over it
+        let (mut h, rx) = ended_with_a_full_queue();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active);
+        let icons: Vec<Vec<u8>> = rx.try_iter().flatten().filter_map(|o| match o { Out::Can(w) if w[4..6] == idle[4..6] => Some(w), _ => None }).collect();
+        assert_eq!(icons.iter().filter(|w| **w == idle).count(), 1);
+        assert_ne!(icons.last(), Some(&idle));
+        h.tick();
+        assert_eq!(count(&rx), 0, "guidance has started again");
     }
 
     #[test]
@@ -4321,7 +4588,7 @@ mod tests {
                 "",
                 vec![cmd(&["/app/bin/ApplicationManager", "-vv:29", "-dt:4", "-et:8", "-pvv:0x1D"])],
             ),
-            (Profile::Gen3, "auto: -dt:4")
+            (Profile::Gen3, "auto: -pvv:0x1d")
         );
         // -dt:3 selects Classic2D when no explicit -vv/-pvv overrides it.
         assert_eq!(
@@ -4857,7 +5124,7 @@ mod tests {
 
         let mut h = Hud::new_for_car("", "auto", "Ioniq 5");
         h.car_tz_file.clear();
-        h.now_utc = || 15 * 3600 + 38 * 60; // 15:38 UTC (16:38 CET)
+        h.now_utc_ms = || (15 * 3600 + 38 * 60) * 1000 + 500; // 15:38 UTC (16:38 CET)
         h.on_aa_nav_packet("S\t1\n");
         h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&n6)));
         h.on_aa_nav_packet(&format!("N7\t{}\n", to_hex(&n7)));
@@ -5000,14 +5267,22 @@ mod tests {
             Look { code: 0xAD, arrow: 0x0C, mode: 0x19 }
         );
 
-        // 2. Gen3 near-mode arrow direction on generic `RampOff` (8):
+        // 2. Gen3 far code (`0x42`/`0x47` for MY21+ AR-HUD compatibility, #219) & near-mode arrow direction on generic `RampOff` (8):
         assert_eq!(
             look_for_profile(&mk_man(0, 8, Some(1), None, None, "N52"), Profile::Gen3),
-            Look { code: 0xA4, arrow: 0x2A, mode: 0x0D }
+            Look { code: 0x47, arrow: 0x2A, mode: 0x0D }
         );
         assert_eq!(
             look_for_profile(&mk_man(0, 8, Some(0), None, None, "A3"), Profile::Gen3),
-            Look { code: 0xA4, arrow: 0x06, mode: 0x0D }
+            Look { code: 0x42, arrow: 0x06, mode: 0x0D }
+        );
+        assert_eq!(
+            look_for_profile(&mk_man(0, 23, Some(0), None, None, "Ausfahrt 19"), Profile::Gen3),
+            Look { code: 0x42, arrow: 0x06, mode: 0x0D }
+        );
+        assert_eq!(
+            look_for_profile(&mk_man(0, 22, Some(0), None, None, "Left Exit"), Profile::Gen3),
+            Look { code: 0x47, arrow: 0x2A, mode: 0x0D }
         );
 
         // 3. Full Inster 2D route with primary `RampOff` (8, `driving_side = None` omitted!) + next
@@ -5098,7 +5373,7 @@ mod tests {
         // VEH-28: saturating arithmetic on u32::MAX / u64::MAX
         let _ = quantize_small(u32::MAX);
         h.out = None;
-        h.now_utc = || u64::MAX;
+        h.now_utc_ms = || u64::MAX;
         h.route.time_remaining = Some(u64::MAX);
         assert!(h.frames().is_some());
 
@@ -5720,5 +5995,230 @@ mod tests {
             later(&mut h);
             assert!(h.active && !h.arrived_latched, "{}: older messages", p.name());
         }
+    }
+
+    #[test]
+    fn ten_vehicle_matrix_and_late_canservice_upgrade() {
+        let cmd = |argv: &[&str]| -> Vec<String> { argv.iter().map(|s| (*s).to_string()).collect() };
+
+        // 1. IONIQ 6 (CE)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "IONIQ 6", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:3", "-vv:70", "-dt:4", "-et:8"]),
+                cmd(&["/navi/Bin/CANService", "1", "3", "0", "4"]),
+            ]).0,
+            Profile::Gen3
+        );
+        // 2. IONIQ 5 (NE)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "IONIQ 5", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:3", "-vv:38", "-dt:4", "-et:8"]),
+                cmd(&["/navi/Bin/CANService", "1", "2", "0", "4"]),
+            ]).0,
+            Profile::Gen3
+        );
+        // 3 & 4. Kia EV6 (CV, built-in Wi-Fi & Wi-Fi-less PCB 12) - -pvv:0x1D must never match 2D
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "EV6", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:1", "-gui:3", "-vv:29", "-pvv:0x1D", "-dt:4", "-et:8"]),
+                cmd(&["/navi/Bin/CANService", "1", "3", "0", "4"]),
+            ]).0,
+            Profile::Gen3
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "EV6", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:1", "-gui:3", "-vv:29", "-pvv:0x1D", "-dt:4", "-et:8"]),
+            ]).0,
+            Profile::Gen3
+        );
+        // 5. Hyundai Inster (AX_E)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Inster", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:3", "-vv:85", "-pvv:0x55", "-dt:3", "-et:8"]),
+                cmd(&["/navi/Bin/CANService", "1", "1", "0", "4"]),
+            ]).0,
+            Profile::Classic2D
+        );
+        // 6. Hyundai Kona Electric 2022-2023 (OS_E_PE)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Kona", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:3", "-vv:36", "-dt:3", "-et:8"]),
+                cmd(&["/navi/Bin/CANService", "1", "1", "0", "4"]),
+            ]).0,
+            Profile::Classic2D
+        );
+        // 7. Hyundai Tucson 2023 (NX4: -vv:75 -pvv:0x22 -dt:3 -> Gen3 BEFORE and AFTER CANService 1 2 0 0)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Tucson", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:1", "-vv:75", "-pvv:0x22", "-dt:3", "-et:0"]),
+            ]).0,
+            Profile::Gen3
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Tucson", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:1", "-vv:75", "-pvv:0x22", "-dt:3", "-et:0"]),
+                cmd(&["/navi/Bin/CANService", "1", "2", "0", "0"]),
+            ]).0,
+            Profile::Gen3
+        );
+        // 8. Hyundai Elantra / i30 Sedan (CN7_PE)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Elantra", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:1", "-vv:74", "-pvv:0x12", "-dt:3", "-et:0"]),
+                cmd(&["/navi/Bin/CANService", "1", "1", "0", "0"]),
+            ]).0,
+            Profile::Classic2D
+        );
+        // 9. Kia Sportage (NQ5)
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Sportage", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:1", "-gui:1", "-vv:77", "-pvv:0x1A", "-dt:4", "-et:24"]),
+                cmd(&["/navi/Bin/CANService", "1", "2", "0", "0"]),
+            ]).0,
+            Profile::Gen3
+        );
+        // 10. Genesis (GV60/GV70/G80) + CANService args[2]="4"
+        assert_eq!(
+            detect_profile_from_cmdlines("auto", "Genesis GV70", vec![
+                cmd(&["/app/bin/AppHomeScreen", "-by:2", "-gui:2", "-dt:4", "-et:0"]),
+                cmd(&["/navi/Bin/CANService", "1", "4", "0", "4"]),
+            ]).0,
+            Profile::Gen3
+        );
+
+        // Generic -dt:3 car booted before CANService spawns must upgrade once CANService 1 2 0 0 appears
+        let mut h = Hud::new_with_profile("", Profile::Classic2D, "auto: -dt:3");
+        h.canservice_confirmed = false;
+        h.profile_auto_fallback = true;
+        h.redetect_profile_with(vec![
+            cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:1", "-dt:3", "-et:0"]),
+        ]);
+        assert_eq!(h.profile, Profile::Classic2D);
+        assert!(!h.canservice_confirmed, "must stay unconfirmed until CANService spawns");
+        h.redetect_profile_with(vec![
+            cmd(&["/app/bin/AppHomeScreen", "-by:0", "-gui:1", "-dt:3", "-et:0"]),
+            cmd(&["/navi/Bin/CANService", "1", "2", "0", "0"]),
+        ]);
+        assert_eq!(h.profile, Profile::Gen3, "CANService 1 2 0 0 must override -dt:3 to Gen3");
+        assert!(h.canservice_confirmed);
+        assert!(!h.profile_auto_fallback);
+    }
+
+    #[test]
+    fn aa_distance_before_notification_does_not_latch_rich_nav_and_abrp_unknown_maneuver_renders() {
+        let mut h = Hud::new_with_profile("", Profile::Gen3, "test");
+        h.onboard_tbt_paths.clear();
+        h.on_aa_status(1);
+
+        // 0x8007 arrives while maneuvers is still empty (e.g. 0x8006 absent or delayed)
+        // Build minimal 0x8007: field 1 { field 1 { field 1 = 450, field 3 = 1 (meters) } }
+        let dist_inner = [0x08u8, 0xC2, 0x03, 0x18, 0x01]; // 450 m
+        let mut sd = vec![0x0Au8, dist_inner.len() as u8];
+        sd.extend_from_slice(&dist_inner);
+        let mut ev = vec![0x0Au8, sd.len() as u8];
+        ev.extend_from_slice(&sd);
+        h.on_aa_distance_event(&ev);
+        assert!(!h.aa_rich_nav, "0x8007 with empty maneuvers must NOT prematurely latch aa_rich_nav");
+
+        // Legacy T\t fallback must still be accepted when aa_rich_nav is false
+        h.on_aa_nav_packet("T\t2\t4\t0\t0\tPacific Hwy\n");
+        let f = h.frames().expect("legacy T\\t must render");
+        assert_ne!(f.can[0].1[0], 0x09, "must not stay stuck on 0x09 Loading");
+
+        // CarAppService (ABRP) 0x8006 with maneuver_type == 0 (UNKNOWN) + road name renders straight 0x41
+        let mut h2 = Hud::new_with_profile("", Profile::Gen3, "test");
+        h2.onboard_tbt_paths.clear();
+        h2.on_aa_status(1);
+        // Step: field 1 { field 1 = 0 (UNKNOWN) }, field 4 { field 1 = "A1" }
+        let mut step = Vec::new();
+        step.extend_from_slice(&[0x0A, 0x02, 0x08, 0x00]); // maneuver_type = 0
+        step.extend_from_slice(&[0x22, 0x04, 0x0A, 0x02, b'A', b'1']); // road_name = "A1"
+        let mut notif = vec![0x0Au8, step.len() as u8];
+        notif.extend_from_slice(&step);
+        h2.on_aa_notification(&notif);
+        h2.on_aa_distance_event(&ev);
+        assert!(h2.aa_rich_nav, "non-empty 0x8006 steps must latch aa_rich_nav");
+        let f2 = h2.frames().expect("ABRP maneuver_type=0 step must render");
+        assert_eq!(f2.can[0].1[0], 0x41, "ABRP maneuver_type=0 must render straight 0x41, not 0x09");
+    }
+
+    #[test]
+    fn carplay_highway_survival_no_0x09_ramp_flicker_and_2d_1e7_no_eta() {
+        let mut h = Hud::new_with_profile("", Profile::Gen3, "test");
+        h.onboard_tbt_paths.clear();
+        for (_, frame) in &demo_route()[..5] {
+            h.on_frame(frame);
+        }
+        assert!(h.active && h.route.state == Some(1));
+
+        // 1) Long >600 s Autobahn silence while CarPlay tunnel is alive must NOT blank the HUD
+        //    or expire is_guiding() / active_leg_eta() / next_charger() for EV preconditioning.
+        h.route.cp_stop = Some(CpChargingStop {
+            stop_type: 2,
+            is_dc: true,
+            max_power_w: 250_000,
+            arrival_wh: None,
+        });
+        h.route.time_remaining = Some(1800);
+        h.route.dist_remaining = Some(35_000);
+        h.last_rx = Some(Instant::now() - STALE - Duration::from_secs(120));
+        h.tick_with_session(true);
+        assert!(h.active, "CarPlay state=1 with live tunnel must not blank after 600 s silence");
+        assert!(h.frames().is_some());
+        assert!(h.is_guiding(), "is_guiding() must stay true past 600 s while CarPlay tunnel is alive");
+        assert!(h.active_leg_eta().is_some(), "active_leg_eta() must stay alive past 600 s");
+        assert!(h.next_charger().is_some(), "next_charger() must stay alive past 600 s for preconditioning");
+
+        // When tunnel is gone (session_alive=false), stale expiry still blanks & clears guidance
+        h.tick_with_session(false);
+        assert!(!h.active, "disconnected CarPlay session should expire normally");
+        assert!(!h.is_guiding(), "disconnected CarPlay session must expire is_guiding()");
+
+        // 2) 0x5201 advancing current to an index whose 0x5202 has not arrived must keep previous maneuver
+        let mut h2 = Hud::new_with_profile("", Profile::Gen3, "test");
+        h2.onboard_tbt_paths.clear();
+        for (_, frame) in &demo_route()[..5] {
+            h2.on_frame(frame);
+        }
+        let prev_code = h2.frames().unwrap().can[0].1[0];
+        assert_ne!(prev_code, 0x09);
+        // Send 0x5201 pointing to maneuver 99 before 0x5202(99) arrives
+        let ahead = RouteGuidanceUpdate {
+            display_component_id: None,
+            state: Some(1),
+            maneuver_state: None,
+            current_road_name: None,
+            destination_name: None,
+            eta: None,
+            time_remaining: None,
+            distance_remaining: None,
+            distance_remaining_display: None,
+            distance_remaining_units: None,
+            distance_to_maneuver: Some(800),
+            distance_to_maneuver_display: None,
+            distance_to_maneuver_units: None,
+            current_maneuver_list: Some(vec![0, 99]),
+            maneuver_count: None,
+            visible_in_app: None,
+            lane_guidance_index: None,
+            lane_guidance_count: None,
+            lane_guidance_shown: None,
+            source_name: None,
+            source_supports_route_guidance: None,
+            destination_time_zone_offset_minutes: None,
+        };
+        h2.on_frame(&ahead.encode());
+        let f_ahead = h2.frames().unwrap();
+        assert_ne!(f_ahead.can[0].1[0], 0x09, "must not flash 0x09 Calculating when 0x5201 leads 0x5202");
+        assert_eq!(f_ahead.can[0].1[0], prev_code);
+
+        // 3) Classic2D still emits 0x1E7 with 0xFF no-ETA sentinels when time_remaining is None
+        h2.profile = Profile::Classic2D;
+        h2.route.eta_hhmm = None;
+        h2.route.time_remaining = None;
+        let f_2d = h2.frames().unwrap();
+        let f1e7 = f_2d.can.iter().find(|(id, _)| *id == 0x1E7).expect("0x1E7 must be emitted even without ETA");
+        assert_eq!(f1e7.1[1], 0xFF);
+        assert_eq!(f1e7.1[2], 0xFF);
     }
 }

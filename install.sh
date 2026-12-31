@@ -321,7 +321,7 @@ ALL_MARKERS=(
 	ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5
 	apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off
 	alertpcm-on alertpcm-off altopus48-on altopus48-off
-	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off
+	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off aa-dhu-on aa-dhu-off
 	smooth-off smooth-max3 smooth-max6 smooth-max15 clear-smooth
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu
@@ -373,7 +373,7 @@ if [ "$MODE" = "collect" ]; then
 	echo "In your car (parked, car ON — does NOT reboot or change settings):"
 	echo "  1. Safely eject this USB stick from your computer."
 	echo "  2. Plug the USB stick into the car's front USB data port."
-	echo "  3. Wait ~15 seconds until the car screen pops up 'addioCable - Logs Ready'."
+	echo "  3. Wait a minute or two until the car screen pops up 'addioCable - Logs Ready'."
 	echo "  4. Unplug the USB stick, plug it into your computer, and attach"
 	echo "     'addioCable-bugreport.txt' to your GitHub Issue:"
 	echo "       https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/issues/new/choose"

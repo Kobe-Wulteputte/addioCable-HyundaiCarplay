@@ -148,6 +148,7 @@ fn labels(lang: &str) -> [&'static str; 6] {
         "pl" => ["Dane z jazdy (beta)", "Spalanie teraz", "Ta jazda (paliwo · koszt)", "0-100 · 80-120 km/h", "Maks. hamowanie · przysp. · zakręt", "Ostre hamowania · przyspieszenia"],
         "es" => ["Datos de conducción (beta)", "Consumo actual", "Este viaje (combustible · coste)", "0-100 · 80-120 km/h", "Máx. frenada · acel. · curva", "Frenadas · aceleraciones bruscas"],
         "sk" => ["Údaje o jazde (beta)", "Spotreba teraz", "Táto jazda (palivo · cena)", "0-100 · 80-120 km/h", "Max. brzdenie · zrýchl. · zákruta", "Prudké brzdenia · zrýchlenia"],
+        "da" => ["Kørselsdata (beta)", "Forbrug nu", "Denne tur (brændstof / pris)", "0-100 / 80-120 km/t", "Maks. bremsning / accel. / sving", "Hårde opbremsninger / accelerationer"],
         _ => ["Drive data (beta)", "Fuel now", "This drive (fuel · cost)", "0-100 · 80-120 km/h", "Max braking · accel. · cornering", "Hard braking · acceleration"],
     }
 }

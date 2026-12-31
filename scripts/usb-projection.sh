@@ -101,6 +101,7 @@ usb_enter(){
         fi
         : > "$USB_WATCH_LOG" 2>/dev/null
         [ "$trials" -lt 2 ] || { usb_watch "last $trials boots did not come up - not starting"; exit 0; }
+        command -v max20037_sdp_apply >/dev/null 2>&1 && max20037_sdp_apply
         # Poll every second for the first 30 s (late powered hubs), then every 5 s while start at
         # boot stays on, so an adapter plugged in after boot (single USB port: the install stick
         # came out first) still starts. Reading sysfs this way is cheap.

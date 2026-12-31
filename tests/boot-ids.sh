@@ -26,7 +26,7 @@ done | sed "s|/sys/class/net/wlan0/|$TMP/net/|g; s|/app/data/vbt/|$TMP/|g; s|/pr
 grep -q '^write_ids' "$TMP/fns.sh" || fail "write_ids not found in $SRC"
 grep -q '^ap_finish' "$TMP/fns.sh" || fail "ap_finish not found in $SRC"
 
-STICK=""
+STICK=""; MODE=on
 L() { echo "$*" >> "$LOG"; }
 R_() { :; }
 usb_mounts() { [ -z "$STICK" ] || echo "$STICK"; }
@@ -118,6 +118,15 @@ vs_wait() { echo vswait >> "$TMP/order"; }
 wl_ap_report() { echo report >> "$TMP/order"; }
 radio_report() { echo radio >> "$TMP/order"; }
 [ "$(order)" = "tune vswait ready env ids radio report " ] || fail "chanim_apply and vs_wait must precede ready, the reports follow ids: $(order)"
+
+# ... and at boot they are read back only with diag-on; every value is in the log collector then
+MODE=bootrun; diag_wanted() { [ -e "$TMP/diag" ]; }
+[ "$(order)" = "tune vswait ready env ids radio " ] || fail "boot without diag: $(order)"
+: > "$TMP/diag"; [ "$(order)" = "tune vswait ready env ids radio report " ] || fail "boot with diag: $(order)"
+MODE=on; rm "$TMP/diag"; [ "$(order)" = "tune vswait ready env ids radio report " ] || fail "a start by hand: $(order)"
+for v in $(awk '/^wl_ap_report\(\)/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC" | sed -n 's/.*"$_wlc" -i wlan0 \([A-Za-z_]*\).*/\1/p'); do
+	grep -q "wl -i wlan0 $v" scripts/collect_logs.sh || fail "$v is in no log"
+done
 
 # --- 7b. firewall, link-local and DHCP run next to the tuning, in their order, and are done before ap.ready ---
 ap_fw_up() { sleep 1; echo fw >> "$TMP/order"; }

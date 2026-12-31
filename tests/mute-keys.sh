@@ -27,6 +27,12 @@ cat > "$TMP/t.c" <<'EOF'
 static int off, wired, wireless = 1, bad;
 static int disabled(void) { return off; }
 static int in_wired_info(void) { return wired; }
+/* the touchscreen: tests/multitouch.sh */
+static size_t mt_offer(uint32_t dev, const uint8_t *desc, size_t len, int wireless, const void *caller, uint8_t *out)
+{
+	(void)dev; (void)desc; (void)len; (void)wireless; (void)caller; (void)out;
+	return 0;
+}
 static pthread_mutex_t g_sess_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_session;
 static unsigned g_session_no, g_audio_takes;

@@ -32,6 +32,7 @@ const RECONNECT_GRACE: Duration = Duration::from_secs(120);
 /// The script stops by itself after 30 minutes. Earlier than this, the user stopped it.
 const FULL_RUN: Duration = Duration::from_secs(29 * 60);
 const START_WAIT: Duration = Duration::from_secs(20);
+const LOG_WAIT_EVERY: Duration = Duration::from_secs(300);
 
 /// The next stop, when it is a charging station.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,11 +63,13 @@ enum State {
 pub struct Precond {
     state: State,
     seen: Option<Instant>,
+    wait_logged: Option<Instant>,
 }
 
-/// The coldest part gains about 0.4 C per minute, so a cold battery starts earlier (up to 60 min / 2 cycles).
+/// The coldest part gains nothing for about 5 min, then 1 C per 3.3 min (IONIQ 6, 4.3-5.4 kW, from 11, 12 and
+/// 16 C). So a cold battery starts earlier (up to 60 min / 2 cycles).
 fn lead_secs(temp_c: f32) -> u64 {
-    (((TARGET_C - temp_c) * 2.5 + 1.0).clamp(10.0, 60.0) * 60.0) as u64
+    (((TARGET_C - temp_c) * 3.3 + 5.0).clamp(10.0, 60.0) * 60.0) as u64
 }
 
 fn parse_min_soc(raw: &str) -> Option<f64> {
@@ -144,6 +147,15 @@ impl Precond {
             running,
             min_soc,
         ) else {
+            if let (State::Idle, Some(c)) = (&self.state, charger)
+                && self.wait_logged.is_none_or(|t| t.elapsed() >= LOG_WAIT_EVERY)
+            {
+                self.wait_logged = Some(Instant::now());
+                log!(
+                    "precond: not yet ({c:?}, starts below {:?} s, battery {soc:?} % / {temp_c:?} C, min_soc {min_soc:.0} %)",
+                    temp_c.map(lead_secs)
+                );
+            }
             return;
         };
         log!("precond: {what:?} ({charger:?}, route_active={route_active}, explicit_cancel={explicit_cancel}, battery {soc:?} % / {temp_c:?} C, min_soc {min_soc:.0} %)");
@@ -233,10 +245,10 @@ mod tests {
 
     #[test]
     fn starts_when_near_enough_for_the_temperature() {
-        assert_eq!([-15.0, -5.0, 6.0, 15.0, 19.0].map(|t| lead_secs(t) / 60), [60, 60, 38, 16, 10]);
+        assert_eq!([-15.0, -5.0, 6.0, 15.0, 19.0].map(|t| lead_secs(t) / 60), [60, 60, 54, 24, 11]);
         let c = |kw, min: u64| Charger { kw, secs: Some(min * 60) };
-        assert!(due(c(300, 38), Some(60.0), Some(6.0), DEFAULT_MIN_SOC));
-        assert!(!due(c(300, 39), Some(60.0), Some(6.0), DEFAULT_MIN_SOC));
+        assert!(due(c(300, 54), Some(60.0), Some(6.0), DEFAULT_MIN_SOC));
+        assert!(!due(c(300, 55), Some(60.0), Some(6.0), DEFAULT_MIN_SOC));
         assert!(!due(c(300, 5), Some(60.0), Some(20.0), DEFAULT_MIN_SOC));
         assert!(!due(c(300, 5), Some(19.5), Some(6.0), DEFAULT_MIN_SOC));
         assert!(due(c(300, 5), Some(18.0), Some(6.0), 17.0));

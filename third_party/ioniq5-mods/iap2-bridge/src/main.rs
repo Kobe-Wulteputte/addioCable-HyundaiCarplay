@@ -14,6 +14,7 @@
 
 mod aa;
 mod conf;
+mod cpuline;
 mod dhcpd;
 mod ev;
 mod fifo;
@@ -36,7 +37,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use zbus::Connection;
 
 use iap2_link::LinkConfig;
@@ -100,9 +101,17 @@ fn hex(d: &[u8], max: usize) -> String {
 }
 
 /// Link header + message id of an iAP2 packet, never its contents (Wi-Fi password, phone name).
-/// A read that starts mid-packet has no header, so nothing of it is shown.
+/// A read that starts mid-packet has no header, so nothing of it is shown. A packet that continues a
+/// message has no message id: only its link header is shown. Link setup (SYN) shows its parameters.
 fn packet_head(d: &[u8]) -> String {
-    if d.starts_with(&[0xFF, 0x5A]) || d.starts_with(&[0xFF, 0x55]) { hex(d, 15) } else { String::new() }
+    if d.starts_with(&[0xFF, 0x5A]) {
+        let syn = d.get(4).is_some_and(|c| c & 0x80 != 0);
+        hex(d, if syn || d.get(9..11) == Some(&[0x40, 0x40][..]) { 15 } else { 9 })
+    } else if d.starts_with(&[0xFF, 0x55]) {
+        hex(d, 15)
+    } else {
+        String::new()
+    }
 }
 
 /// Milestones, one per line, for the car script's summary.
@@ -786,7 +795,7 @@ async fn dump_objects(conn: &Connection, objs: &[vbtd::Obj]) {
         if o.has("SendData") || o.has("ConnectSPP") {
             for a in ["getLocalUUIDAttribute", "getRemoteUUIDAttribute", "getDeviceAttribute",
                       "getStatusAttribute", "getServiceNameAttribute", "getInterfaceNameAttribute",
-                      "getAddressAttribute", "getNameAttribute", "getConnectedAttribute"] {
+                      "getAddressAttribute", "getAliasAttribute", "getNameAttribute", "getConnectedAttribute"] {
                 if o.has(a) {
                     log!("      {a} = {:?}", vbtd::attr(conn, o, a).await);
                 }
@@ -850,6 +859,116 @@ fn is_connect_auto_req(req: &str) -> bool {
     path == "/connect" || path.starts_with("/connect?")
 }
 
+/// A `/connect` that arrives while the phone is on its way must not start from the beginning: the driver presses again
+/// because it takes a while. `bt` = age of the Bluetooth session and whether it still waits for the phone's marker
+/// (such an old connection may be dead), `tunnel` = age of the Wi-Fi session. An older Wi-Fi session that the car does
+/// not show as CarPlay is dead, and there the press is the way out.
+fn connect_is_under_way(bt: Option<(Duration, bool)>, tunnel: Option<Duration>) -> bool {
+    bt.is_some_and(|(age, gated)| !gated && age < Duration::from_secs(BT_BRINGUP_TIMEOUT_SECS))
+        || tunnel.is_some_and(|age| age < Duration::from_secs(FRESH_TUNNEL_SECS))
+}
+
+fn is_switch_next_req(req: &str) -> bool {
+    let Some(line) = req.lines().next() else {
+        return false;
+    };
+    let Some(path) = line.split_whitespace().nth(1) else {
+        return false;
+    };
+    path == "/switch-next" || path.starts_with("/switch-next?")
+}
+
+struct SwitchReq {
+    target: String,
+    reply: Option<oneshot::Sender<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairedPhone {
+    mac: String,
+    name: String,
+    connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NextPhoneOutcome {
+    NoPhone,
+    OnlyOneActive { mac: String, name: String },
+    SwitchTo { idx: usize, mac: String, name: String },
+}
+
+fn sanitize_phone_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Prefer vbtd's `getAliasAttribute` (always present on Gen5W_L `org.bluez.Device.Device.v2_0`),
+/// falling back to `getNameAttribute` if `Alias` is missing/empty or just echoes the raw MAC.
+fn pick_device_display_name(alias: Option<&str>, name: Option<&str>, mac: &str) -> String {
+    let clean_alias = alias.map(sanitize_phone_name).filter(|s| !s.is_empty());
+    let clean_name = name.map(sanitize_phone_name).filter(|s| !s.is_empty());
+    if let Some(a) = &clean_alias {
+        if !mac_eq(a, mac) {
+            return a.clone();
+        }
+    }
+    if let Some(n) = clean_name {
+        if !mac_eq(&n, mac) {
+            return n;
+        }
+    }
+    clean_alias.unwrap_or_else(|| mac.to_string())
+}
+
+fn select_next_phone(
+    phones: &[PairedPhone],
+    active_bt_mac: Option<&str>,
+    session_active: bool,
+) -> NextPhoneOutcome {
+    if phones.is_empty() {
+        return NextPhoneOutcome::NoPhone;
+    }
+    if phones.len() == 1 {
+        let p = &phones[0];
+        let name = sanitize_phone_name(&p.name);
+        if session_active && active_bt_mac.is_none_or(|m| mac_eq(m, &p.mac)) {
+            return NextPhoneOutcome::OnlyOneActive {
+                mac: p.mac.clone(),
+                name,
+            };
+        }
+        return NextPhoneOutcome::SwitchTo {
+            idx: 0,
+            mac: p.mac.clone(),
+            name,
+        };
+    }
+    let cur = active_bt_mac
+        .and_then(|m| phones.iter().position(|p| mac_eq(m, &p.mac)))
+        .or_else(|| phones.iter().position(|p| p.connected));
+    let next_idx = cur.map_or(0, |i| (i + 1) % phones.len());
+    let next = &phones[next_idx];
+    NextPhoneOutcome::SwitchTo {
+        idx: next_idx,
+        mac: next.mac.clone(),
+        name: sanitize_phone_name(&next.name),
+    }
+}
+
+fn format_switch_next_reply(outcome: &NextPhoneOutcome) -> String {
+    match outcome {
+        NextPhoneOutcome::NoPhone => "NO_PHONE\n".to_string(),
+        NextPhoneOutcome::OnlyOneActive { mac, name } => format!("ONLY_ONE\t{mac}\t{name}\n"),
+        NextPhoneOutcome::SwitchTo { mac, name, .. } => format!("OK\t{mac}\t{name}\n"),
+    }
+}
+
 fn parse_proto_addr(req: &str) -> Option<String> {
     parse_http_query_addr(req, "/proto?").and_then(|a| aa::extract_mac(&a))
 }
@@ -867,11 +986,11 @@ fn mac_eq(a: &str, b: &str) -> bool {
     }
 }
 
-/// Loopback HTTP trigger (`127.0.0.1:7099/switch?addr=<MAC>` and `/proto?addr=<MAC>`) called by
-/// BluetoothHMI's QML projection button so the driver sees the right per-device CarPlay / AA icon
-/// and can switch wireless projection between paired phones from the head unit.
+/// Loopback HTTP trigger (`127.0.0.1:7099/switch?addr=<MAC>`, `/switch-next`, `/connect`, and
+/// `/proto?addr=<MAC>`) called by BluetoothHMI's QML projection button and IONIQ Tools custom
+/// button actions so the driver can switch wireless projection between paired phones.
 fn spawn_switch_server(
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<SwitchReq>,
     proto_map: Arc<std::sync::RwLock<HashMap<String, aa::SppProto>>>,
 ) {
     tokio::spawn(async move {
@@ -898,7 +1017,7 @@ fn spawn_switch_server(
                         );
                     }
                 }
-                log!("switch: listening on 127.0.0.1:7099 for BluetoothHMI projection switcher + /proto");
+                log!("switch: listening on 127.0.0.1:7099 for BluetoothHMI projection switcher + /switch-next + /proto");
                 l
             }
             Err(e) => {
@@ -917,20 +1036,42 @@ fn spawn_switch_server(
                     _ => return,
                 };
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if let Some(addr) = parse_switch_addr(&req) {
-                    let _ = tx.try_send(addr);
-                    "OK"
-                } else if is_connect_auto_req(&req) {
-                    if tx.try_send("AUTO".to_string()).is_ok() {
-                        "CONNECTING"
+                let body: String = if let Some(addr) = parse_switch_addr(&req) {
+                    let _ = tx.try_send(SwitchReq { target: addr, reply: None });
+                    "OK".to_string()
+                } else if is_switch_next_req(&req) {
+                    let (rtx, rrx) = oneshot::channel();
+                    if tx
+                        .try_send(SwitchReq {
+                            target: "NEXT".to_string(),
+                            reply: Some(rtx),
+                        })
+                        .is_ok()
+                    {
+                        match tokio::time::timeout(Duration::from_secs(2), rrx).await {
+                            Ok(Ok(reply)) => reply,
+                            _ => "BUSY\n".to_string(),
+                        }
                     } else {
-                        "BUSY"
+                        "BUSY\n".to_string()
+                    }
+                } else if is_connect_auto_req(&req) {
+                    if tx
+                        .try_send(SwitchReq {
+                            target: "AUTO".to_string(),
+                            reply: None,
+                        })
+                        .is_ok()
+                    {
+                        "CONNECTING".to_string()
+                    } else {
+                        "BUSY".to_string()
                     }
                 } else if let Some(mac) = parse_proto_addr(&req) {
                     let p = proto_map.read().ok().and_then(|g| g.get(&mac).copied());
-                    aa::proto_tag(p)
+                    aa::proto_tag(p).to_string()
                 } else {
-                    "NO"
+                    "NO".to_string()
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -996,7 +1137,7 @@ fn spawn_aa_nav_reader(sock_path: &str, tx: mpsc::UnboundedSender<String>) {
     }
     log!("hud(aa): listening on {path} for Android Auto navigation updates");
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 32768];
         loop {
             match sock.recv(&mut buf).await {
                 Ok(n) if n > 0 => {
@@ -2285,7 +2426,7 @@ async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str
 async fn run(mut c: conf::Conf) {
     state("start");
     let mut phone_cache = aa::PhoneCache::load(&c.phone_cache_file);
-    let (switch_tx, mut switch_rx) = mpsc::channel::<String>(8);
+    let (switch_tx, mut switch_rx) = mpsc::channel::<SwitchReq>(8);
     spawn_switch_server(switch_tx, phone_cache.shared_map());
     let (aa_nav_tx, mut aa_nav_rx) = mpsc::unbounded_channel::<String>();
     if c.mode.has_aa() {
@@ -2399,6 +2540,17 @@ async fn run(mut c: conf::Conf) {
         std::process::exit(1);
     }
     state("adapter_found");
+    // vbtd keeps what an iap2bt that has ended was listening on and has room for only a few: after two
+    // CarPlay stop/start rounds every ListenSPP was refused with 13 until the next reboot (car log
+    // 2026-12-30). So what an earlier one left in this vbtd is given back first; at boot there is none.
+    let mut spp_left = SppLeft::load(SPP_LEFT_FILE);
+    for a in &adapters {
+        for (uuid, name) in &c.listen {
+            if spp_left.has(relisten.listening_on, uuid, &a.path) {
+                stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+            }
+        }
+    }
     for (uuid, name) in &c.listen {
         for a in &adapters {
             // vbtd only refuses a repeat while an earlier call is still in flight (5 s), and it
@@ -2412,8 +2564,20 @@ async fn run(mut c: conf::Conf) {
                 }
                 if r == Ok(0) {
                     state(&format!("listen_ok {name}"));
+                    spp_left.add(relisten.listening_on, uuid, &a.path);
                     listened_ok = true;
                     break;
+                }
+                if r == Ok(SPP_REFUSED) {
+                    // only this service: the ones before it have just been registered
+                    if attempt == 20 {
+                        stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+                    } else if attempt >= 40 && spp_left.has(relisten.listening_on, uuid, &a.path) {
+                        log!("ListenSPP({uuid}, {name}) on {}: refused, but this vbtd still listens for an earlier iap2bt - going on with that", a.path);
+                        state(&format!("listen_kept {name}"));
+                        listened_ok = true;
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -2457,7 +2621,14 @@ async fn run(mut c: conf::Conf) {
     log!("reading {} - waiting for phone (mode={:?})", c.fifo, c.mode);
     state("waiting_for_phone");
 
+    // Each session has its own channel (new_events): what an older one still sends must not count for the next.
     let (ev_tx, mut ev_rx) = mpsc::channel::<BringupEvent>(64);
+    let ev_slot = std::sync::Mutex::new(ev_tx);
+    let new_events = || {
+        let (tx, rx) = mpsc::channel::<BringupEvent>(64);
+        *ev_slot.lock().unwrap() = tx;
+        rx
+    };
     let (end_tx, mut end_rx) = mpsc::unbounded_channel::<u64>();
     let (aa_end_tx, mut aa_end_rx) = mpsc::unbounded_channel::<aa::SessionEnd>();
     let mut session: Option<Sess> = None;
@@ -2590,7 +2761,7 @@ async fn run(mut c: conf::Conf) {
             auth.clone(),
             id.clone(),
             cp.clone(),
-            ev_tx.clone(),
+            ev_slot.lock().unwrap().clone(),
             end_tx.clone(),
             feed(c.ev),
             ev_models.clone(),
@@ -2680,6 +2851,7 @@ async fn run(mut c: conf::Conf) {
     }
     let mut tun: Option<WriteHalf<DuplexStream>> = None;
     let mut tun_n = 0u64;
+    let mut tun_at: Option<Instant> = None;
     let mut bt_frames = framelog::FrameLog::new("iAP2", Instant::now());
     let mut tun_frames = framelog::FrameLog::new("tunnel iAP2", Instant::now());
     let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
@@ -2711,6 +2883,18 @@ async fn run(mut c: conf::Conf) {
             if wired_cp_now {
                 log!("wired USB CarPlay active (ncm0/wired.active) - pausing wireless CarPlay Bluetooth bringup");
                 bt_watch.cancel_pending();
+                let had_wireless_cp = session.is_some() || tun.is_some() || vbtd_cp_proj_mac.is_some();
+                if let Some(mut old_tun) = tun.take() {
+                    let _ = old_tun.shutdown().await;
+                }
+                tun_at = None;
+                if session.take().is_some() || had_wireless_cp {
+                    log!("wired USB CarPlay active - tearing down active/mid-bringup wireless CarPlay session");
+                    hud.end("wired USB CarPlay active");
+                    np.reset();
+                    let _ = aa::request_ctrl_disconnect(&c.cp_ctrl_sock, "CarPlay").await;
+                    set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
+                }
             } else {
                 log!("wired USB CarPlay ended - resuming wireless CarPlay Bluetooth bringup");
             }
@@ -2756,6 +2940,11 @@ async fn run(mut c: conf::Conf) {
                     "daemon shutting down",
                 )
                 .await;
+                for a in &adapters {
+                    for (uuid, name) in &c.listen {
+                        stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+                    }
+                }
                 state("shutdown");
                 return;
             }
@@ -2955,11 +3144,13 @@ async fn run(mut c: conf::Conf) {
                                                 let _ = old.wr.shutdown().await;
                                             }
                                             sid += 1;
+                                            ev_rx = new_events();
                                             session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
                                         } else if let Some(s) = &session {
                                             log!("channel opened for session #{} (no data yet) - keeping it", s.sid);
                                         } else {
                                             sid += 1;
+                                            ev_rx = new_events();
                                             session = Some(start(&format!("new connection on channel {}", rec.layer_specific), &cp, sid, false));
                                         }
                                     }
@@ -3069,6 +3260,7 @@ async fn run(mut c: conf::Conf) {
                                         continue;
                                     }
                                     sid += 1;
+                                    ev_rx = new_events();
                                     session = Some(start(&format!("classified iAP2 on channel {pch}"), &cp, sid, false));
                                 }
                             }
@@ -3160,10 +3352,12 @@ async fn run(mut c: conf::Conf) {
                         sid += 1;
                         fresh_conn = false;
                         bt_watch.cancel_pending();
+                        ev_rx = new_events();
                         session = Some(start(&format!("data on uipc channel {}", rec.channel), &cp, sid, false));
                     } else if resyncs < MAX_RESYNCS {
                         resyncs += 1;
                         sid += 1;
+                        ev_rx = new_events();
                         session = Some(start(&format!("resync {resyncs}/{MAX_RESYNCS}: data from a dead link"), &cp, sid, true));
                     } else {
                         if dropped_idle == 0 {
@@ -3297,6 +3491,7 @@ async fn run(mut c: conf::Conf) {
                         let _ = tun_end_tx.send(my_tun_n);
                     });
                     tun = Some(wr);
+                    tun_at = Some(Instant::now());
                     set_vbtd_cp_projection_state(
                         &conn,
                         &adapters,
@@ -3319,6 +3514,12 @@ async fn run(mut c: conf::Conf) {
                         if let Err(e) = wr.write_all(&d).await {
                             log!("tunnel: link input closed: {e}");
                             tun = None;
+                            // `tun` is gone, so neither the task's own end nor Up::End cleans up after this
+                            if let Some(line) = tun_frames.flush(Instant::now()) {
+                                log!("{line}");
+                            }
+                            state("tunnel_end");
+                            hud.end("the CarPlay tunnel link closed");
                             resyncs = 0;
                             dropped_idle = 0;
                             set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
@@ -3370,7 +3571,32 @@ async fn run(mut c: conf::Conf) {
                     }
                 }
                 tunnel::Up::SetupFailed => {
-                    if tun.is_none() {
+                    // Sent only when no session is left: the one of our tunnel was replaced by the one that has
+                    // now failed, and its own end is not told any more.
+                    let replaced = tun.take();
+                    let had_tunnel = replaced.is_some();
+                    if let Some(mut old) = replaced {
+                        if let Some(line) = tun_frames.flush(Instant::now()) {
+                            log!("{line}");
+                        }
+                        log!("tunnel: the session of T{tun_n} was replaced and the new one failed - closing iAP2 session T{tun_n}");
+                        state("tunnel_end");
+                        hud.end("the CarPlay session was replaced");
+                        let _ = old.shutdown().await;
+                        set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
+                        if !aa_was_active {
+                            set_vbtd_autoconnect_paused(
+                                &conn,
+                                &adapters,
+                                &mut vbtd_autoconnect_paused,
+                                false,
+                                "Wireless CarPlay tunnel replaced",
+                            )
+                            .await;
+                        }
+                        bt_watch.on_tunnel_end(Instant::now());
+                    }
+                    {
                         let now = Instant::now();
                         let now_backoff = ultra_backoff_present(&c.shim_identity);
                         let stepped_down = now_backoff && !ultra_backoff_seen;
@@ -3399,6 +3625,9 @@ async fn run(mut c: conf::Conf) {
                         } else {
                             log!("tunnel: RTSP session torn down during SETUP before startSession (no active BT session)");
                             bt_watch.shorten_cooldown(now, TUNNEL_END_COOLDOWN_SECS);
+                        }
+                        if had_tunnel && !redial_disabled() {
+                            bt_watch.arm_redial(active_bt_mac.clone());
                         }
                     }
                 }
@@ -3628,6 +3857,7 @@ async fn run(mut c: conf::Conf) {
                                 log!("Both mode: ignoring deferred CarPlay on ch={pch} while wired USB CarPlay is active");
                             } else {
                                 sid += 1;
+                                ev_rx = new_events();
                                 session = Some(start(&format!("deferred fallback on channel {pch}"), &cp, sid, false));
                             }
                         }
@@ -3646,7 +3876,22 @@ async fn run(mut c: conf::Conf) {
                     }
                 }
             }
-            Some(target_addr) = switch_rx.recv() => {
+            Some(switch_req) = switch_rx.recv() => {
+                let target_addr = switch_req.target;
+                let mut switch_reply = switch_req.reply;
+                if switch_reply.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    log!("switch: {target_addr} came too late, the caller was told BUSY - dropped");
+                    continue;
+                }
+                if target_addr == "AUTO"
+                    && connect_is_under_way(
+                        session.as_ref().map(|s| (s.started_at.elapsed(), s.gated)),
+                        tun_at.filter(|_| tun.is_some()).map(|t| t.elapsed()),
+                    )
+                {
+                    log!("switch: /connect while the phone is already connecting - left alone");
+                    continue;
+                }
                 aa_same_peer_verify = None;
                 aa_verify_probed_ms = 0;
                 log!("switch: UI requested wireless projection on {target_addr}");
@@ -3657,7 +3902,82 @@ async fn run(mut c: conf::Conf) {
                         .filter(|o| o.has("ConnectSPP"))
                         .collect();
                     let mut matched = None;
-                    if target_addr == "AUTO" {
+                    if target_addr == "NEXT" {
+                        let mut candidates: Vec<(vbtd::Obj, PairedPhone)> = Vec::with_capacity(all_devs.len());
+                        for d in &all_devs {
+                            let attr_addr = if d.has("getAddressAttribute") {
+                                vbtd::attr(&conn, d, "getAddressAttribute").await
+                            } else {
+                                None
+                            };
+                            let mac = attr_addr
+                                .as_deref()
+                                .and_then(aa::extract_mac)
+                                .or_else(|| aa::extract_mac(&d.path))
+                                .unwrap_or_default();
+                            if mac.is_empty() {
+                                continue;
+                            }
+                            let alias_attr = if d.has("getAliasAttribute") {
+                                vbtd::attr(&conn, d, "getAliasAttribute").await
+                            } else {
+                                None
+                            };
+                            let name_attr = if d.has("getNameAttribute") {
+                                vbtd::attr(&conn, d, "getNameAttribute").await
+                            } else {
+                                None
+                            };
+                            let name = pick_device_display_name(
+                                alias_attr.as_deref(),
+                                name_attr.as_deref(),
+                                &mac,
+                            );
+                            let connected = d.has("getConnectedAttribute")
+                                && vbtd::attr_bool(&conn, d, "getConnectedAttribute").await
+                                    == Some(true);
+                            candidates.push((
+                                d.clone(),
+                                PairedPhone {
+                                    mac,
+                                    name,
+                                    connected,
+                                },
+                            ));
+                        }
+                        candidates.sort_by(|a, b| a.1.mac.cmp(&b.1.mac).then_with(|| a.0.path.cmp(&b.0.path)));
+                        let phones: Vec<PairedPhone> = candidates.iter().map(|(_, p)| p.clone()).collect();
+                        let sess_active = tun.is_some() || session.is_some() || aa_sess.is_some() || aa_was_active;
+                        let outcome = select_next_phone(&phones, active_bt_mac.as_deref(), sess_active);
+                        let reply_text = format_switch_next_reply(&outcome);
+                        match outcome {
+                            NextPhoneOutcome::NoPhone => {
+                                log!("switch: /switch-next found 0 paired devices");
+                                if let Some(tx) = switch_reply.take() {
+                                    let _ = tx.send(reply_text);
+                                }
+                            }
+                            NextPhoneOutcome::OnlyOneActive { mac, name } => {
+                                log!("switch: /switch-next only 1 paired device ({mac} '{name}') and already active");
+                                if let Some(tx) = switch_reply.take() {
+                                    let _ = tx.send(reply_text);
+                                }
+                            }
+                            NextPhoneOutcome::SwitchTo { idx, mac, name } => {
+                                // no answer in time = the driver was told BUSY: then nothing may happen later either
+                                if switch_reply.take().is_some_and(|tx| tx.send(reply_text).is_err()) {
+                                    log!("switch: /switch-next took too long, the caller was told BUSY - dropped");
+                                } else {
+                                    let d = candidates[idx].0.clone();
+                                    log!("switch: /switch-next selected [{}/{}] {mac} '{name}'", idx + 1, candidates.len());
+                                    bt_watch.cancel_pending();
+                                    bt_watch.set_preferred(d.path.clone(), Instant::now());
+                                    active_bt_mac = Some(mac.clone());
+                                    matched = Some((d, mac));
+                                }
+                            }
+                        }
+                    } else if target_addr == "AUTO" {
                         let prefer_mac = active_bt_mac
                             .clone()
                             .or_else(|| phone_cache.most_recent_mac());
@@ -3823,15 +4143,18 @@ async fn run(mut c: conf::Conf) {
                             )
                             .await;
                         }
-                    } else {
+                    } else if target_addr != "NEXT" {
                         log!("switch: no paired vbtd device matched {target_addr}");
                     }
                 } else {
                     log!("switch: vbtd not running");
+                    if let Some(tx) = switch_reply.take() {
+                        let _ = tx.send("NO_PHONE\n".to_string());
+                    }
                 }
             }
             _ = hud_tick.tick() => {
-                hud.tick();
+                hud.tick_with_session(tun.is_some());
                 if c.mode.has_carplay()
                     && session.is_some()
                     && tun.is_none()
@@ -3892,6 +4215,7 @@ async fn run(mut c: conf::Conf) {
                                                     "vbtd restart: ListenSPP({uuid}, {name}) on {} ok (round {}, attempt {attempt})",
                                                     a.path, relisten.rounds
                                                 );
+                                                spp_left.add(Some(cur_pid), uuid, &a.path);
                                                 relisten.done.push(key);
                                                 break;
                                             }
@@ -4249,6 +4573,7 @@ async fn run(mut c: conf::Conf) {
                                 log!("ignoring new CarPlay SerialPort {:?} while wired USB CarPlay is active", inspected[0].0);
                             } else {
                                 sid += 1;
+                                ev_rx = new_events();
                                 session = Some(start(&format!("new SerialPort {:?}", inspected[0].0), &cp, sid, false));
                             }
                         }
@@ -4360,7 +4685,16 @@ async fn run(mut c: conf::Conf) {
                         )
                         .await;
                         match outcome {
-                            DialOutcome::NotReady if bt_watch.redialing(&d.path) => bt_watch.clear_redial(),
+                            DialOutcome::NotReady if bt_watch.redialing(&d.path) => {
+                                // bt_poll does not run meanwhile: a phone that comes now goes before the redial
+                                let mut back = false;
+                                for o in &bt_devs {
+                                    back = back || device_ready_for_auto_spp(&conn, o).await == Some(true);
+                                }
+                                if !bt_watch.redial_wait(now, d, back) {
+                                    log!("redial: given up, {}", if back { "a phone is connected" } else { "still not ready" });
+                                }
+                            }
                             DialOutcome::NotReady => {
                                 bt_watch.defer(now, d);
                             }
@@ -4512,6 +4846,8 @@ const DEFAULT_BT_RECONNECT_DELAY_SECS: u64 = 1;
 const TUNNEL_END_COOLDOWN_SECS: u64 = 3;
 const HANDOVER_WAIT_SECS: u64 = 15;
 const BT_BRINGUP_TIMEOUT_SECS: u64 = 45;
+/// How long a new Wi-Fi session may take until the car offers CarPlay
+const FRESH_TUNNEL_SECS: u64 = 20;
 const BT_POST_START_TIMEOUT_SECS: u64 = 20;
 /// A phone that is going to start CarPlay answers the Wi-Fi config with 0x4300 at once: 0.06-0.43 s in
 /// the 10 starts we have logs of.
@@ -4520,6 +4856,9 @@ const BT_NO_ANSWER_SECS: u64 = 12;
 /// itself still gets the first go.
 const BT_KNOWN_DELAY_MS: u64 = 300;
 const BT_RETRY_MAX: u8 = 4;
+/// A phone that has run CarPlay here is not left alone after BT_RETRY_MAX: once a minute, this many times more.
+const BT_SLOW_RETRY_SECS: u64 = 60;
+const BT_SLOW_RETRIES: u8 = 10;
 const BT_RETRY_INTERVAL_SECS: u64 = 5;
 const BT_DEFER_MS: u64 = 500;
 /// How often (in 200 ms ticks) an active session checks that `BluetoothHMI` has not switched vbtd's
@@ -4537,6 +4876,8 @@ const EARLY_MAX_WINDOW_SECS: u64 = 45;
 /// while still accepting phone-initiated inbound iAP2/WPP immediately (#98).
 const PAIRING_SETTLE_SECS: u64 = 12;
 
+/// How long a redial waits for the hotspot and the receiver, which can still be on their way back from the session.
+const REDIAL_READY_SECS: u64 = 6;
 /// Redials after stalled bring-ups until CarPlay runs again.
 const BT_STALL_REDIALS: u8 = 2;
 
@@ -4555,6 +4896,8 @@ struct BtReconnectWatch {
     redial_mac: Option<String>,
     /// The device being redialed, until it connects or a new session starts.
     redial_path: Option<String>,
+    /// Until then the redial waits for the hotspot and the receiver.
+    redial_until: Option<Instant>,
     /// The only device last seen connected over Bluetooth. The bridge's session MAC can be an
     /// earlier phone's, so a redial needs both to agree.
     last_seen: Option<String>,
@@ -4575,6 +4918,7 @@ impl BtReconnectWatch {
             preferred_path: None,
             redial_mac: None,
             redial_path: None,
+            redial_until: None,
             last_seen: None,
             stall_redials: 0,
             known_ready: None,
@@ -4633,9 +4977,23 @@ impl BtReconnectWatch {
         self.redial_path.as_deref() == Some(path)
     }
 
+    /// The hotspot or the receiver is not ready for the redial of `dev`: look again shortly. False when it was not
+    /// ready for REDIAL_READY_SECS or a phone is connected (`back`): the redial is given up, and the normal path
+    /// starts anew. Still one ConnectSPP per session end.
+    fn redial_wait(&mut self, now: Instant, dev: vbtd::Obj, back: bool) -> bool {
+        if !back && self.redial_until.is_some_and(|until| now < until) {
+            self.defer(now, dev);
+            return true;
+        }
+        self.attempts.remove(&dev.path);
+        self.clear_redial();
+        false
+    }
+
     fn clear_redial(&mut self) {
         self.redial_mac = None;
         self.redial_path = None;
+        self.redial_until = None;
     }
 
     fn set_preferred(&mut self, path: String, now: Instant) {
@@ -4755,6 +5113,7 @@ impl BtReconnectWatch {
             });
             if let Some((dev, _)) = target {
                 self.redial_path = Some(dev.path.clone());
+                self.redial_until = Some(now + Duration::from_secs(REDIAL_READY_SECS));
                 self.pending = Some((now, (*dev).clone()));
                 return self.pending.clone();
             }
@@ -4786,9 +5145,19 @@ impl BtReconnectWatch {
                                 self.pending = Some((fire_at, (*dev).clone()));
                                 scheduled = Some((fire_at, (*dev).clone()));
                             }
-                            Some(&(count, next_at)) if count < BT_RETRY_MAX && now >= next_at => {
-                                self.pending = Some((now, (*dev).clone()));
-                                scheduled = Some((now, (*dev).clone()));
+                            Some(&(count, next_at)) if now >= next_at => {
+                                let known = || {
+                                    self.known_ready.as_deref().is_some_and(|k| {
+                                        aa::extract_mac(&dev.path).is_some_and(|m| mac_eq(&m, k))
+                                    })
+                                };
+                                let slow = Duration::from_secs(BT_SLOW_RETRY_SECS - BT_RETRY_INTERVAL_SECS);
+                                if count < BT_RETRY_MAX
+                                    || (count < BT_RETRY_MAX + BT_SLOW_RETRIES && now >= next_at + slow && known())
+                                {
+                                    self.pending = Some((now, (*dev).clone()));
+                                    scheduled = Some((now, (*dev).clone()));
+                                }
                             }
                             _ => {}
                         }
@@ -4914,6 +5283,59 @@ impl CarPlayRan {
 
 /// Registering our SPP services again after vbtd restarted. Its D-Bus objects appear seconds after the
 /// process, so one try is not enough: until every service listens, the guard tick tries again.
+/// What ListenSPP answers when vbtd has no room for another listener.
+const SPP_REFUSED: i32 = 13;
+const SPP_LEFT_FILE: &str = "/run/iap2bt/spp.listening";
+
+/// Which services were registered with which vbtd ("pid uuid path" per line), so that the next iap2bt
+/// knows them. A new vbtd has another pid and none of them.
+struct SppLeft {
+    file: String,
+    lines: Vec<String>,
+}
+
+impl SppLeft {
+    fn load(file: &str) -> Self {
+        let lines = std::fs::read_to_string(file).unwrap_or_default().lines().map(str::to_string).collect();
+        Self { file: file.to_string(), lines }
+    }
+
+    fn has(&self, pid: Option<u32>, uuid: &str, path: &str) -> bool {
+        pid.is_some_and(|p| self.lines.contains(&format!("{p} {uuid} {path}")))
+    }
+
+    fn add(&mut self, pid: Option<u32>, uuid: &str, path: &str) {
+        let Some(p) = pid else { return };
+        self.lines.retain(|l| l.starts_with(&format!("{p} ")));
+        let line = format!("{p} {uuid} {path}");
+        if !self.lines.contains(&line) {
+            self.lines.push(line);
+        }
+        self.save();
+    }
+
+    fn remove(&mut self, uuid: &str, path: &str) {
+        self.lines.retain(|l| !l.ends_with(&format!(" {uuid} {path}")));
+        self.save();
+    }
+
+    fn save(&self) {
+        let _ = std::fs::write(&self.file, self.lines.join("\n") + "\n");
+    }
+}
+
+/// Gives a listener back to vbtd, which frees it only for the same uuid and name as in ListenSPP (else 13). A vbtd that refuses is as before.
+async fn stop_listening(conn: &Connection, a: &vbtd::Obj, uuid: &str, name: &str, left: &mut SppLeft) {
+    if !a.has("StopListenSPP") {
+        return;
+    }
+    let r = vbtd::call_i32_timeout(conn, a, "StopListenSPP", &(uuid, name), Duration::from_millis(400)).await;
+    log!("StopListenSPP({uuid}, {name}) on {}: {r:?}", a.path);
+    if r == Ok(0) {
+        left.remove(uuid, &a.path);
+    }
+}
+
 struct VbtdRelisten {
     listening_on: Option<u32>,
     trying: Option<u32>,
@@ -5076,7 +5498,10 @@ async fn main() {
     let _ = CONF.set(c.clone());
 
     match mode {
-        "run" => run(c).await,
+        "run" => {
+            tokio::spawn(cpuline::run());
+            run(c).await
+        }
         "mfi-test" => drop(open_mfi(&c)),
         "hud-demo" => {
             let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
@@ -5182,6 +5607,29 @@ mod tests {
     }
 
     #[test]
+    fn listeners_of_an_earlier_iap2bt_are_known_only_for_the_same_vbtd() {
+        let path = std::env::temp_dir().join(format!("iap2bt-spp-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        let mut l = SppLeft::load(file);
+        assert!(!l.has(Some(100), "A", "/lge1"));
+        l.add(Some(100), "A", "/lge1");
+        l.add(Some(100), "A", "/lge1");
+        l.add(Some(100), "B", "/lge1");
+        let next = SppLeft::load(file);
+        assert_eq!(next.lines.len(), 2);
+        assert!(next.has(Some(100), "A", "/lge1") && next.has(Some(100), "B", "/lge1"));
+        assert!(!next.has(Some(100), "C", "/lge1") && !next.has(Some(101), "A", "/lge1") && !next.has(None, "A", "/lge1"));
+        // given back: only that one is forgotten
+        l.remove("A", "/lge1");
+        assert!(!l.has(Some(100), "A", "/lge1") && l.has(Some(100), "B", "/lge1"));
+        // vbtd restarted: what the old one listened on is gone
+        l.add(Some(101), "A", "/lge1");
+        let next = SppLeft::load(file);
+        assert!(next.has(Some(101), "A", "/lge1") && !next.has(Some(100), "B", "/lge1"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn vbtd_relisten_goes_on_until_every_service_listens() {
         let (a, b) = ("uuid-a /lge1".to_string(), "uuid-b /lge1".to_string());
         let mut r = VbtdRelisten::new(Some(100));
@@ -5218,6 +5666,11 @@ mod tests {
         p.extend_from_slice(b"MadeUpPassword");
         assert_eq!(packet_head(&p), "ff5a002840010101004040001e5703..");
         assert_eq!(packet_head(b"MadeUpPassword"), "");
+        let mut next = vec![0xFF, 0x5A, 0, 24, 0x40, 2, 1, 1, 0];
+        next.extend_from_slice(b"MadeUpPassword");
+        assert_eq!(packet_head(&next), "ff5a00184002010100..", "the rest of a message");
+        let syn = [0xFF, 0x5A, 0, 26, 0x80, 1, 0, 0, 0, 1, 5, 0x10, 0, 0x04, 0x0B, 0, 0x17, 3];
+        assert_eq!(packet_head(&syn), "ff5a001a800100000001051000040b..", "link setup");
     }
 
     #[test]
@@ -5340,6 +5793,58 @@ mod tests {
         let mut w = ended(Some("02:00:00:00:00:0A"));
         w.on_tunnel_start();
         assert!(w.observe(t0 + s(3), true, 2, 2, &gone).is_none());
+    }
+
+    #[test]
+    fn a_redial_waits_a_moment_for_the_hotspot_and_the_receiver() {
+        let phone = dev("/dev_02_00_00_00_00_0A");
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let gone = [(&phone, Some(false))];
+        // ready `after` seconds: when it is dialed (None = given up), and how often it was looked at
+        let dialed = |after: u64| {
+            let mut w = BtReconnectWatch::new(Some(1));
+            w.observe(t0 - s(60), true, 0, 0, &[(&phone, Some(true))]);
+            w.on_tunnel_start();
+            w.on_tunnel_end(t0);
+            w.arm_redial(Some("02:00:00:00:00:0A".to_string()));
+            let start = t0 + s(TUNNEL_END_COOLDOWN_SECS);
+            assert!(w.observe(start, true, 1, 1, &gone).is_some());
+            let mut looks = 0;
+            for ms in (0..60_000).step_by(100) {
+                let now = start + Duration::from_millis(ms);
+                assert!(looks == 0 || w.observe(now, true, 1, 1, &gone).is_none(), "one redial, not two");
+                let Some(d) = w.take_due(now, true) else { continue };
+                assert!(w.redialing(&d.path));
+                looks += 1;
+                if ms >= after * 1000 {
+                    return (Some(ms), looks);
+                }
+                if !w.redial_wait(now, d, false) {
+                    assert!(!w.redialing(&phone.path));
+                }
+            }
+            (None, looks)
+        };
+        assert_eq!(dialed(0), (Some(0), 1), "ready: at once, as before");
+        assert_eq!(dialed(2), (Some(2_000), 5));
+        assert_eq!(dialed(REDIAL_READY_SECS + 1), (None, 13), "not ready: given up, no loop");
+
+        // given up, by time or because a phone came: the normal path looks at a connected phone at once
+        for (at, back) in [(REDIAL_READY_SECS, false), (1, true)] {
+            let mut w = BtReconnectWatch::new(Some(1));
+            w.observe(t0 - s(60), true, 0, 0, &[(&phone, Some(true))]);
+            w.on_tunnel_start();
+            w.on_tunnel_end(t0);
+            w.arm_redial(Some("02:00:00:00:00:0A".to_string()));
+            let start = t0 + s(TUNNEL_END_COOLDOWN_SECS);
+            assert!(w.observe(start, true, 1, 1, &gone).is_some());
+            let now = start + s(at);
+            let d = w.take_due(now, true).unwrap();
+            assert!(!w.redial_wait(now, d, back));
+            let (due, _) = w.observe(now, true, 1, 1, &[(&phone, Some(true))]).expect("not blocked by the redial");
+            assert!(due <= now + s(3));
+        }
     }
 
     #[test]
@@ -5516,6 +6021,31 @@ mod tests {
         // After BT_RETRY_MAX (4) attempts -> stops until BT disconnects or tunnel starts/ends
         let t5 = t4 + Duration::from_secs(BT_RETRY_INTERVAL_SECS + 10);
         assert!(watch.observe(t5, true, 0, 0, &[(&phone, Some(true))]).is_none());
+    }
+
+    #[test]
+    fn a_phone_that_ran_carplay_is_tried_again_slowly() {
+        let phone = dev("/dev_02_00_00_00_00_0A");
+        let other = dev("/dev_02_00_00_00_00_0B");
+        let s = Duration::from_secs;
+        for (who, more) in [(&phone, BT_SLOW_RETRIES), (&other, 0)] {
+            let mut watch = BtReconnectWatch::new(Some(1));
+            watch.known_ready = Some("02:00:00:00:00:0A".into());
+            let t0 = Instant::now();
+            let mut dials = Vec::new();
+            // the bridge looks every second; the phone stays connected and never answers
+            for n in 0..1800 {
+                let now = t0 + s(n);
+                watch.observe(now, true, 0, 0, &[(who, Some(true))]);
+                if watch.take_due(now, true).is_some() {
+                    dials.push(n);
+                }
+            }
+            assert_eq!(dials.len(), (BT_RETRY_MAX + more) as usize, "{dials:?}");
+            for pair in dials[BT_RETRY_MAX as usize - 1..].windows(2) {
+                assert_eq!(pair[1] - pair[0], BT_SLOW_RETRY_SECS, "{dials:?}");
+            }
+        }
     }
 
     #[test]
@@ -6371,5 +6901,170 @@ mod tests {
         assert_eq!(super::next_active_mac(a.clone(), b.clone(), true), b);
         assert_eq!(super::next_active_mac(a.clone(), None, false), None);
         assert_eq!(super::next_active_mac(None, b.clone(), false), b);
+    }
+
+    #[test]
+    fn a_press_while_the_phone_connects_does_not_start_over() {
+        use super::{BT_BRINGUP_TIMEOUT_SECS, FRESH_TUNNEL_SECS, connect_is_under_way as busy};
+        let s = std::time::Duration::from_secs;
+        assert!(!busy(None, None), "nothing is on: dial");
+        assert!(busy(Some((s(3), false)), None), "Bluetooth session has just begun");
+        assert!(!busy(Some((s(BT_BRINGUP_TIMEOUT_SECS), false)), None), "given up anyway");
+        assert!(!busy(Some((s(3), true)), None), "an old connection that says nothing");
+        assert!(busy(None, Some(s(2))), "Wi-Fi session is up, CarPlay not offered yet");
+        assert!(!busy(None, Some(s(FRESH_TUNNEL_SECS))), "a dead session: the press is the way out");
+    }
+
+    #[test]
+    fn switch_next_phone_selection_and_http_format() {
+        use super::{
+            NextPhoneOutcome, PairedPhone, format_switch_next_reply, is_switch_next_req,
+            pick_device_display_name, sanitize_phone_name, select_next_phone,
+        };
+
+        assert!(is_switch_next_req("GET /switch-next HTTP/1.1\r\nHost: 127.0.0.1:7099\r\n\r\n"));
+        assert!(is_switch_next_req("GET /switch-next?src=star HTTP/1.1\r\n"));
+        assert!(!is_switch_next_req("GET /switch?addr=AA:BB:CC:DD:EE:FF HTTP/1.1\r\n"));
+        assert!(!is_switch_next_req("GET /connect HTTP/1.1\r\n"));
+
+        assert_eq!(sanitize_phone_name(" Alice's\tiPhone\r\n "), "Alice's iPhone");
+        assert_eq!(
+            pick_device_display_name(Some("Jargen's\tiPhone"), None, "40:89:C2:AA:BB:CC"),
+            "Jargen's iPhone"
+        );
+        assert_eq!(
+            pick_device_display_name(Some("40-89-C2-AA-BB-CC"), Some("Pixel 9"), "40:89:C2:AA:BB:CC"),
+            "Pixel 9"
+        );
+        assert_eq!(
+            pick_device_display_name(None, None, "40:89:C2:AA:BB:CC"),
+            "40:89:C2:AA:BB:CC"
+        );
+
+        let a = PairedPhone {
+            mac: "11:22:33:44:55:AA".to_string(),
+            name: "Alice\tPhone".to_string(),
+            connected: false,
+        };
+        let b = PairedPhone {
+            mac: "11:22:33:44:55:BB".to_string(),
+            name: "Bob\nPhone".to_string(),
+            connected: false,
+        };
+        let c = PairedPhone {
+            mac: "11:22:33:44:55:CC".to_string(),
+            name: "Carol Phone".to_string(),
+            connected: false,
+        };
+
+        // 0 paired phones -> NO_PHONE
+        let out = select_next_phone(&[], None, false);
+        assert_eq!(out, NextPhoneOutcome::NoPhone);
+        assert_eq!(format_switch_next_reply(&out), "NO_PHONE\n");
+
+        // 1 paired phone already active -> ONLY_ONE (do not tear down live session)
+        let out = select_next_phone(&[a.clone()], Some(&a.mac), true);
+        assert_eq!(
+            out,
+            NextPhoneOutcome::OnlyOneActive {
+                mac: a.mac.clone(),
+                name: "Alice Phone".to_string(),
+            }
+        );
+        assert_eq!(format_switch_next_reply(&out), "ONLY_ONE\t11:22:33:44:55:AA\tAlice Phone\n");
+
+        // 1 paired phone disconnected -> OK (dial it)
+        let out = select_next_phone(&[a.clone()], Some(&a.mac), false);
+        assert_eq!(
+            out,
+            NextPhoneOutcome::SwitchTo {
+                idx: 0,
+                mac: a.mac.clone(),
+                name: "Alice Phone".to_string(),
+            }
+        );
+        assert_eq!(format_switch_next_reply(&out), "OK\t11:22:33:44:55:AA\tAlice Phone\n");
+
+        // 2 phones toggling A <-> B
+        let two = vec![a.clone(), b.clone()];
+        let out1 = select_next_phone(&two, Some(&a.mac), true);
+        assert_eq!(
+            out1,
+            NextPhoneOutcome::SwitchTo {
+                idx: 1,
+                mac: b.mac.clone(),
+                name: "Bob Phone".to_string(),
+            }
+        );
+        let out2 = select_next_phone(&two, Some(&b.mac), true);
+        assert_eq!(
+            out2,
+            NextPhoneOutcome::SwitchTo {
+                idx: 0,
+                mac: a.mac.clone(),
+                name: "Alice Phone".to_string(),
+            }
+        );
+
+        // 3 phones cycling A -> B -> C -> A (including consecutive presses while B is out of range)
+        let three = vec![
+            PairedPhone { connected: true, ..a.clone() },
+            b.clone(),
+            c.clone(),
+        ];
+        // Press 1 from A -> selects B (active_bt_mac immediately becomes B)
+        let p1 = select_next_phone(&three, Some(&a.mac), true);
+        assert_eq!(
+            p1,
+            NextPhoneOutcome::SwitchTo {
+                idx: 1,
+                mac: b.mac.clone(),
+                name: "Bob Phone".to_string(),
+            }
+        );
+        // Press 2 while B is absent and A still shows connected=true -> advances to C
+        let p2 = select_next_phone(&three, Some(&b.mac), false);
+        assert_eq!(
+            p2,
+            NextPhoneOutcome::SwitchTo {
+                idx: 2,
+                mac: c.mac.clone(),
+                name: "Carol Phone".to_string(),
+            }
+        );
+        // Press 3 from C -> wraps to A
+        let p3 = select_next_phone(&three, Some(&c.mac), true);
+        assert_eq!(
+            p3,
+            NextPhoneOutcome::SwitchTo {
+                idx: 0,
+                mac: a.mac.clone(),
+                name: "Alice Phone".to_string(),
+            }
+        );
+
+        // Unknown active_bt_mac with none connected -> starts at index 0
+        let three_idle = vec![a.clone(), b.clone(), c.clone()];
+        let unk = select_next_phone(&three_idle, Some("99:88:77:66:55:44"), false);
+        assert_eq!(
+            unk,
+            NextPhoneOutcome::SwitchTo {
+                idx: 0,
+                mac: a.mac.clone(),
+                name: "Alice Phone".to_string(),
+            }
+        );
+
+        // Fallback to connected phone when active_bt_mac is None -> advances past connected phone
+        let three_b_conn = vec![a.clone(), PairedPhone { connected: true, ..b.clone() }, c.clone()];
+        let fb = select_next_phone(&three_b_conn, None, false);
+        assert_eq!(
+            fb,
+            NextPhoneOutcome::SwitchTo {
+                idx: 2,
+                mac: c.mac.clone(),
+                name: "Carol Phone".to_string(),
+            }
+        );
     }
 }

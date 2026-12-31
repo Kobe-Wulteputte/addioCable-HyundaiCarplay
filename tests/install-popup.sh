@@ -69,6 +69,42 @@ stick 0; run IONIQAIO_FROM_IQ=1; got=$(seen)
 stick 0; mv "$tmp/usb/deploy" "$tmp/usb/deploy.done"; run A=1; got=$(seen)
 [ -z "$got" ] || fail "without a marker: $got"
 
+# post-install stick left plugged in across reboot (<75 s uptime): skips cold-boot dump, keeps collect-keep armed,
+# and collects logs + shows popup on every subsequent insert during the drive
+stick 0; cp scripts/collect_logs.sh "$tmp/usb/scripts/collect_logs.sh"; run A=1
+[ -f "$tmp/usb/collect-keep" ] && [ "$(cat "$tmp/usb/collect-keep")" = "auto-post-deploy" ] || fail "deploy did not arm collect-keep"
+: > "$tmp/popups"; echo "25.40 10.00" > "$tmp/uptime"
+run UPTIME_FILE="$tmp/uptime"; got=$(seen)
+[ -z "$got" ] && [ "$(cat "$tmp/usb/collect-keep")" = "auto" ] || fail "cold-boot stick left inserted should skip dump: $got"
+echo "180.00 90.00" > "$tmp/uptime"
+: > "$tmp/popups"; run UPTIME_FILE="$tmp/uptime"; got1=$(seen)
+: > "$tmp/popups"; run UPTIME_FILE="$tmp/uptime"; got2=$(seen)
+case "$got1" in *Logs*|*logs*|*report*) ;; *) fail "first re-insert did not show collect popup: $got1" ;; esac
+[ "$got1" = "$got2" ] && [ -f "$tmp/usb/collect-keep" ] || fail "second re-insert did not keep collecting: $got1 vs $got2"
+: > "$tmp/popups"; : > "$tmp/usb/margin-on"; run UPTIME_FILE="$tmp/uptime"; got3=$(seen)
+[ -z "$got3" ] && [ -f "$tmp/usb/margin-on.done" ] && [ -f "$tmp/usb/collect-keep" ] || fail "toggle marker on auto-armed stick ran unrequested collect: $got3"
+
+# the stick stays in the car: no collection at the next start either, only when it is put in later
+echo "14.00 5.00" > "$tmp/uptime"; : > "$tmp/popups"; run UPTIME_FILE="$tmp/uptime"; got=$(seen)
+[ -z "$got" ] && [ "$(cat "$tmp/usb/collect-keep")" = auto ] || fail "a stick that stays in collects at every start: $got"
+echo 1 > "$tmp/usb/collect-keep"; run UPTIME_FILE="$tmp/uptime"; got=$(seen)
+[ -n "$got" ] || fail "collect-keep of a person must count at a start too"
+
+# looking for markers starts no programs for every file: it was some 3000 for a stick with nothing to do, 2 minutes in the car
+stick 0; rm "$tmp/usb/deploy"; mkdir -p "$tmp/cnt" "$tmp/rw/om/iap2"; : > "$tmp/rw/om/iap2/autostart"; : > "$tmp/calls"
+for c in basename tr; do printf '#!/bin/sh\necho x >> "%s/calls"\nexec %s "$@"\n' "$tmp" "$(command -v $c)" > "$tmp/cnt/$c"; chmod +x "$tmp/cnt/$c"; done
+for f in INSTALL.log LICENSE NOTICE.md README-FIRST.txt SHA256SUMS SINON.log LOGS-READY.txt addioCable-bugreport.txt addioCable-logs.tar.gz deploy-all.done; do : > "$tmp/usb/$f"; done
+run PATH="$tmp/cnt:$PATH"; n=$(wc -l < "$tmp/calls")
+grep -q 'no marker - nothing to do' "$tmp/usb/CONTROL.log" && [ "$n" -lt 300 ] || fail "$n programs only to look for markers"
+
+# back to the defaults of the Wi-Fi, alone and with an install
+for m in alone deploy; do
+	stick 0; [ $m = deploy ] || rm "$tmp/usb/deploy"; mkdir -p "$tmp/rw/om/iap2"
+	for f in ampdu_lowlat ampdu_stock ampdu_txaggr_on; do : > "$tmp/rw/om/iap2/$f"; done
+	: > "$tmp/usb/Ampdu-Default"; run A=1
+	[ -z "$(ls "$tmp/rw/om/iap2" | grep ampdu)" ] && [ ! -e "$tmp/usb/Ampdu-Default" ] || fail "ampdu-default $m"
+done
+
 # --- a setting on the same stick: both are done, with one insert ---
 installed() { [ -f "$tmp/rw/om/iap2/iap2_bridge.sh" ] && [ -f "$tmp/usb/deploy.done" ]; }
 for m in lang-pl diag-on frames-on delay-on margin-on smooth-off altopus48-on alertpcm-on aa-precond-on lane-info; do

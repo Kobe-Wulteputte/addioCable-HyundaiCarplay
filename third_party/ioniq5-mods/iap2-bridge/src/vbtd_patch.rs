@@ -123,6 +123,11 @@ const KNOWN_TARGETS: &[KnownTarget] = &[
         expected_patched_sha256: Some("20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8"),
     },
     KnownTarget {
+        label: "vbtd-51 260319",
+        stock_sha256: "e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387",
+        expected_patched_sha256: Some("ce8b9a52654dcf3736c98fcb6a69903e0dfc7545b9210fe6fc5f6c9a2e9afd7c"),
+    },
+    KnownTarget {
         label: "vbtd-63 260128",
         stock_sha256: "c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9",
         expected_patched_sha256: Some("d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818"),
@@ -130,6 +135,11 @@ const KNOWN_TARGETS: &[KnownTarget] = &[
     KnownTarget {
         label: "vbtd-63 260820",
         stock_sha256: "8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b",
+        expected_patched_sha256: None,
+    },
+    KnownTarget {
+        label: "vbtd-63 260319",
+        stock_sha256: "056b3f1474d528c664dc433934112fd3113526801c1ac9f132ee82ef0565eff9",
         expected_patched_sha256: None,
     },
 ];
@@ -874,6 +884,37 @@ mod tests {
                 false
             ),
             Ok("vbtd-63 260820")
+        );
+        assert_eq!(
+            verify_known_target(
+                &mk(
+                    "e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387",
+                    "ce8b9a52654dcf3736c98fcb6a69903e0dfc7545b9210fe6fc5f6c9a2e9afd7c"
+                ),
+                false
+            ),
+            Ok("vbtd-51 260319")
+        );
+        assert!(
+            verify_known_target(
+                &mk(
+                    "e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387",
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                false
+            )
+            .unwrap_err()
+            .contains("mismatch")
+        );
+        assert_eq!(
+            verify_known_target(
+                &mk(
+                    "056b3f1474d528c664dc433934112fd3113526801c1ac9f132ee82ef0565eff9",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ),
+                false
+            ),
+            Ok("vbtd-63 260319")
         );
         let unk = mk("1111", "2222");
         assert!(verify_known_target(&unk, false).unwrap_err().contains("unrecognized"));

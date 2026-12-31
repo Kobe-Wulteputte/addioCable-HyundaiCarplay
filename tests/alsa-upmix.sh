@@ -67,6 +67,7 @@ static void *next_alsa_rc4(const char *name, const char *alias) { (void)alias; r
 static int16_t out[65536];
 static unsigned long out_frames;
 static unsigned int hw_ch = 2;
+static long write_error; static int calls_ok;	/* so many writes still work */
 static int32_t fake_prepare(void *s) { (void)s; return 0; }
 static void fake_format(void *s, const ASBD *f) { (void)s; (void)f; }
 static int fake_channels(snd_pcm_t *p, void *h, unsigned int v) { (void)p; (void)h; (void)v; return 0; }
@@ -75,6 +76,7 @@ static int fake_close(snd_pcm_t *p) { (void)p; return 0; }
 static alsa_sframes_t fake_writei(snd_pcm_t *p, const void *b, alsa_uframes_t n)
 {
 	(void)p;
+	if (write_error && calls_ok-- <= 0) return write_error;
 	memcpy(out + out_frames * hw_ch, b, n * hw_ch * 2);   /* ASan: reads past a mono buffer that was not converted */
 	out_frames += n;
 	return (alsa_sframes_t)n;
@@ -142,6 +144,16 @@ int main(int argc, char **argv)
 	check(on, "24 kHz mono is converted");
 	if (on) check(snd_pcm_writei(pcm, mono, N) == N && out_frames >= 2 * N - 2 && out_frames <= 2 * N + 2,
 		      "  twice the frames (normal speed)");
+	prepare(dev, 24000, 1);
+	write_error = -32; calls_ok = 0;	/* -EPIPE: only a caller that sees it repairs the device */
+	check(snd_pcm_writei(pcm, mono, N) == -32, "  a write error with nothing played is an error");
+	write_error = 0;
+	check(snd_pcm_writei(pcm, mono, N) == N && out_frames >= 2 * N - 2 && out_frames <= 2 * N + 2, "  and the same sound can be sent again");
+	prepare(dev, 24000, 1);
+	write_error = -32; calls_ok = 1;
+	alsa_sframes_t part = snd_pcm_writei(pcm, mono, N);
+	check(part > 0 && part < N, "  an error after the first part tells how much was played");
+	write_error = 0;
 	check(!prepare(dev, 48000, 2), "48 kHz stereo is left alone");
 
 	FILE *f = fopen(NOUPMIX_FLAG, "w");

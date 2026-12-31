@@ -57,7 +57,8 @@ const LOGO_AGAIN: Duration = Duration::from_secs(60);
 const LOGOS_MAX: usize = 768 * 1024;
 /// The tuner answers in some ms
 const TUNE_LIMIT: Duration = Duration::from_millis(1500);
-/// The key for the next station, as the car gives it to its radio app. The one for the previous is not known.
+/// Faceplate seek keys in AppEURadio (`DABAppEngine::onSeekTrackEvent`: `0x137` = Prev, `0x138` = Next).
+const KEY_PREV: i32 = 311;
 const KEY_NEXT: i32 = 312;
 
 #[derive(Clone, Debug)]
@@ -286,6 +287,7 @@ pub enum Go {
     /// bring the sound of this source over, after this station of the tuner
     Start(u16, Option<Station>),
     NextDab,
+    PrevDab,
     Pause,
     Resume,
 }
@@ -512,10 +514,25 @@ impl Fm {
             RadioCommand::Play if fm || dab => return Err("already on"),
             // the car's app has its last station
             RadioCommand::Play => return Ok(Go::Start(if self.dab { DAB } else { FM }, None)),
-            RadioCommand::Tune(RadioBand::Dab, _) if dab => return if self.paused { Ok(Go::Resume) } else { Err("already on") },
-            RadioCommand::Tune(RadioBand::Dab, _) => return Ok(Go::Start(DAB, None)),
+            RadioCommand::Source(RadioBand::Dab) | RadioCommand::Tune(RadioBand::Dab, _) => {
+                self.dab = true;
+                return if dab {
+                    if self.paused { Ok(Go::Resume) } else { Err("already on") }
+                } else {
+                    Ok(Go::Start(DAB, None))
+                };
+            }
+            RadioCommand::Source(RadioBand::Fm) => {
+                self.dab = false;
+                if fm {
+                    return if self.paused { Ok(Go::Resume) } else { Err("already on") };
+                }
+                let pick = on.filter(|f| list.contains(f)).or_else(|| list.first().copied()).or(on);
+                let station = pick.map(|khz| Station { khz, pi: self.heard.get(&khz).map_or(0, |h| h.pi) });
+                return Ok(Go::Start(FM, station));
+            }
             RadioCommand::Next if dab => return Ok(Go::NextDab),
-            RadioCommand::Previous if dab => return Err("not possible with DAB"),
+            RadioCommand::Previous if dab => return Ok(Go::PrevDab),
             RadioCommand::Tune(RadioBand::Fm, id) => id.parse().ok().filter(|f| list.contains(f)),
             // the dial: the station next to it, or the frequency itself
             RadioCommand::TuneFrequency(f) => list
@@ -527,9 +544,9 @@ impl Fm {
                 .filter(|f| (87_500..=108_000).contains(f)),
             RadioCommand::Next => next(),
             RadioCommand::Previous => previous(),
-            _ => return Err("nothing to do"),
         }
         .ok_or("no such station")?;
+        self.dab = false;
         if fm && self.tuned.as_ref().is_some_and(|t| t.khz == f) {
             return if self.paused { Ok(Go::Resume) } else { Err("already on") };
         }
@@ -652,8 +669,8 @@ pub enum Step {
     /// the source plays, but another station
     Tune(Station),
     Done,
-    /// the car did not bring the sound over
-    NoSound,
+    /// the car did not bring the sound of this source (`FM` or `DAB`) over
+    NoSound(u16),
     /// the tuner stays where it is
     NoStation,
     /// the driver chose view or off meanwhile
@@ -685,7 +702,7 @@ impl Going {
             // on already: then the car went somewhere else, and that is what counts
             return match self.on {
                 Some(_) => Step::Done,
-                None if now.saturating_duration_since(self.asked) >= START_LIMIT => Step::NoSound,
+                None if now.saturating_duration_since(self.asked) >= START_LIMIT => Step::NoSound(self.source),
                 None => Step::Wait,
             };
         }
@@ -779,6 +796,7 @@ pub trait Tuner {
     fn tune(&mut self, s: Station, on: bool) -> Result<(), String>;
     fn start(&mut self, source: u16) -> Result<(), String>;
     fn next_dab(&mut self) -> Result<(), String>;
+    fn prev_dab(&mut self) -> Result<(), String>;
     /// the time between station and sound in the car's own app
     fn pause(&mut self);
     fn told(&mut self, what: String, res: Result<(), String>);
@@ -814,6 +832,10 @@ pub fn work(commands: impl IntoIterator<Item = (Go, Leave)>, gate: &Gate, car: &
             Go::NextDab => {
                 let res = car.next_dab();
                 car.told("next DAB station".into(), res);
+            }
+            Go::PrevDab => {
+                let res = car.prev_dab();
+                car.told("previous DAB station".into(), res);
             }
             Go::Pause | Go::Resume => {}
         }
@@ -895,6 +917,14 @@ pub fn next_dab() -> Result<(), String> {
     radio_app("faceplatekey", &[KEY_NEXT, 1])?;
     std::thread::sleep(Duration::from_millis(80));
     radio_app("faceplatekey", &[KEY_NEXT, 2])
+}
+
+/// The previous DAB station (`DABAppEngine::onSeekTrackEvent` `0x137`)
+#[cfg(unix)]
+pub fn prev_dab() -> Result<(), String> {
+    radio_app("faceplatekey", &[KEY_PREV, 1])?;
+    std::thread::sleep(Duration::from_millis(80));
+    radio_app("faceplatekey", &[KEY_PREV, 2])
 }
 
 /// Bring the sound of FM or DAB over without the screen of the car's radio, as ApplicationManager does
@@ -1248,17 +1278,30 @@ mod tests {
         assert!(r.playing && r.band == RadioBand::Dab && r.frequency.is_none() && r.fm.current.is_none());
         assert_eq!((r.title.as_str(), r.artist.as_str(), r.dab.current.as_deref()), ("Song", "Artist", Some("Test DAB")));
         assert_eq!(fm.wish(&RadioCommand::Next, t), Ok(Go::NextDab));
-        assert!(fm.wish(&RadioCommand::Previous, t).is_err());
-        // CarPlay plays: Play brings DAB back, a tap on an FM station FM
+        assert_eq!(fm.wish(&RadioCommand::Previous, t), Ok(Go::PrevDab));
+        // Switching source from DAB to FM starts FM (picking first heard station 90.1 MHz) and flips band to Fm:
+        assert_eq!(
+            fm.wish(&RadioCommand::Source(RadioBand::Fm), t),
+            Ok(Go::Start(FM, Some(Station { khz: 90_100, pi: 0x1001 })))
+        );
+        assert_eq!(fm.view(t).band, RadioBand::Fm);
+        // Switching source back to DAB while DAB is still the car's active audio source is already on, and restores band:
+        assert_eq!(fm.wish(&RadioCommand::Source(RadioBand::Dab), t), Err("already on"));
+        assert_eq!(fm.view(t).band, RadioBand::Dab);
+        // CarPlay plays: Play brings DAB back, Source(Dab)/Tune(Dab) starts DAB, Source(Fm)/Tune(Fm) starts FM
         fm.set_source(76);
         assert!(!fm.view(t).playing && fm.view(t).dab.current.is_none());
         assert_eq!(fm.wish(&RadioCommand::Play, t), Ok(Go::Start(DAB, None)));
+        assert_eq!(fm.wish(&RadioCommand::Source(RadioBand::Dab), t), Ok(Go::Start(DAB, None)));
         assert_eq!(fm.wish(&RadioCommand::Tune(RadioBand::Dab, "Test DAB".into()), t), Ok(Go::Start(DAB, None)));
         assert_eq!(fm.wish(&RadioCommand::Tune(RadioBand::Fm, "100200".into()), t), Ok(Go::Start(FM, Some(TWO))));
-        // FM plays, and the app has not told yet: nothing of DAB
+        // FM plays, and the app has not told yet: nothing of DAB, and Source(Dab) starts DAB
         fm.set_source(FM);
         fm.take(&tuned(9010, 0x1001, "TEST"), t);
         assert_eq!((fm.view(t).title.as_str(), fm.view(t).band), ("TEST", RadioBand::Fm));
+        assert_eq!(fm.wish(&RadioCommand::Source(RadioBand::Fm), t), Err("already on"));
+        assert_eq!(fm.wish(&RadioCommand::Source(RadioBand::Dab), t), Ok(Go::Start(DAB, None)));
+        assert_eq!(fm.view(t).band, RadioBand::Dab);
     }
 
     #[test]
@@ -1333,7 +1376,9 @@ mod tests {
         fm.set_source(76);
         // the car does nothing
         let mut g = Going::new(FM, Some(TWO), t);
-        assert_eq!((g.step(&fm, ms(4900)), g.step(&fm, ms(5000))), (Step::Wait, Step::NoSound));
+        assert_eq!((g.step(&fm, ms(4900)), g.step(&fm, ms(5000))), (Step::Wait, Step::NoSound(FM)));
+        let mut g_dab = Going::new(DAB, None, t);
+        assert_eq!((g_dab.step(&fm, ms(4900)), g_dab.step(&fm, ms(5000))), (Step::Wait, Step::NoSound(DAB)));
         // FM starts with its own last station: once more
         let mut g = Going::new(FM, Some(TWO), t);
         assert!(g.step(&fm, ms(100)) == Step::Wait && g.starts());
@@ -1400,6 +1445,9 @@ mod tests {
         }
         fn next_dab(&mut self) -> Result<(), String> {
             self.did("next".into())
+        }
+        fn prev_dab(&mut self) -> Result<(), String> {
+            self.did("prev".into())
         }
         fn pause(&mut self) {}
         fn told(&mut self, what: String, res: Result<(), String>) {
@@ -1502,7 +1550,7 @@ mod tests {
         let ask = || Some((Going::new(FM, Some(TWO), t), gate.leave().unwrap()));
         let mut going = ask();
         let step = go_on(&mut going, &gate, &fm, t + START_LIMIT).unwrap().0;
-        assert_eq!(step, Step::NoSound);
+        assert_eq!(step, Step::NoSound(FM));
         let mut going = ask();
         set("read");
         assert!(go_on(&mut going, &gate, &fm, t + Duration::from_secs(1)).is_none());

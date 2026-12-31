@@ -9,15 +9,19 @@ set -u
 ROOT=${ROOT_PREFIX:-}
 SKIP_WIFI=${SKIP_WIFI:-0}
 VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
+VBTD_SHA_260319=e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387
 VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
 VBTD63_SHA_260128=c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9
+VBTD63_SHA_260319=056b3f1474d528c664dc433934112fd3113526801c1ac9f132ee82ef0565eff9
 VBTD63_SHA_260820=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b
-# The bridge's patched copies (build/iap2-bridge/vbtd_patch*.inc): the fast boot path runs them as a
-# real file at /tmp/vbtd, so an update over a running install finds one there instead of the symlink.
+# The bridge's patched copies (build/iap2-bridge/vbtd_patch*.inc and iap2bt patch-vbtd): the fast boot
+# path runs them as a real file at /tmp/vbtd, so an update over a running install finds one there instead of the symlink.
 VBTD_PATCHED_260128=7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc
+VBTD_PATCHED_260319=ce8b9a52654dcf3736c98fcb6a69903e0dfc7545b9210fe6fc5f6c9a2e9afd7c
 VBTD_PATCHED_260820=20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8
 VBTD63_PATCHED_260128=d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818
 FW_SHA_260128=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
+FW_SHA_260319=a19b62aea8cb6ca08a4dfd344856676e04910028713391492e4b5d0c3e4e513f
 FW_SHA_260820=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793
 say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*"; exit 1; }
@@ -45,8 +49,9 @@ say "vbtd-51 sha256: $vh"
 say "framework sha256: $fh"
 case "$vh" in
 	"$VBTD_SHA_260128") FW_BUILD=260128; FW_SHA=$FW_SHA_260128 ;;
+	"$VBTD_SHA_260319") FW_BUILD=260319; FW_SHA=$FW_SHA_260319 ;;
 	"$VBTD_SHA_260820") FW_BUILD=260820; FW_SHA=$FW_SHA_260820 ;;
-	*) fail "stock vbtd-51 is not a supported Gen5W_L build (expected 260128 $VBTD_SHA_260128 or 260820 $VBTD_SHA_260820)" ;;
+	*) fail "stock vbtd-51 is not a supported Gen5W_L build (expected 260128 $VBTD_SHA_260128, 260319 $VBTD_SHA_260319 or 260820 $VBTD_SHA_260820)" ;;
 esac
 say "firmware build: Gen5W_L $FW_BUILD"
 # The bridge binds its audio shim over the framework at boot, so on a running unit this path is the
@@ -121,7 +126,7 @@ if [ "$SKIP_WIFI" = "0" ]; then
 				"$VBTD63_PATCHED_260128")
 					active="$ROOT/app/bin/vbtd-63"
 					say "bluetooth: the bridge's patched vbtd-63 is running (update over an existing install)" ;;
-				"$VBTD_PATCHED_260128"|"$VBTD_PATCHED_260820")
+				"$VBTD_PATCHED_260128"|"$VBTD_PATCHED_260319"|"$VBTD_PATCHED_260820")
 					active="$VBTD"
 					say "bluetooth: the bridge's patched vbtd-51 is running (update over an existing install)" ;;
 				*)
@@ -136,10 +141,10 @@ if [ "$SKIP_WIFI" = "0" ]; then
 			say "vbtd-63 sha256: $v63"
 			case "$v63" in
 				"$VBTD63_SHA_260128") ;;
-				"$VBTD63_SHA_260820")
+				"$VBTD63_SHA_260319"|"$VBTD63_SHA_260820")
 					_iap2bt="$(dirname "$0")/../iap2/iap2bt"
 					if [ "${PREFLIGHT_PROBE_ONLY:-0}" = "1" ] && [ ! -f "$_iap2bt" ]; then
-						say "vbtd-63: known 260820 sha verified (probe-only; ELF anchor check runs on install)"
+						say "vbtd-63: known $FW_BUILD sha verified (probe-only; ELF anchor check runs on install)"
 					elif [ -z "$ROOT" ] || [ -f "$_iap2bt" ]; then
 						[ -f "$_iap2bt" ] || fail "iap2bt missing on USB stick for vbtd-63 verify"
 						# FAT32 / Tuxera texfat mounts USB sticks at /media/usb/* without +x / exec permission (#49):

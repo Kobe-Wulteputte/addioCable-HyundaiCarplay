@@ -17,10 +17,10 @@ VBT_CONF=$TMP/VBTConfig.json; WLAN_ADDR_FILE=$TMP/wlan0_address
 mkdir -p "$OM/iap2" "$R" "$B"
 echo '{"Default Device Name": "Elantra", "Device Name": "", "Device Address": "02:00:00:11:22:33"}' > "$VBT_CONF"
 echo 02:00:00:44:55:66 > "$WLAN_ADDR_FILE"
-for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name p2p_disabled_wanted band_24_wanted no_vht_wanted \
-          ht40_only_wanted ap_idle_opt ap_conf_plain ap_start cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs \
+for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name p2p_disabled_wanted band_24_wanted eu_unit_detected no_vht_wanted \
+          ht40_only_wanted ap_idle_opt ap_route_tune ap_conf_plain ap_start cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs \
           carplay_ap_vendor_elems vehicular_ie_wanted mode_of cpie_plain mac_hex conf_24 conf_5 wireless_mode ap_up_saved trial_read trial_write band_note try_5g_again; do
-    awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /}[[:space:]]*$/ && (/^}/ || index($0, n "(){") == 1) { exit }' "$SRC"
+    FN="$fn" awk 'index($0, ENVIRON["FN"] "(){") == 1 { on = 1 } on { print } on && /}[[:space:]]*$/ && (/^}/ || index($0, ENVIRON["FN"] "(){") == 1) { exit }' "$SRC"
 done | sed "s|/usr/sbin/wpa_supplicant|$TMP/wpa|" > "$TMP/fns.sh"
 L() { :; }; R_() { :; }; usb_mounts() { :; }; ap_pids() { :; }; ip() { :; }; wl() { echo ok; }
 wait_ap() { return 0; }; ap_brief() { :; }; apply_wl_ap_pre() { :; }
@@ -50,7 +50,7 @@ check() {   # check <what> <file>
         /^\}/ { net = 0; next }
         { k = $0; sub(/^[[:space:]]*/, "", k); sub(/=.*/, "", k) }
         !net && k !~ /^(country|ctrl_interface|ap_scan|p2p_disabled|ap_vendor_elements|p2p_go_ht40|p2p_go_vht)$/ { print "outside network={}: " k }
-        net && k !~ /^(ssid|mode|frequency|key_mgmt|proto|pairwise|group|psk|ap_max_inactivity)$/ { print "in network={}: " k }' "$2")
+        net && k !~ /^(ssid|mode|frequency|scan_freq|key_mgmt|proto|pairwise|group|psk|ap_max_inactivity)$/ { print "in network={}: " k }' "$2")
     [ -z "$bad" ] || fail "$1: $bad"
     [ "$(grep -c '^    ap_max_inactivity=86400$' "$2")" = 1 ] || fail "$1: ap_max_inactivity is not in network={} once"
     real_check "$1" "$2"
@@ -85,8 +85,8 @@ done
 ! grep -E 'new_option|vendor|p2p|inactivity' "$R/plain-wpa_ap.conf" || fail "the plain config still has extras"
 real_check "plain" "$R/plain-wpa_ap.conf"
 # Top-level preamble: usb_mounts must be defined BEFORE refresh_vbt_name runs at startup (zero stderr, honors USB iap2_model_ssid)
-awk '/^SSID=/{on=1} on{print} on && /^refresh_vbt_name$/{exit}' "$SRC" > "$TMP/preamble.sh"
-grep -q '^usb_mounts(){' "$TMP/preamble.sh" || fail "usb_mounts must be defined before top-level refresh_vbt_name"
+awk '/^MOUNTS=/{print; next} index($0, "usb_mounts(){") == 1 {u=1} u{print; if ($0 == "}") u=0; next} /^SSID=/{on=1} on{print} on && $0 == "refresh_vbt_name" {exit}' "$SRC" > "$TMP/preamble.sh"
+awk 'index($0, "usb_mounts(){") == 1 {u=NR} $0 == "refresh_vbt_name" {exit !(u && u < NR)}' "$SRC" || fail "usb_mounts must be defined before top-level refresh_vbt_name"
 printf '/dev/sda1 /media/usb/test vfat rw 0 0\n' > "$TMP/pre_mounts"
 (
     OM=$TMP/om; IAP2_VBT_CONF=$TMP/pre_vbt.json; MOUNTS=$TMP/pre_mounts
@@ -133,6 +133,44 @@ printf 'network={\n    frequency=5180\n}\n' > "$BOOTAP"; band_note
 two4; band_note; : > "$OM/iap2/band_24"
 [ "$(again)" = saved ] || fail "band_24"
 rm -f "$OM/iap2/band_24"; FELL_24=""
+# EU automatic 5 GHz default is 40 MHz VHT (p2p_go_ht40=1 + p2p_go_vht=1, adds scan_freq);
+# explicit no_vht selects 20 MHz, and ht40/vht80 always override a stale no_vht flag.
+(
+    IAP2_EU_RADIO=$TMP/AppEURadio; IAP2_EU_BT=$TMP/no_bt; IAP2_ETC_VER=$TMP/no_ver
+    : > "$IAP2_EU_RADIO"
+    rm -f "$OM/iap2/no_vht" "$OM/iap2/ht40" "$OM/iap2/vht80" "$OWNER_AP_CONF"
+    ! no_vht_wanted && ht40_only_wanted || exit 20
+    c=$(conf_5 5745 owner)
+    grep -qx 'p2p_go_ht40=1' "$c" && grep -qx 'p2p_go_vht=1' "$c" || exit 21
+    grep -qx '    scan_freq=5745' "$c" || exit 22
+    # Saved boot-ap.conf without VHT lines gets 40 MHz VHT restored on EU default
+    printf 'country=DK\nnetwork={\n    ssid="IONIQ6-CarPlay"\n    mode=2\n    frequency=5745\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="TestPass-12345"\n}\n' > "$BOOTAP"
+    ap_up_saved || exit 23
+    grep -qx 'p2p_go_ht40=1' "$R/5g-wpa_ap.conf" && grep -qx 'p2p_go_vht=1' "$R/5g-wpa_ap.conf" || exit 24
+    grep -qx '    scan_freq=5745' "$R/5g-wpa_ap.conf" || exit 25
+    # Explicit no_vht selects 20 MHz and strips p2p_go_ht40/p2p_go_vht
+    : > "$OM/iap2/no_vht"
+    no_vht_wanted && ! ht40_only_wanted || exit 26
+    c20=$(conf_5 5745 owner)
+    ! grep -qE '^p2p_go_(ht40|vht)=1$' "$c20" || exit 27
+    # Explicit ht40 / vht80 take precedence over stale no_vht
+    : > "$OM/iap2/ht40"
+    ! no_vht_wanted && ht40_only_wanted || exit 28
+    c40=$(conf_5 5745 owner)
+    grep -qx 'p2p_go_ht40=1' "$c40" && grep -qx 'p2p_go_vht=1' "$c40" || exit 29
+    rm -f "$OM/iap2/ht40"; : > "$OM/iap2/vht80"
+    ! no_vht_wanted && ! ht40_only_wanted || exit 30
+    c80=$(conf_5 5745 owner)
+    grep -qx 'p2p_go_ht40=1' "$c80" && grep -qx 'p2p_go_vht=1' "$c80" || exit 31
+    # Non-EU automatic default stays VHT80
+    rm -f "$OM/iap2/vht80" "$OM/iap2/no_vht" "$IAP2_EU_RADIO"
+    ! no_vht_wanted && ! ht40_only_wanted || exit 32
+    # Route tuning sets ssthresh 64 without slowing CarPlay :7000 via subnet-wide rto_min
+    ip() { echo "ip $*" >> "$TMP/ip.calls"; }
+    : > "$TMP/ip.calls"
+    ap_route_tune
+    grep -qx 'ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 ssthresh 64' "$TMP/ip.calls" || exit 33
+) || fail "EU 40 MHz VHT default / scan_freq / route tuning failed (rc=$?)"
 # ap_up says so in both places where it gives up on 5 GHz
 [ "$(grep -c 'FELL_24=1; ' "$SRC")" = 2 ] || fail "FELL_24 is not set twice"
 echo "ap-conf: ok ($n configurations)"

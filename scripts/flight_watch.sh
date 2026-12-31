@@ -98,22 +98,24 @@ is_bcmdhd_ap() {
 }
 
 # Established AirPlay (:7000) and Android Auto (:5288) connections from outside -> cur_tcp, cur_aa_tcp.
-# Pure in-shell /proc/net/tcp{,6} parse: 0 child forks per poll (#61).
-count_tcp() {
-	cur_tcp=0; cur_aa_tcp=0
-	for _tf in "$PROC/net/tcp" "$PROC/net/tcp6"; do
-		[ -r "$_tf" ] || continue
-		while read -r _sl _loc _rem _st _rest; do
-			[ "$_st" = "01" ] || continue
-			case "$_rem" in
-				0100007F:*|0100007f:*|00000000000000000000000001000000:*) continue ;;
-			esac
-			case "$_loc" in
-				*:1B58) cur_tcp=$((cur_tcp + 1)) ;;
-				*:14A8) cur_aa_tcp=$((cur_aa_tcp + 1)) ;;
-			esac
-		done < "$_tf"
-	done
+# The last line of the bridge's state file and the open projection connections, all in one awk. `while read`
+# in the shell reads byte by byte, some 150 system calls for each line of the tables, also for the closed
+# connections that stay there for a minute.
+read_links() {
+	cur_tcp=0; cur_aa_tcp=0; cur_state=""
+	set --                               # awk gives up at a file that is not there
+	for _tf in "$PROC/net/tcp" "$PROC/net/tcp6" "$R/state"; do [ -r "$_tf" ] && set -- "$@" "$_tf"; done
+	[ $# -gt 0 ] || return 0
+	_ct=$(STATE="$R/state" awk '
+		FILENAME == ENVIRON["STATE"] { if ($0 !~ /^tap_event/) l = $0; next }
+		$4 == "01" && toupper($2) ~ /:(1B58|14A8)$/ {
+			r = toupper($3)
+			if (index(r, "0100007F:") == 1 || index(r, "00000000000000000000000001000000:") == 1) next
+			if (toupper($2) ~ /:1B58$/) c++; else a++
+		} END { print c + 0, a + 0, l }' "$@" 2>/dev/null)
+	[ -n "$_ct" ] || return 0
+	cur_tcp=${_ct%% *}; _ct=${_ct#* }
+	cur_aa_tcp=${_ct%% *}; cur_state=${_ct#* }
 }
 
 is_proj_streaming() {
@@ -540,7 +542,7 @@ fi
 prev_sig=""
 prev_rate=""
 weak_rssi_logged=0
-count_tcp
+read_links
 prev_tcp=$cur_tcp
 count_backtraces; prev_bt_cnt=$bt_cnt
 read_kernel; prev_kline=$kline; prev_smack=$smline
@@ -627,7 +629,7 @@ while :; do
 	fi
 
 	# 4. Tunnel & session milestones (/run/iap2bt/state) + TBT guidance transitions (/run/om_hud_own)
-	cur_state=$(awk '!/^tap_event/ { l = $0 } END { print l }' "$R/state" 2>/dev/null)
+	read_links
 	if [ "$cur_state" != "$prev_state" ] && [ -n "$cur_state" ]; then
 		case "$cur_state" in
 			*tunnel_start*)
@@ -652,8 +654,7 @@ while :; do
 		prev_hud_own=$cur_hud_own
 	fi
 
-	# 5. AirPlay (:7000) and Wireless AA (:5288) TCP socket counts from /proc (zero radio ioctls)
-	count_tcp
+	# 5. AirPlay (:7000) and Wireless AA (:5288) connections: counted by read_links above (zero radio ioctls)
 
 	# 6. Wi-Fi AP, autonomous channel switch, IPv6 link-local, and station RF link
 	# While audio/video projection is actively streaming and wlan0 operstate is UP, skip periodic

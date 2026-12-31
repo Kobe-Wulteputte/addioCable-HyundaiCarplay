@@ -23,7 +23,7 @@ export IAP2_VBT_CONF IAP2_WLAN_ADDR_FILE
 mkdir -p "$OM/iap2" "$R" "$B"
 
 for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name \
-          mode_of cpie_plain mac_hex p2p_disabled_wanted band_24_wanted no_vht_wanted ht40_only_wanted \
+          mode_of cpie_plain mac_hex p2p_disabled_wanted band_24_wanted eu_unit_detected no_vht_wanted ht40_only_wanted \
           ap_idle_opt cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs carplay_ap_vendor_elems \
           conf_24 conf_5 wireless_mode ap_up_saved chanim_apply radio_report; do
   awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
@@ -55,6 +55,7 @@ ap_start() { :; }
 wait_ap() { return 0; }
 ap_brief() { echo "mode=AP state=COMPLETED"; }
 ampdu_lowlat_wanted() { return 1; }
+ampdu_txaggr_off_wanted() { return 0; }
 chanim_wanted() { return 1; }
 on_5g() { return 0; }
 

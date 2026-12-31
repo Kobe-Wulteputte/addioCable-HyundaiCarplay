@@ -155,6 +155,18 @@ emulator; the unit tests compare with them.
 | SYNC off/on | `4A0` d3 = `F7`/`FB` | `cmd-all` |
 | seat off, heating 1..3, ventilation 1..3 | `4A2` d4 = 2, 6..8, 3..5 in the high (driver) or low (passenger) half, then all `FF` 120 ms later | `cmd-all` |
 
+**The Kia Sportage NQ5 on firmware `260319`** takes the same frames, with these differences. `iap2vs` knows it by
+`/etc/version.txt` together with the vehicle code of the unit's own programs (`-pvv:0x1A`, kept in
+`/rw_data/om/iap2/vs_pvv`). Nothing changes on any other car or firmware.
+- One frame per command: no all `FF` after off, front defrost, rear window and recirculation (the seats keep theirs).
+- Climate off is the climate screen's own button: `49F` d1 = `0F`, then at once `49F` d4 = `DF`.
+- AUTO pressed while AUTO is on is the next of its three levels, so it is sent once. "On" and
+  "defrost off" are the same button: it is not pressed again within 3 seconds.
+- The fan slider moved up while the climate is off sends climate on (AUTO); the car then picks the fan step.
+- Not sent: vent mixes other than the four above, MAX A/C and A/C while the climate is off, rear seats, the steering
+  wheel key and the initial request. They were not tried on that car, and `call` refuses their frames.
+- The climate frames come as `380` / `382` / `383` / `384`, each only when it changes.
+
 ### 2D (`SecondeLow`) Climate Write-Control (Elantra `CN7_PE`, Inster — `v1.2.36+`)
 
 Verified against `AppClimateModel::mmusSetUSMCANMicomRecv2D` (`AppHomeScreen` `260820`), `VH_SecondLowVehicleManager` (`AppVH` `260820`), and a live EU Hyundai Elantra `CN7_PE` (`260820`) `SetCANMicomRecv` TX/RX capture (`#2`, `@Adrixop95`). On `2D` platforms (`CANService` gen `0`, `0x131..0x135`), even the stock touchscreen temperature slider steps `0.5 °C` at a time via `0x034` byte 0 rather than sending a direct setpoint frame:
@@ -212,6 +224,29 @@ Two cuts were observed in the initial `cmd-all` car test of 2026-12-22 (~1 and 2
 2. **`AppProjection` `SIGSEGV` (`signal 11`) 8 s after an abrupt disconnect (`vendor/cpaac.c`):**
    - In `libAirPlay.so`, when keepalive times out ~8 s after an abrupt stream drop, `AirPlayReceiverSessionTearDown` (`0x1763e`) frees `MirroredRingBuffer`, `AirTunesClock`, and the event socket *before* `AirPlayReceiverSessionPlatformFinalize` runs, leaving `g_session` non-NULL while `tun_down_thread` (e.g. `EvChannel`'s 10 s `0xA101` heartbeat) could call `AirPlayReceiverSessionSendiAPMessage(g_session)`, and an older session's delayed `Finalize` could shut down listeners already opened by a reconnecting session's `SETUP`.
    - **Fix:** Interposed `AirPlayReceiverSessionTearDown` to clear `g_session` under `g_sess_mu` *before* `libAirPlay` frees session internals, scoped data-stream listeners and `g_vs_tx` sockets to their owning `session` pointer (`ds_shutdown_session`), and added `CFStringGetCString` fallback (`cfstr_read`) wherever `CFStringGetCStringPtr` can return `NULL`.
+
+## Audio in the Classic, Apps and Ultra styles
+
+All three styles use the same decoding and playout code in `vendor/cpaac.c` (exact-frame timeline and smoothed delay,
+see [fixAudio.md](fixAudio.md)). Nothing in it depends on the style. What differs is the session setup: `Classic` needs
+no re-pairing and no theme download. Only the car's radio in CarPlay (`vs-radio`, experimental) has audio handling of
+its own.
+
+A style's audio counts as car-verified only with a log of a real drive in exactly that style (#189):
+
+| Style | Status |
+|---|---|
+| `Ultra` | **Car-verified** on a 2024 Hyundai Elantra (CN7_PE), firmware 260820, iPhone 15 Pro, `v1.2.105-beta6`, wireless |
+| `Apps` | Open. Still needed: one drive in `vs-apps` with exact-frame playout and `glitches +0` in `cpaac-run.log` |
+
+The `Ultra` drive (30 December 2026, log lines in #189) had both in one session:
+- 128 s of voice with the microphone (24 kHz Opus): 6,361 packets, 0 silent, 0 decode misses, 0 encode errors.
+- About 5 minutes of music after it: 14,125 packets, 0 silent, 0 decode misses, 30 of 30 windows with `glitches +0`,
+  smallest margin 861 ms.
+
+A weak wireless link can still break the sound, in every style. The next start of the same car had 5 glitches in 42
+windows, each time because packets from the phone came late; decoding stayed below 1.2 ms. `v1.2.105-beta7` (`ampdu_tx`
+off again) and `beta12` (#223) have changes for that.
 
 ## Climate controls in the Ultra and Apps styles
 

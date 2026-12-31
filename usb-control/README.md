@@ -48,11 +48,12 @@ After the car runs your action, it automatically renames the file to `<name>.don
 ├── collect / collect-keep  copy logs + diagnostics to collected/ and diag/ (no reboot)
 ├── hudshim-off / -on   disable or re-enable early cluster TBT compass filter (on by default)
 ├── flight-box / -off   persistent non-rebooting in-drive blackbox + snapshotter (off by default)
-├── diag-on / diag-off  toggle heavy DLT/channel/shim diagnostics (off by default)
+├── diag-on / diag-off  toggle heavy DLT/channel/shim diagnostics (off by default, off again after 10 starts)
 ├── sniff-on / sniff-off toggle 15-min UDP pcap capture on wlan0 at boot (off by default)
 ├── frames-on / -off    live A/B toggle for exact-frame playout timeline (default: on)
 ├── delay-on / -off     live A/B toggle for snd_pcm_delay 500 ms EMA (default: on)
 ├── aa-precond-on / -off  live: battery preconditioning on the way to a fast charger in Google Maps (default: off)
+├── aa-dhu-on / -off    live, experimental: Desktop Head Unit names for official Android Auto parked apps, stationary only (default: off)
 ├── ht40-on / -off      pin 5 GHz AP to 40 MHz HT40 ch 149+153 (default on .EUR. units; avoids 5.8 GHz DSRC toll beacons)
 ├── vht80-on / -off     pin 5 GHz AP to 80 MHz VHT80 ch 149/80
 ├── corners-on / -off   live: square CarPlay picture, no black rounded corners (default: off)
