@@ -1224,7 +1224,8 @@ static int apps_effective(void)
  * whereas AppProjection's stock Auto mode follows the raw LCD ambient sensor (flipping to dark mode early
  * at dusk while the car UI is still light). THEME_CONF (/run/iap2bt/cpaac.theme):
  *   "vehicle" (default) -> follow /tmp/GUI_THEME_NIGHT (1) / /tmp/GUI_THEME_DAY (0), else sensor_night
- *   "sensor" / "stock"  -> stock AppProjection ambient sensor value (sensor_night)
+ *   "sensor"            -> LIGHT_FILE from iap2bt (two brightness limits against flips at dusk), else sensor_night
+ *   "stock"             -> stock AppProjection ambient sensor value (sensor_night)
  *   "either"            -> dark (1) when EITHER /tmp/GUI_THEME_NIGHT or sensor_night==1, else light (0)
  *   "dark" / "night"    -> always dark (1)
  *   "light" / "day"     -> always light (0) */
@@ -1238,6 +1239,18 @@ static int apps_effective(void)
 static int g_cp_raw_night;
 static int g_cp_raw_night_seen;
 static int g_cp_applied_night = -1;
+
+#define LIGHT_FILE CPAAC_RUNDIR "/light-night"
+static int light_level_night(int sensor_night)
+{
+	char c = 0;
+	int fd = open(LIGHT_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, &c, 1) != 1) c = 0;
+		close(fd);
+	}
+	return c == '1' ? 1 : c == '0' ? 0 : sensor_night;
+}
 
 int cpaac_resolve_night_mode(int sensor_night)
 {
@@ -1256,7 +1269,8 @@ int cpaac_resolve_night_mode(int sensor_night)
 	}
 	const char *m = b;
 	if (strncmp(m, "theme=", 6) == 0) m += 6;
-	if (strcmp(m, "sensor") == 0 || strcmp(m, "stock") == 0) return sensor_night;
+	if (strcmp(m, "sensor") == 0) return light_level_night(sensor_night);
+	if (strcmp(m, "stock") == 0) return sensor_night;
 	if (strcmp(m, "dark") == 0 || strcmp(m, "night") == 0) return 1;
 	if (strcmp(m, "light") == 0 || strcmp(m, "day") == 0) return 0;
 	int gui = -1;

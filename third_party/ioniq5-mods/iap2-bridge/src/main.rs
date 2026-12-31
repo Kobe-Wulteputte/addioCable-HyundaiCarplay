@@ -2482,7 +2482,8 @@ async fn run(mut c: conf::Conf) {
             soc_pct: live,
             soh_pct: ev::read_soh(&ev_profile, &c.ev_soc_file),
             ..Default::default()
-        };
+        }
+        .with_saved_capacity(ev::read_capacity(&ev_profile, &c.ev_soc_file));
         let st = ev::status_value(&ev_profile, &init_tel, c.ev_soc, c.ev_range);
         log!(
             "ev: EV routing on - battery {} Wh, plugs {}, can {}, charge {}, status {st}",

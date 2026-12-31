@@ -2,6 +2,7 @@
 # tests/theme-sync.sh - verifies Issue #166 Day/Night theme sync across CarPlay (vendor/cpaac.c),
 # Android Auto (vendor/aawireless.c), and USB marker handling (usb-control/payload.sh):
 #   - All 5 modes: vehicle (default), sensor, either (dark if vehicle OR sensor), dark, light
+#   - theme=sensor follows the light level from iap2bt, and the raw sensor without it
 #   - CarPlay live transitions via poll_vehicle_gui_theme() including live cpaac.theme changes
 #   - Android Auto CAndroidAutoInterface::{init,deinit,dtor,sendNightModeData} + aaw_poll_vehicle_gui_theme()
 #   - cpaac.off passthrough and post-deinit/post-dtor safety (zero calls on torn-down AA iface)
@@ -158,6 +159,17 @@ int main(void)
 	assert(cpaac_resolve_night_mode(1) == 1);
 	assert(cpaac_resolve_night_mode(-1) == -1);
 
+	set_file(LIGHT_FILE, "0\n");
+	assert(cpaac_resolve_night_mode(1) == 0);
+	set_file(LIGHT_FILE, "1\n");
+	assert(cpaac_resolve_night_mode(0) == 1);
+	set_file(THEME_CONF, "theme=stock\n");
+	assert(cpaac_resolve_night_mode(0) == 0);
+	set_file(THEME_CONF, "theme=sensor\n");
+	set_file(LIGHT_FILE, "");
+	assert(cpaac_resolve_night_mode(0) == 0);
+	set_file(LIGHT_FILE, NULL);
+
 	set_file(THEME_CONF, "theme=either\n");
 	set_gui(0);
 	assert(cpaac_resolve_night_mode(0) == 0);
@@ -250,6 +262,19 @@ int main(void)
 	set_file(THEME_CONF, "theme=sensor\n");
 	aaw_poll_vehicle_gui_theme();
 	assert(g_aa_night_calls == 5 && g_aa_night_last == 1);
+
+	/* The light level says day, then night: AA follows it live, sensor flips change nothing */
+	set_file(LIGHT_FILE, "0\n");
+	aaw_poll_vehicle_gui_theme();
+	assert(g_aa_night_calls == 6 && g_aa_night_last == 0);
+	aaw_hook_aa_send_night_mode(&fake_aa, 0);
+	aaw_hook_aa_send_night_mode(&fake_aa, 1);
+	assert(g_aa_night_last == 0);
+	set_file(LIGHT_FILE, "1\n");
+	aaw_poll_vehicle_gui_theme();
+	assert(g_aa_night_calls == 9 && g_aa_night_last == 1);
+	set_file(LIGHT_FILE, NULL);
+	g_aa_night_calls = 5;
 
 	/* After deinit(), poll MUST NOT call sendNightModeData on torn-down AA iface */
 	aaw_hook_aa_iface_deinit(&fake_aa);

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - test/lanes-and-mute
   pull_request:
   workflow_dispatch:
 
