@@ -15,6 +15,7 @@ int cpaac_carplay_session_active(void);
 int cpaac_teardown_wireless_session(void);
 int cpaac_dual_nav_enabled(void);
 int cpaac_resolve_night_mode(int sensor_night);
+int cpaac_tune_rewrite_aa_key(unsigned int *keycode, int action);
 
 /* Entry points provided by aawireless.c */
 void aaw_init(const char *exe);
@@ -22,5 +23,6 @@ int aaw_force_disconnect(void);
 void aaw_dual_nav_grant_aa_focus(void);
 void aaw_poll_vehicle_gui_theme(void);
 int aaw_media_key(int play, const char **why);
+void aaw_ensure_tune_got_hook(void);
 
 #endif /* AAWIRELESS_H */
