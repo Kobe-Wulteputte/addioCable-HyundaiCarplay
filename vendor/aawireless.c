@@ -818,6 +818,9 @@ static void aaw_media_status_cb(void *self, const AaMediaPlaybackStatus *st)
 			(void)aaw_invoke_set_cluster_update(1, 0);
 		}
 		if (log_change) {
+			char pkt[96];
+			int n = snprintf(pkt, sizeof(pkt), "M\t%u\t%s\n", (unsigned)state, app);
+			if (n > 0) aaw_nav_send(pkt, (size_t)n);	/* for "pause on mute" */
 			cpaac_log_ext("aaw-np: status=%u app='%s' pos=%us",
 				      (unsigned)state, app, (unsigned)st->playback_seconds);
 		}
@@ -913,6 +916,7 @@ static void aaw_np_on_disconnect(void)
 {
 	int need_clear = 0;
 	pthread_mutex_lock(&g_np_mu);
+	int had_state = g_np_media_state != 0;
 	need_clear = g_np_cluster_forced_on;
 	g_np_media_state = 0;
 	g_np_have_song = 0;
@@ -923,6 +927,7 @@ static void aaw_np_on_disconnect(void)
 	g_np_last_sig[0] = '\0';
 	pthread_mutex_unlock(&g_np_mu);
 
+	if (had_state) aaw_nav_send("M\t0\n", 4);
 	if (need_clear) {
 		(void)aaw_invoke_set_cluster_update(0, 1);
 	}
@@ -3430,6 +3435,41 @@ static void aaw_hook_aa_send_key_event(void *self, unsigned int keycode, int act
 	AaSendKeyEventFn fn = __atomic_load_n(&g_real_aa_send_key_event, __ATOMIC_ACQUIRE);
 	if (fn) fn(self, keycode, action);
 }
+
+/* ---- mute keys ---- */
+#define AA_MUTE_SETTLE_MS 1500.0	/* the phone may tell its new state this late; iap2bt asks again after 2 s */
+/* PAUSE and PLAY for "pause on mute" (ioniqApp#58) in wireless Android Auto. Pressed is the play/pause toggle, as
+ * for the TUNE switch, and so only when the phone is in the other state. Only from cp_ctrl_thread.
+ * Returns 0 when Android Auto plays nothing here (then it is CarPlay's), else 1 and in *why NULL = sent. */
+int aaw_media_key(int play, const char **why)
+{
+	static double pressed_ms;
+	static int pressed_play;
+	pthread_mutex_lock(&g_np_mu);
+	uint32_t state = g_np_media_state;
+	pthread_mutex_unlock(&g_np_mu);
+	if (!state || !aaw_np_wireless_active()) return 0;
+	double now = aaw_mono_ms();
+	int playing = state == AA_MEDIA_STATE_PLAYING;
+	if (pressed_ms > 0.0 && now - pressed_ms < AA_MUTE_SETTLE_MS) playing = pressed_play;
+	*why = play ? "Android Auto plays already" : "Android Auto does not play";
+	if (playing == !!play) return 1;
+	*why = "Android Auto takes no keys now";
+	aaw_night_lock();	/* the session cannot end meanwhile */
+	void *aa = __atomic_load_n(&g_aa_iface, __ATOMIC_ACQUIRE);
+	AaSendKeyEventFn fn = __atomic_load_n(&g_real_aa_send_key_event, __ATOMIC_ACQUIRE);
+	if (aa && fn && __atomic_load_n(&g_aa_inited, __ATOMIC_ACQUIRE)) {
+		fn(aa, 0x55u, 0);	/* KEYCODE_MEDIA_PLAY_PAUSE (85), down and up */
+		fn(aa, 0x55u, 1);
+		pressed_ms = now;
+		pressed_play = !!play;
+		*why = NULL;
+	}
+	aaw_night_unlock();
+	if (!*why) cpaac_log_ext("mute: %s (Android Auto)", play ? "Play" : "Pause");
+	return 1;
+}
+/* ---- end of mute keys ---- */
 
 static void install_dual_nav_got_hooks(void)
 {

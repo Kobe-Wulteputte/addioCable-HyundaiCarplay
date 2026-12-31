@@ -1,10 +1,12 @@
 #!/bin/sh
 # tests/mute-keys.sh - PAUSE and PLAY for "pause on mute" (ioniqApp#58): the shipped media_key() of vendor/cpaac.c,
 # the button descriptor with and without the option, and what stands in the way of Play.
-# Usage: tests/mute-keys.sh [cpaac.c]
+# And the same for Android Auto: aaw_media_key() of vendor/aawireless.c.
+# Usage: tests/mute-keys.sh [cpaac.c] [aawireless.c]
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${1:-$ROOT/vendor/cpaac.c}
+AAW=${2:-$ROOT/vendor/aawireless.c}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -12,7 +14,8 @@ part() { awk -v a="$1" -v b="$2" 'index($0, a) == 1 && !/\);$/ { on = 1 } on && 
 part 'static const uint8_t k_hid_btn_stock' '/* ---- diagnostics:' | sed 's|"/rw_data/om/iap2/mute_pause"|"mute_pause"|' > "$TMP/hid.inc"
 part '/* Press + release a button' '/* External CarPlay RequestUI' > "$TMP/tap.inc"
 part 'static const char *media_key' '/* ---- end of mute keys' > "$TMP/key.inc"
-grep -q 'return NULL;' "$TMP/key.inc" && grep -q '^static int send_hid_tap' "$TMP/tap.inc" || { echo "FAIL: code not found in $SRC"; exit 1; }
+awk '/^\/\* ---- mute keys/ { on = 1 } /^\/\* ---- end of mute keys/ { exit } on { print }' "$AAW" > "$TMP/aa.inc"
+grep -q '^int aaw_media_key' "$TMP/aa.inc" && grep -q 'return NULL;' "$TMP/key.inc" && grep -q '^static int send_hid_tap' "$TMP/tap.inc" || { echo "FAIL: code not found in $SRC"; exit 1; }
 
 cat > "$TMP/t.c" <<'EOF'
 #define _GNU_SOURCE
@@ -50,11 +53,34 @@ static void *next(const char *s) { return strstr(s, "AddHID") ? (void *)add_hid 
 #include "hid.inc"
 typedef int32_t (*SendHidFn)(void *, uint32_t, const void *, size_t);
 #include "tap.inc"
+/* Android Auto */
+#define AA_MEDIA_STATE_PLAYING 2u
+#define cpaac_log_ext(...) do { } while (0)
+typedef void (*AaSendKeyEventFn)(void *, unsigned int, int);
+static pthread_mutex_t g_np_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_np_media_state;
+static int aa_wireless = 1, g_aa_inited, locked, aa_down, aa_up, aa_bad;
+static void *g_aa_iface;
+static int aaw_np_wireless_active(void) { return aa_wireless; }
+static double aaw_mono_ms(void) { return clk; }
+static void aaw_night_lock(void) { locked++; }
+static void aaw_night_unlock(void) { locked--; }
+static void aa_key(void *self, unsigned int code, int action)
+{ if (self != g_aa_iface || code != 85 || locked != 1) aa_bad = 1; if (action) aa_up++; else aa_down++; }
+static AaSendKeyEventFn g_real_aa_send_key_event = aa_key;
+#include "aa.inc"
 #include "key.inc"
 #define CHECK(c, m) do { int ok_ = !!(c); printf("%s: %s\n", ok_ ? "ok" : "FAIL", m); bad |= !ok_; } while (0)
 static void info(void) { void *a = NULL; AirPlayInfoArrayAddHIDDevice(&a, 7, "Buttons", 1, 2, 3, k_hid_btn_stock, sizeof k_hid_btn_stock, NULL); }
 /* the key that arrived (press and release), 0 = none */
 static int key(int play) { nkeys = 0; clk += 100; const char *no = media_key(play); return no ? 0 : nkeys == 2 && keys[1] == 0 ? keys[0] : -1; }
+/* 1 = play/pause was pressed and released in Android Auto, 0 = nothing; CarPlay must get no key */
+static int aa(int play, double later)
+{
+	aa_down = aa_up = nkeys = 0; clk += later;
+	const char *no = media_key(play);
+	return aa_bad || nkeys || locked || aa_down != aa_up || aa_down != !no ? -1 : aa_down;
+}
 /* bits of the report the descriptor describes; checks that the usages match the count */
 static int report_bits(void)
 {
@@ -105,6 +131,23 @@ int main(void)
 	CHECK(key(0) == 0 && key(1) == 0, "refused by the receiver: not counted as paused");
 	rc = 0; off = 1;
 	CHECK(key(0) == 0, "addioCable off");
+	off = 0; wireless = 1; g_session = NULL;
+	g_aa_iface = &s1; g_aa_inited = 1; g_np_media_state = 2;
+	CHECK(aa(1, 9000) == 0, "Android Auto plays: no Play");
+	CHECK(aa(0, 9000) == 1, "Android Auto plays: Pause");
+	g_np_media_state = 3;
+	CHECK(aa(0, 9000) == 0, "Android Auto paused: the toggle is not pressed for Pause");
+	CHECK(aa(1, 100) == 1, "Android Auto paused: Play");
+	g_np_media_state = 2;
+	CHECK(aa(0, 9000) == 1 && aa(0, 300) == 0 && aa(1, 300) == 1 && aa(1, 300) == 0 && aa(0, 300) == 1,
+	      "quick mute and unmute, before the phone tells its state");
+	CHECK(aa(0, 1900) == 1, "still playing after 2 s: once more");
+	g_aa_inited = 0;
+	CHECK(aa(0, 9000) == 0, "Android Auto is ending: no key");
+	g_aa_inited = 1; off = 1;
+	CHECK(aa(0, 9000) == 0, "addioCable off");
+	off = 0; g_session = &s1; g_np_media_state = 0; rc = 0;
+	CHECK(key(0) == 0x20, "no Android Auto: CarPlay gets its key");
 	return bad;
 }
 EOF
