@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/aa-pause-on-mute
   pull_request:
   workflow_dispatch:
 
