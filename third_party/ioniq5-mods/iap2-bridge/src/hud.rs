@@ -323,6 +323,11 @@ fn can(id: u16, d: &[u8; 8]) -> Out {
 fn tp(id: u16, msg: &[u8]) -> Out {
     Out::Tp(wire_tp(id, msg))
 }
+/// Lanes on both ids, without a gap between them and before the texts, as the built-in nav (hud_replay.sh):
+/// behind the texts they came about a second late.
+fn lanes_tp(msg: &[u8]) -> [Out; 2] {
+    [tp(0x680, msg), Out::Can(wire_tp(0x681, msg))]
+}
 
 fn xor(b: &[u8]) -> u8 {
     b.iter().fold(0, |a, c| a ^ c)
@@ -2471,15 +2476,14 @@ impl Hud {
                 .iter()
                 .map(|(id, d)| can(*id, d))
                 .collect();
-                v.push(tp(0x6E7, &BLANK_STREET));
-                v.push(tp(0x6E7, &BLANK_LIST));
-                v.push(tp(0x6E7, &BLANK_DEST));
                 if lanes {
                     let mut z = vec![0u8; 81];
                     z[0] = BLANK_LANES[0];
-                    v.push(tp(0x680, &z));
-                    v.push(tp(0x681, &z));
+                    v.extend(lanes_tp(&z));
                 }
+                v.push(tp(0x6E7, &BLANK_STREET));
+                v.push(tp(0x6E7, &BLANK_LIST));
+                v.push(tp(0x6E7, &BLANK_DEST));
                 v
             }
             Profile::Classic2D => {
@@ -2813,6 +2817,15 @@ impl Hud {
                 out.push(can(*id, d));
             }
         }
+        if self.profile == Profile::Gen3 && f.lanes != self.sent.lanes {
+            let z = {
+                let mut z = vec![0u8; 81];
+                z[0] = BLANK_LANES[0];
+                z
+            };
+            let l = f.lanes.clone().unwrap_or(z);
+            out.extend(lanes_tp(&l));
+        }
         // text only when it changes; the list is blanked first, as the built-in nav does
         if f.dest != self.sent.dest {
             out.push(tp(tp_id, f.dest.as_deref().unwrap_or(self.profile.blank_dest())));
@@ -2825,16 +2838,6 @@ impl Hud {
             if let Some(l) = &f.list {
                 out.push(tp(tp_id, l));
             }
-        }
-        if self.profile == Profile::Gen3 && f.lanes != self.sent.lanes {
-            let z = {
-                let mut z = vec![0u8; 81];
-                z[0] = BLANK_LANES[0];
-                z
-            };
-            let l = f.lanes.clone().unwrap_or(z);
-            out.push(tp(0x680, &l));
-            out.push(tp(0x681, &l));
         }
         if !self.active {
             log!("hud: guidance started - CarPlay directions on the cluster/HUD ({})", self.profile.name());
@@ -3849,24 +3852,59 @@ mod tests {
         let p = path.to_str().unwrap().to_string();
         let w = std::thread::spawn(move || writer(&p, rx));
         let t0 = Instant::now();
+        let [left, right] = lanes_tp(&[0xF1; 3]);
         tx.send(vec![
             can(0x4CC, &[0x0D, 0, 0, 0x0C, 0xFA, 0, 0, 0]),
+            left,
+            right,
             tp(0x6E7, &BLANK_LIST),
             tp(0x6E7, &text_list(&[0x43], "Landlyst Vænge")),
-            tp(0x680, &[0xF1; 3]),
         ])
         .unwrap();
         drop(tx);
         w.join().unwrap();
         let took = t0.elapsed();
-        assert!(took >= TP_GAP * 2 && took < TP_GAP * 3, "a 300 ms gap on 0x6E7 and one before 0x680: {took:?}");
+        assert!(took >= TP_GAP * 2 && took < TP_GAP * 3, "a 300 ms gap after the lanes and one on 0x6E7, none between 0x680 and 0x681: {took:?}");
         let got = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let mut want = wire_can(0x4CC, &[0x0D, 0, 0, 0x0C, 0xFA, 0, 0, 0]);
+        want.extend(wire_tp(0x680, &[0xF1; 3]));
+        want.extend(wire_tp(0x681, &[0xF1; 3]));
         want.extend(wire_tp(0x6E7, &BLANK_LIST));
         want.extend(wire_tp(0x6E7, &text_list(&[0x43], "Landlyst Vænge")));
-        want.extend(wire_tp(0x680, &[0xF1; 3]));
         assert_eq!(got, want, "everything written, in order");
+    }
+
+    #[test]
+    fn lanes_go_before_the_texts() {
+        let (tx, rx) = mpsc::sync_channel(HUD_QUEUE_CAP);
+        let mut h = Hud::new_with_profile("", Profile::Gen3, "test");
+        h.out = Some(tx);
+        let ids = |rx: &mpsc::Receiver<Vec<Out>>| -> Vec<Vec<u16>> {
+            rx.try_iter()
+                .map(|b| b.iter().map(|o| match o { Out::Can(w) | Out::Tp(w) => u16::from_be_bytes([w[4], w[5]]) }).collect())
+                .collect()
+        };
+        let mut both = 0;
+        let mut check = |batches: Vec<Vec<u16>>| {
+            for b in batches {
+                if let Some(l) = b.iter().position(|id| *id == 0x680) {
+                    assert_eq!(b[l + 1], 0x681, "{b:03X?}");
+                    if let Some(t) = b.iter().position(|id| *id == 0x6E7) {
+                        assert!(l < t, "{b:03X?}");
+                        both += 1;
+                    }
+                }
+            }
+        };
+        for (_, f) in demo_route() {
+            h.on_frame(&f);
+            check(ids(&rx));
+        }
+        assert_eq!(h.idle_frames(true).len(), h.idle_frames(false).len() + 2);
+        h.send_idle(true);
+        check(ids(&rx));
+        assert!(both > 1, "the left turn of the demo and the end change lanes and texts at once: {both}");
     }
 
     #[test]
