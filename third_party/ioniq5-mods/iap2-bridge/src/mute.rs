@@ -1,10 +1,12 @@
 //! Pause what the phone plays while the driver has muted the car, and go on after unmuting (ioniqApp#58).
 //!
-//! Off unless `FLAG` exists (IONIQ Control -> CarPlay). Wireless CarPlay only.
+//! Off unless `FLAG` exists (IONIQ Control -> CarPlay). Wireless CarPlay and wireless Android Auto.
 //!   - the mute state: AudioManager's `SinkMuteStateChanged(sink, state)` on the system bus
 //!   - what plays, and calls: the phone's own iAP2 messages (0x5001, 0x4155)
 //!   - the keys: `PAUSE` / `PLAY` to libcpaac's control socket. Pause is a key of its own, not the toggle.
 //!     libcpaac refuses Play when the car took the sound meanwhile or while the microphone is open.
+//!   - Android Auto: libcpaac tells what plays (`M` on aa_nav.sock) and presses play/pause, only when that fits.
+//!     Another main connection in AudioManager (the car's radio) ends our pause.
 //! Unmuting only takes back our own pause: not when something was played, chosen or called since.
 
 use std::collections::HashSet;
@@ -37,6 +39,17 @@ pub enum Event {
     Media { playing: Option<bool>, what: What },
     Call { id: String, on: bool },
     NewSession,
+    /// Android Auto: the app and whether it plays. `playing` is None when the session has ended.
+    AndroidAuto { playing: Option<bool>, app: String },
+    /// AudioManager has connected another source.
+    NewSource,
+}
+
+/// `M\t<state>\t<app>` from libcpaac: 0 the session has ended, 1 stopped, 2 playing, 3 paused.
+pub fn aa_event(pkt: &str) -> Option<Event> {
+    let mut parts = pkt.strip_prefix("M\t")?.trim_end().splitn(2, '\t');
+    let state: u32 = parts.next()?.parse().ok()?;
+    Some(Event::AndroidAuto { playing: (state != 0).then_some(state == 2), app: parts.next().unwrap_or("").into() })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +77,7 @@ struct Pauser {
     what: What,
     calls: HashSet<String>,
     state: State,
+    android_auto: bool,
 }
 
 impl Pauser {
@@ -122,6 +136,25 @@ impl Pauser {
                 }
             }
             Event::NewSession => *self = Self { muted: self.muted, ..Self::default() },
+            Event::AndroidAuto { playing: None, .. } => {
+                if self.android_auto {
+                    self.on_event(Event::NewSession);
+                }
+            }
+            Event::AndroidAuto { playing, app } => {
+                if !self.android_auto {
+                    self.on_event(Event::NewSession);
+                    self.android_auto = true;
+                }
+                self.on_event(Event::Media { playing, what: ((!app.is_empty()).then_some(app), None) });
+            }
+            // CarPlay: libcpaac knows it better
+            Event::NewSource => {
+                if self.android_auto && matches!(self.state, State::Asked { .. } | State::Held { .. }) {
+                    log!("mute: the car plays something else now - the phone stays paused");
+                    self.state = State::Idle;
+                }
+            }
         }
     }
 
@@ -182,11 +215,11 @@ async fn press(sock: &str, key: Key) -> bool {
     answer == "OK"
 }
 
-/// AudioManager's mute states, forever.
-async fn watch_mute(tx: UnboundedSender<bool>) {
+/// AudioManager's mute states and new sources, forever.
+async fn watch_mute(tx: UnboundedSender<bool>, events: Events) {
     let mut told = false;
     loop {
-        if let Err(e) = follow_mute(&tx).await {
+        if let Err(e) = follow_mute(&tx, &events).await {
             if !told {
                 told = true;
                 log!("mute: AudioManager cannot be followed ({e}) - trying again");
@@ -199,16 +232,27 @@ async fn watch_mute(tx: UnboundedSender<bool>) {
     }
 }
 
-async fn follow_mute(tx: &UnboundedSender<bool>) -> zbus::Result<()> {
+async fn follow_mute(tx: &UnboundedSender<bool>, events: &Events) -> zbus::Result<()> {
     let conn = zbus::Connection::system().await?;
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.genivi.audiomanager.commandinterface")
-        .member("SinkMuteStateChanged")
         .build()?;
     let mut signals = zbus::MessageStream::for_match_rule(rule, &conn, std::num::NonZeroUsize::new(16)).await?;
     while let Some(msg) = crate::vbtd::stream_next(&mut signals).await {
-        let Some((sink, state)) = mute_state(&msg?) else { continue };
+        let msg = msg?;
+        match msg.header().member().map(|m| m.as_str()) {
+            Some("SinkMuteStateChanged") => {}
+            Some("NewMainConnection") => {
+                if Path::new(FLAG).exists() {
+                    log!("mute: AudioManager has a new main connection");
+                }
+                let _ = events.send(Event::NewSource);
+                continue;
+            }
+            _ => continue,
+        }
+        let Some((sink, state)) = mute_state(&msg) else { continue };
         if Path::new(FLAG).exists() {
             log!("mute: sink {sink} -> state {state}");
         }
@@ -257,7 +301,7 @@ async fn run(mut events: UnboundedReceiver<Event>, mut mutes: UnboundedReceiver<
 pub fn spawn(sock: String) -> Events {
     let (tx, rx) = unbounded_channel();
     let (mute_tx, mute_rx) = unbounded_channel();
-    tokio::spawn(watch_mute(mute_tx));
+    tokio::spawn(watch_mute(mute_tx, tx.clone()));
     tokio::spawn(run(rx, mute_rx, sock, FLAG.into()));
     tx
 }
@@ -425,6 +469,33 @@ mod tests {
         assert_eq!(c.wait(3000), None);
         assert_eq!(c.p.due(), None);
         assert_eq!(c.mute(false), None);
+    }
+
+    #[test]
+    fn android_auto() {
+        let held = || {
+            let mut c = Car { p: Pauser::default(), t: Instant::now() };
+            c.p.on_event(aa_event("M\t2\tSpotify\n").unwrap());
+            assert_eq!(c.mute(true), Some(Key::Pause));
+            c.p.on_event(aa_event("M\t3\tSpotify\n").unwrap());
+            c
+        };
+        assert_eq!(held().mute(false), Some(Key::Play));
+        // played by hand, another app, the car's radio, the session has ended
+        for ev in ["M\t2\tSpotify\n", "M\t3\tPodcasts\n", "M\t0\n"] {
+            let mut c = held();
+            c.p.on_event(aa_event(ev).unwrap());
+            assert_eq!(c.mute(false), None, "{ev:?}");
+        }
+        let mut c = held();
+        c.p.on_event(Event::NewSource);
+        assert_eq!(c.mute(false), None);
+        // CarPlay is not touched by either
+        let mut c = Car::held();
+        c.p.on_event(Event::NewSource);
+        c.p.on_event(aa_event("M\t0\n").unwrap());
+        assert_eq!(c.mute(false), Some(Key::Play));
+        assert!(aa_event("S\t1\n").is_none() && aa_event("M\tx\n").is_none());
     }
 
     #[test]

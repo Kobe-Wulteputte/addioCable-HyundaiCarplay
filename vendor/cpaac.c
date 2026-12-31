@@ -8062,6 +8062,8 @@ static const char *media_key(int play)
 {
 	static struct { int held; unsigned session, takes; double ms; } paused;	/* only cp_ctrl_thread */
 	if (disabled()) return "off";
+	const char *aa_why;
+	if (aaw_media_key(play, &aa_why)) return aa_why;
 	pthread_mutex_lock(&g_sess_mu);
 	unsigned no = g_session_no;
 	pthread_mutex_unlock(&g_sess_mu);
