@@ -78,7 +78,7 @@ Everything related to wireless phone projection, screen layout, startup speed, a
 - **Day / Night Mode (`Hyundai UI` / `Light Sensor` / `Dark if Either` / `Dark` / `Light`):**
   - **What it does:** Controls how wireless CarPlay and Android Auto switch between Day (light) and Night (dark) appearance, live within 1 second with no reboot.
   - **`Hyundai UI` (default):** Syncs projection appearance to the head unit's White / Black screen theme.
-  - **`Light Sensor`:** Follows the car's headlight / tunnel ambient light sensor.
+  - **`Light Sensor`:** Follows the car's headlight / tunnel ambient light sensor. On an IONIQ 6 it goes dark and light at two different brightness levels, to avoid flips at dusk.
   - **`Dark if Either`:** Switches to dark mode whenever either the car UI is dark or the light sensor detects a tunnel or night.
   - **`Dark` / `Light`:** Forces dark or light appearance at all times.
   - *Apple CarPlay note:* Open **Settings -> Appearance** inside CarPlay and select **Automatic** (iOS defaults to *Always Dark* and ignores vehicle night-mode updates until set to *Automatic*).

@@ -42,7 +42,6 @@ int cpaac_carplay_session_active(void) { return 0; }
 int cpaac_teardown_wireless_session(void) { return 0; }
 int cpaac_dual_nav_enabled(void) { return 0; }
 int cpaac_resolve_night_mode(int raw) { return raw; }
-void cpaac_note_light_sensor(int night) { (void)night; }
 void set1(void *a, unsigned char b) SYM("_ZN16CAndroidAutoMain18setAASettingStatusEb"); void set1(void *a, unsigned char b) {}
 void set2(void *a, Str *p, void *w) SYM("_ZN16CAndroidAutoMain21setWifiConnectionInfoERK" STR "RK8WifiInfo"); void set2(void *a, Str *p, void *w) {}
 void cbt(void *a, Str *p) SYM("_ZN16CAndroidAutoMain28sendCloseBluetoothConnectionERK" STR); void cbt(void *a, Str *p) {}

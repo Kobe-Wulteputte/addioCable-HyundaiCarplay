@@ -68,6 +68,8 @@ const TMP_TEMP_MAX_FILE: &str = "/run/iap2bt/ev-temp-max";
 /// Battery heater power in W for the same panel, only there once the heater has run.
 #[cfg(target_os = "linux")]
 const TMP_HEATER_FILE: &str = "/run/iap2bt/ev-heater";
+/// Night (`1`) or day (`0`) from the light level, read by `cpaac.c` for the "Light Sensor" option.
+const LIGHT_NIGHT_FILE: &str = "/run/iap2bt/light-night";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
 pub const AA_EV_FORCE_PATH: &str = "/run/iap2bt/aa.ev_force";
@@ -876,6 +878,7 @@ pub fn set_aa_ev_forced(forced: bool) {
 /// Remove `/run/iap2bt/aa_ev.bin` and mark Android Auto EV advertisement disabled when `ev=0`
 /// or a non-EV powertrain (ICE/HEV/PHEV) is detected.
 pub fn clear_aa_ev_snapshot(path: &str) {
+    publish_light(None);
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(AA_EV_FORCE_PATH);
     if std::fs::write(AA_EV_DISABLED_PATH, b"1\n").is_ok() {
@@ -1639,6 +1642,35 @@ struct SockAddrCan {
     tx_id: u32,
 }
 
+/// Night or day from the smoothed light level in `0x0681_AA02` byte 2 (IONIQ 6: 5 = night, 35-45 = grey
+/// day, 100 = sun). The car itself switches at about 18 both ways, so its own signal flips at dusk.
+/// Here nothing changes between the two limits.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn light_is_night(was: Option<bool>, raw_can_id: u32, data: &[u8]) -> Option<bool> {
+    if raw_can_id & 0x7FFF_FFFF != 0x0681_AA02 {
+        return was;
+    }
+    match (data.get(2).copied(), was) {
+        (Some(1..=8), _) => Some(true),
+        (Some(35..=100), _) => Some(false),
+        (Some(level @ 9..=34), None) => Some(level < 18),
+        _ => was,
+    }
+}
+
+/// `None` = not known: the phone then follows the car's own light sensor signal.
+fn publish_light(night: Option<bool>) {
+    let Some(night) = night else {
+        let _ = std::fs::remove_file(LIGHT_NIGHT_FILE);
+        return;
+    };
+    let tmp = format!("{LIGHT_NIGHT_FILE}.new");
+    if std::fs::write(&tmp, if night { "1\n" } else { "0\n" }).is_ok() {
+        set_open_permissions_and_smack(&tmp);
+        let _ = std::fs::rename(&tmp, LIGHT_NIGHT_FILE);
+    }
+}
+
 fn can_filter_ids(is_2d: bool, hud_prof: crate::hud::Profile) -> Vec<u32> {
     let mut ids: Vec<u32> = vec![
         0x0BC2_FA02,
@@ -1663,7 +1695,7 @@ fn can_filter_ids(is_2d: bool, hud_prof: crate::hud::Profile) -> Vec<u32> {
     }
     if !is_2d {
         ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x410, 0x0140_5502]);
-        ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002]);
+        ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002, 0x0681_AA02]);
     }
     ids
 }
@@ -1817,6 +1849,8 @@ pub async fn follow_live(
     let mut last_soh = tel.soh_pct;
     let mut aux = AuxPower::default();
     let mut heater_seen = false;
+    let mut light_night: Option<bool> = None;
+    publish_light(None);
     // Outlives a reopened socket, so a dead interface counts as quiet too.
     let mut last_frame: Option<Instant> = None;
     let mut last_file_soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
@@ -1892,6 +1926,12 @@ pub async fn follow_live(
                                                     }
                                                     if let Some((can_id, data)) = parse_raw_can_packet(&buf[..n as usize]) {
                                                         last_frame = Some(Instant::now());
+                                                        let night = light_is_night(light_night, can_id, data);
+                                                        if night != light_night {
+                                                            light_night = night;
+                                                            log!("light: level {} -> {}", data[2], if night == Some(true) { "night" } else { "day" });
+                                                            publish_light(night);
+                                                        }
                                                         let prev_chg = tel.is_charging();
                                                         let prev_dc = tel.dc_charging;
                                                         let prev_ac = tel.ac_charging;
@@ -1980,6 +2020,8 @@ pub async fn follow_live(
                                         }
                                     } => {
                                         last_frame = None;
+                                        light_night = None;
+                                        publish_light(None);
                                         if tel.forget_live_climate() {
                                             log!("ev: can {} quiet - temperatures and climate state unknown again", can_iface.trim());
                                             dirty = true;
@@ -2076,6 +2118,8 @@ pub async fn follow_live(
         tokio::time::sleep(FOLLOW_EVERY).await;
         if last_frame.is_some_and(|t| t.elapsed() >= BUS_QUIET) {
             last_frame = None;
+            light_night = None;
+            publish_light(None);
             if tel.forget_live_climate() {
                 models.set_aux_power_w(carplay_aux_power_w(&tel));
                 let _ = std::fs::remove_file(TMP_12V_FILE);
@@ -3993,6 +4037,34 @@ mod tests {
         let con_bytes = &p.iter().find(|(id, _)| *id == CONSUMPTION_MODEL).unwrap().1;
         let con_json = serde_json_value(std::str::from_utf8(&con_bytes[..con_bytes.len() - 1]).unwrap());
         assert_eq!(con_json["vehicle_parameters"]["vehicle_auxiliary_power_w"], 600.0);
+    }
+
+    #[test]
+    fn light_level_has_two_limits() {
+        assert!(can_filter_ids(false, crate::hud::Profile::Gen3).contains(&0x0681_AA02));
+        let run = |start: Option<bool>, levels: &[u8]| {
+            let mut now = start;
+            let mut changes = 0;
+            for &level in levels {
+                let next = light_is_night(now, 0x8681_AA02, &[0x06, 0x28, level, 0x80, 0, 0, 0, 0]);
+                changes += u32::from(now.is_some() && next != now);
+                now = next;
+            }
+            (now, changes)
+        };
+        // Recorded on an IONIQ 6. Dusk 2026-12-24: the car switched four times here
+        assert_eq!(run(Some(false), &[26, 20, 15, 11, 10, 10, 10, 12, 17, 38, 27, 25, 20, 15, 17, 22]), (Some(false), 0));
+        // Sunrise 2026-12-31: the car switched seven times here
+        assert_eq!(run(Some(true), &[5, 10, 14, 18, 23, 27, 21, 13, 8, 9, 20, 33, 20, 16, 22, 7, 23, 9, 24, 36]), (Some(false), 1));
+        // As dark as night for 24 s in daylight
+        assert_eq!(run(Some(false), &[44, 20, 11, 8, 5, 5, 8, 13, 44]), (Some(false), 2));
+        // The first level counts at once
+        assert_eq!(run(None, &[17]).0, Some(true));
+        assert_eq!(run(None, &[18]).0, Some(false));
+        // No level, or another frame: nothing changes
+        assert_eq!(run(Some(true), &[0, 101, 0xFF]).0, Some(true));
+        assert_eq!(light_is_night(None, 0x8681_AA02, &[0x06, 0x28]), None);
+        assert_eq!(light_is_night(Some(true), 0x8681_AA01, &[0, 0, 60, 0, 0, 0, 0, 0]), Some(true));
     }
 
     #[test]

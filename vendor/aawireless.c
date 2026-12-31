@@ -3284,7 +3284,6 @@ static void aaw_hook_aa_iface_ctor(void *self, uint8_t arg)
 static uint8_t aaw_hook_aa_iface_init(void *self, uint32_t arg)
 {
 	if (self) __atomic_store_n(&g_aa_iface, self, __ATOMIC_RELEASE);
-	cpaac_note_light_sensor(-1);
 	AaIfaceInitFn fn = __atomic_load_n(&g_real_aa_iface_init, __ATOMIC_ACQUIRE);
 	uint8_t ok = fn ? fn(self, arg) : 0;
 	if (self) {
@@ -3373,7 +3372,6 @@ static void aaw_hook_aa_send_night_mode(void *self, uint8_t is_night)
 	int raw = is_night ? 1 : 0;
 	__atomic_store_n(&g_aa_raw_night, raw, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_aa_raw_night_seen, 1, __ATOMIC_RELEASE);
-	cpaac_note_light_sensor(raw);
 	if (access(AAW_CPAAC_OFF_FLAG, F_OK) == 0) {
 		if (fn) fn(self, is_night);
 		return;
