@@ -568,6 +568,11 @@ const AUX_CURVE: [(f32, u64); 7] = [
     (40.0, 1_800),
 ];
 
+/// One run of the battery heater: 29 min at 4.2-4.4 kW on an IONIQ 6, 26-33 min on a MY22 72.6 kWh IONIQ 5.
+const HEATER_RUN_S: u64 = 1_800;
+/// What to count on when it already runs longer.
+const HEATER_LEFT_MIN_S: u64 = 300;
+
 fn aux_curve_w(temp_c: f32) -> u32 {
     let (first, last) = (AUX_CURVE[0], AUX_CURVE[AUX_CURVE.len() - 1]);
     let t = temp_c.clamp(first.0, last.0);
@@ -578,16 +583,25 @@ fn aux_curve_w(temp_c: f32) -> u32 {
 
 /// `(seconds from now, W)` for the drive ahead, from the measured power. Holding the current value
 /// is hardly better than the curve alone: right after the start the climate draws up to 5 kW, but
-/// only for minutes. So it goes back to the curve within 15 min. The battery heater fades over 30 min
-/// (a run took 26-33 min on a MY22 72.6 kWh IONIQ 5). Empty without a measurement.
-fn aux_forecast(aux_w: Option<u32>, heater_w: u32, outside_c: Option<f32>) -> Vec<(u64, u64)> {
+/// only for minutes. So it goes back to the curve within 15 min. The battery heater keeps its power
+/// for the rest of its run. Empty without a measurement.
+fn aux_forecast(aux_w: Option<u32>, heater_w: u32, heater_run_s: u64, outside_c: Option<f32>) -> Vec<(u64, u64)> {
     let Some(now_w) = aux_w else { return Vec::new() };
     let later_w = outside_c.map_or(now_w, aux_curve_w);
-    let mut points = vec![(0, now_w + heater_w), (900, later_w + heater_w / 2)];
+    let base = |sec: u64| {
+        let back = sec.min(900) as f32 / 900.0;
+        (now_w as f32 + (later_w as f32 - now_w as f32) * back).round() as u32
+    };
+    let left_s = HEATER_RUN_S.saturating_sub(heater_run_s).max(HEATER_LEFT_MIN_S);
+    let mut secs = vec![0, 900];
     if heater_w > 0 {
-        points.push((1_800, later_w));
+        secs.extend([left_s, left_s + 1]);
+        secs.sort_unstable();
+        secs.dedup();
     }
-    points.into_iter().map(|(sec, w)| (sec, u64::from(w))).collect()
+    secs.into_iter()
+        .map(|sec| (sec, u64::from(base(sec) + if sec <= left_s { heater_w } else { 0 })))
+        .collect()
 }
 
 /// Encode clean-room protobuf `VehicleEnergyModelData` (Android Auto GAL Sensor 23 / 25)
@@ -712,7 +726,7 @@ pub fn encode_aa_energy_model_live(
     // Field 6: Measured auxiliary power now and the way back to the curve, {seconds from now, W}.
     // Maps interpolates between the points and goes over to field 7 15 min after the last one.
     if let Some(t) = tel {
-        for (sec, aux_w) in aux_forecast(t.aux_w, t.battery_heater_w, outside_seen) {
+        for (sec, aux_w) in aux_forecast(t.aux_w, t.battery_heater_w, t.battery_heater_run_s, outside_seen) {
             let mut pt = Vec::with_capacity(12);
             pb_u64(&mut pt, 1, sec);
             pb_wrapped_u64(&mut pt, 3, aux_w);
@@ -1013,6 +1027,8 @@ pub struct EvTelemetry {
     /// Climate + 12 V power, smoothed (see `AuxPower`). Without the battery heater.
     pub aux_w: Option<u32>,
     pub battery_heater_w: u32,
+    /// How long the battery heater has been on
+    pub battery_heater_run_s: u64,
 }
 
 /// Smooths the measured auxiliary power of the IONIQ 5 and 6 for `EvTelemetry::aux_w`. The raw values change
@@ -1022,6 +1038,7 @@ struct AuxPower {
     climate: Option<(u32, Instant)>,
     dcdc: Option<(u32, Instant)>,
     mean: Option<(f64, Instant)>,
+    heater_since: Option<Instant>,
 }
 
 impl AuxPower {
@@ -1070,7 +1087,12 @@ impl AuxPower {
             }
             // battery heater: only sent while it runs, then once with 0
             0x25D if data.len() >= 8 && data[2] <= 100 => {
+                // Also 0 after a quiet bus, so an old run does not count
+                if tel.battery_heater_w == 0 {
+                    self.heater_since = Some(now);
+                }
                 tel.battery_heater_w = u32::from(data[2]) * 100;
+                tel.battery_heater_run_s = self.heater_since.map_or(0, |t| now.duration_since(t).as_secs());
             }
             _ => {}
         }
@@ -1187,6 +1209,7 @@ impl EvTelemetry {
         self.hvac_temp_shown = None;
         self.aux_w = None;
         self.battery_heater_w = 0;
+        self.battery_heater_run_s = 0;
         BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
         known
     }
@@ -3706,7 +3729,24 @@ mod tests {
         assert_eq!(aux_by_temp(&send(&tel)).len(), 7, "the curve stays as the fallback");
 
         assert!(aux.apply_can_frame(&mut tel, 0x25D, &HEATER_ON, t0));
-        assert_eq!(aux_by_time(&send(&tel)), [(0, 5_800), (900, 3_275), (1_800, 925)]);
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 5_800), (900, 5_625), (1_800, 5_625), (1_801, 925)]);
+        // 20 min later 10 are left, and after a long run still 5
+        let at = |min: u64| t0 + Duration::from_secs(min * 60);
+        let mut later = |tel: &mut EvTelemetry, min: u64| {
+            for (id, data) in [(0x092, CLIMATE_620W), (0x257, DCDC_430W), (0x25D, HEATER_ON)] {
+                aux.apply_can_frame(tel, id, &data, at(min));
+            }
+        };
+        later(&mut tel, 20);
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 5_800), (600, 5_683), (601, 983), (900, 925)]);
+        later(&mut tel, 40);
+        assert_eq!(aux_by_time(&send(&tel))[1].0, 300);
+        // The bus went quiet while it ran: the next run starts from 0
+        assert!(tel.forget_live_climate());
+        tel.outside_temp_c = Some(5.0);
+        later(&mut tel, 600);
+        assert_eq!(aux_by_time(&send(&tel)), [(0, 5_800), (900, 5_625), (1_800, 5_625), (1_801, 925)]);
+        let (t0, mut aux) = (at(600), aux);
         assert!(aux.apply_can_frame(&mut tel, 0x25D, &HEATER_OFF, t0));
         assert_eq!(aux_by_time(&send(&tel)), [(0, 1_100), (900, 925)]);
 
