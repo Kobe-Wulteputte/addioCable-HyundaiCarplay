@@ -63,7 +63,7 @@ Everything related to wireless phone projection, screen layout, startup speed, a
 ### Navigation, EV Routing & Screen Layout
 - **EV Routing Battery (`Auto` / `42`–`84 kWh` / `Off`)** *(Electric cars only)*:
   - **What it does:** Sends your car's live battery percentage and usable battery size (in kWh) to **Apple Maps** (CarPlay) and **Google Maps** (Android Auto) so they can automatically plan DC fast-charging stops and predict your exact battery % on arrival.
-  - **Recommended:** Leave on **`Auto`** (`77.4 kWh` for E-GMP Long Range, `49 kWh` for Inster), or tap your exact usable battery size (e.g. `58` or `72.6 kWh`).
+  - **Recommended:** Leave on **`Auto`** (`77.4 kWh` for E-GMP Long Range, `49 kWh` for Inster; the IONIQ 6 learns its real usable size while you drive above 60 % charge), or tap your exact usable battery size (e.g. `58` or `72.6 kWh`).
 - **EV Charging Plugs (`Auto (CCS2)` / `CCS1` / `NACS` / `CHAdeMO`)** *(Electric cars only)*:
   - **What it does:** Tells Apple Maps and Google Maps which fast-charger plug your car uses (`Auto (CCS2)` for Europe/UK/AU, `CCS1` or `NACS` for North America).
 - **CarPlay Radio (FM) (`Off` / `View` / `Full`)** *(experimental, needs the `Apps` or `Ultra` style)*:

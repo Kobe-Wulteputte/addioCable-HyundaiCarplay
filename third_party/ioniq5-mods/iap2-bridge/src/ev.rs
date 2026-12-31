@@ -54,6 +54,11 @@ const IONIQ5_PACKS_WH: [u32; 4] = [58_000, 72_600, 77_400, 84_000];
 const SOH_UNKNOWN_PCT: u8 = 94;
 /// What counts as a real SoH, from the bus and from the file.
 const SOH_PCT: std::ops::RangeInclusive<u8> = 50..=100;
+/// What counts as a real battery size in Wh, from the bus and from the file.
+const CAPACITY_WH: std::ops::RangeInclusive<u32> = 32_000..=92_000;
+/// The IONIQ 6 has less energy per percent at a low charge (675 Wh at 22 %, 719 Wh at 85 %), so it only
+/// learns above this charge and keeps that size below it.
+const LEARN_MIN_SOC: f64 = 60.0;
 const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 /// 12 V battery voltage for the IONIQ Tools split panel, only there while the CAN bus is live.
 #[cfg(target_os = "linux")]
@@ -990,11 +995,15 @@ pub struct EvTelemetry {
     /// 12 V auxiliary battery SoC (`%`) from `0x410` (`ICU_BS2SoC` byte 2), fallback when `can1` voltage is absent.
     pub aux_battery_soc_pct: Option<u8>,
     pub bms_energy_wh: Option<u32>,
+    /// `bms_energy_wh` came from `0x0942_5A02` (IONIQ 6), not from `0x25C`
+    pub energy_29bit: bool,
     pub learned_capacity_wh: Option<u32>,
     /// Hysteresis-stabilized 500 Wh-quantised usable pack capacity (`#57`), preventing `0.5%` SoC vs
     /// `2 Wh` `0x25C` sawtooth chatter (`70,000 <-> 69,500 Wh`) and mid-drive upward `batteryWh` jumps.
     pub stable_capacity_wh: Option<u32>,
     pub last_capacity_soc: Option<f64>,
+    /// `stable_capacity_wh` of the IONIQ 6, for the file that keeps it until the next drive
+    pub capacity_to_save: Option<u32>,
     /// State of health of the pack, cut to whole percent. Scales the battery presets.
     pub soh_pct: Option<u8>,
     pub hvac_on: Option<bool>,
@@ -1120,9 +1129,16 @@ impl EvTelemetry {
         (cap_wh as u64 * e3 as u64 / 100_000) as u32
     }
 
-    fn refresh_learned_capacity(&mut self) {
+    /// Start with the battery size of an earlier drive.
+    pub fn with_saved_capacity(mut self, wh: Option<u32>) -> Self {
+        self.learned_capacity_wh = wh;
+        self.stable_capacity_wh = wh;
+        self
+    }
+
+    fn refresh_learned_capacity(&mut self, min_soc: f64) {
         if let (Some(wh), Some(soc)) = (self.bms_energy_wh, self.soc_pct)
-            && (25.0..=100.0).contains(&soc)
+            && (min_soc..=100.0).contains(&soc)
         {
             // Once seeded, only re-sample when `0x2FC` Display SoC steps to a new `0.5%` boundary:
             // continuous `2 Wh` `0x25C` drain within a stationary `0.5%` SoC plateau creates a ~600 Wh
@@ -1131,7 +1147,7 @@ impl EvTelemetry {
                 return;
             }
             let est = ((f64::from(wh) * 100.0) / soc).round() as u32;
-            if (32_000..=92_000).contains(&est) {
+            if CAPACITY_WH.contains(&est) {
                 let next = match self.learned_capacity_wh {
                     Some(prev) => ((u64::from(prev) * 7 + u64::from(est) + 4) / 8) as u32,
                     None => est,
@@ -1283,7 +1299,14 @@ impl EvTelemetry {
                                 self.aux_battery_v = Some(f64::from(data[6]) / 10.0);
                             }
                         }
-                        self.refresh_learned_capacity();
+                        if !self.energy_29bit {
+                            self.refresh_learned_capacity(25.0);
+                        } else if !self.is_charging() {
+                            // This frame comes when the charge changes, so the energy belongs to it. While
+                            // charging the energy lags behind by up to 10 s, more than 1 %.
+                            self.refresh_learned_capacity(LEARN_MIN_SOC);
+                            self.capacity_to_save = self.stable_capacity_wh;
+                        }
                     }
                 }
                 // IONIQ 6, every 2 s on can1: d0 = lowest battery temperature. There from the start, where
@@ -1422,11 +1445,15 @@ impl EvTelemetry {
                             self.dc_charging = dc == 1;
                         }
                     }
-                    if id == 0x25C && data.len() >= 6 {
+                    // The 29-bit frame is not checked on a 2D car (Inster)
+                    if (id == 0x25C || !is_2d) && data.len() >= 6 {
                         let units = u16::from_le_bytes([data[4], data[5]]);
                         if units != 0 && units != 0xFFFF {
                             self.bms_energy_wh = Some(u32::from(units) * 2);
-                            self.refresh_learned_capacity();
+                            self.energy_29bit = id != 0x25C;
+                            if id == 0x25C {
+                                self.refresh_learned_capacity(25.0);
+                            }
                         }
                     }
                 }
@@ -1555,6 +1582,21 @@ fn soh_file(soc_file: &str) -> Option<String> {
     let p = std::path::Path::new(soc_file);
     p.file_name()?;
     Some(p.with_file_name("ev-soh").to_str()?.to_string())
+}
+
+/// The learned battery size lies there too: a drive can start below `LEARN_MIN_SOC`.
+fn capacity_file(soc_file: &str) -> Option<String> {
+    let p = std::path::Path::new(soc_file);
+    p.file_name()?;
+    Some(p.with_file_name("ev-capacity").to_str()?.to_string())
+}
+
+pub fn read_capacity(profile: &EvProfile, soc_file: &str) -> Option<u32> {
+    if !profile.auto_capacity {
+        return None;
+    }
+    let wh = std::fs::read_to_string(capacity_file(soc_file)?).ok()?.trim().parse::<f64>().ok()? as u32;
+    CAPACITY_WH.contains(&wh).then_some(wh)
 }
 
 pub fn read_soh(profile: &EvProfile, soc_file: &str) -> Option<u8> {
@@ -1813,8 +1855,10 @@ pub async fn follow_live(
         is_ioniq5: profile.is_ioniq5,
         soh_pct: read_soh(&profile, &soc_file),
         ..Default::default()
-    };
+    }
+    .with_saved_capacity(read_capacity(&profile, &soc_file));
     let mut last_soh = tel.soh_pct;
+    let mut saved_capacity = tel.stable_capacity_wh;
     let mut aux = AuxPower::default();
     let mut heater_seen = false;
     // Outlives a reopened socket, so a dead interface counts as quiet too.
@@ -1916,6 +1960,16 @@ pub async fn follow_live(
                                                                     if let Some(p) = soh_file(&soc_file) {
                                                                         write_soc_atomic(&p, f64::from(soh));
                                                                     }
+                                                                }
+                                                            }
+                                                            if let Some(wh) = tel
+                                                                .capacity_to_save
+                                                                .filter(|&wh| profile.auto_capacity && saved_capacity != Some(wh))
+                                                            {
+                                                                saved_capacity = Some(wh);
+                                                                log!("ev: can {} -> battery size {wh} Wh", can_iface.trim());
+                                                                if let Some(p) = capacity_file(&soc_file) {
+                                                                    write_soc_atomic(&p, f64::from(wh));
                                                                 }
                                                             }
                                                             if !had_soc && tel.soc_pct.is_some() {
@@ -2643,6 +2697,62 @@ mod tests {
         assert_eq!(tel.aux_battery_v, Some(14.4));
         assert!(tel.forget_live_climate());
         assert_eq!((tel.aux_battery_v, tel.aux_battery_soc_pct, tel.aux_v_from_ldc), (None, None, false));
+    }
+
+    #[test]
+    fn real_ioniq6_learns_the_battery_size_above_60_percent_and_keeps_it() {
+        let auto = EvProfile::from_params(None, None, "metric", false);
+        let energy = |wh: u32| {
+            let u = ((wh / 2) as u16).to_le_bytes();
+            [0, 0, 0x20, 0, u[0], u[1], 0x0E, 0]
+        };
+        let soc = |pct: f64| [0xFB, 0x01, 0x0E, 0x0F, 0, 0, 0x8F, (pct * 2.0) as u8];
+        let step = |tel: &mut EvTelemetry, wh, pct| {
+            tel.apply_can_frame(false, false, 0x8942_5A02, &energy(wh));
+            tel.apply_can_frame(false, false, 0x8BC2_FA02, &soc(pct));
+        };
+        // Drive of 2026-12-27 without a saved size: too low to learn
+        let mut tel = EvTelemetry::default();
+        step(&mut tel, 26_030, 38.0);
+        assert_eq!((tel.effective_capacity_wh(&auto), tel.capacity_to_save), (77_400, None));
+        // Drive of 2026-12-24
+        let mut tel = EvTelemetry::default();
+        step(&mut tel, 61_732, 85.5);
+        assert_eq!((tel.effective_capacity_wh(&auto), tel.capacity_to_save), (72_000, Some(72_000)));
+        // Kept at a low charge, and with the size of an earlier drive
+        step(&mut tel, 14_910, 22.0);
+        assert_eq!(tel.effective_capacity_wh(&auto), 72_000);
+        let mut tel = EvTelemetry::default().with_saved_capacity(Some(72_000));
+        step(&mut tel, 14_910, 22.0);
+        assert_eq!(tel.effective_capacity_wh(&auto), 72_000);
+        // A battery size the user has chosen stays
+        let preset = EvProfile::from_params(Some(72.6), None, "metric", false);
+        assert_eq!(tel.effective_capacity_wh(&preset), 72_600);
+        // Not while charging, and not on a 2D car
+        let mut tel = EvTelemetry::default();
+        tel.apply_can_frame(false, false, 0x8C83_2001, &[0x47, 0x73, 0xB0, 0x45, 0, 0, 1, 140]);
+        step(&mut tel, 48_000, 70.0);
+        assert_eq!(tel.learned_capacity_wh, None);
+        let mut inster = EvTelemetry::default();
+        inster.apply_can_frame(true, false, 0x8942_5A02, &energy(61_732));
+        inster.apply_can_frame(true, false, 0x8BC2_FA02, &soc(85.5));
+        assert_eq!(inster.learned_capacity_wh, None);
+    }
+
+    #[test]
+    fn the_battery_size_file_only_counts_on_auto() {
+        let dir = std::env::temp_dir().join(format!("ev-capacity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let soc_file = dir.join("ev-soc").to_str().unwrap().to_string();
+        let auto = EvProfile::from_params(None, None, "metric", false);
+        assert_eq!(read_capacity(&auto, &soc_file), None);
+        for (text, want) in [("72000.0\n", Some(72_000)), ("0.0\n", None), ("990000\n", None), ("x", None)] {
+            std::fs::write(dir.join("ev-capacity"), text).unwrap();
+            assert_eq!(read_capacity(&auto, &soc_file), want, "{text:?}");
+        }
+        std::fs::write(dir.join("ev-capacity"), "72000.0\n").unwrap();
+        assert_eq!(read_capacity(&EvProfile::from_params(Some(77.4), None, "metric", false), &soc_file), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
