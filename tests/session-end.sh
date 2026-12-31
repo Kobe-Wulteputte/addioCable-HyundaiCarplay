@@ -9,8 +9,8 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 {
 	awk '/^static pthread_mutex_t g_pairing_mu/ { on = 1 } /^EXPORT int32_t PairingSessionDeriveKey/ { on = 0 } on { print }' "$SRC"
-	for f in 'EXPORT int32_t PairingSessionDeriveKey' 'static void forget_setup' 'static void end_tracked_session' 'int cpaac_teardown_wireless_session'; do
-		awk -v f="$f" 'index($0, f) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
+	for f in 'EXPORT int32_t PairingSessionDeriveKey' 'static void forget_setup' 'static void end_tracked_session' 'static int is_wireless_rtsp_peer' 'int cpaac_teardown_wireless_session'; do
+		F="$f" awk 'index($0, ENVIRON["F"]) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 	done
 } > "$TMP/code.inc"
 grep -q '^int cpaac_teardown_wireless_session' "$TMP/code.inc" || { echo "FAIL: could not take the code out of $SRC"; exit 1; }
@@ -46,7 +46,7 @@ static unsigned long g_tun_in,g_tun_out,g_tun_fail;
 static struct{int meant;}g_front;
 static double mono_ms(void){return now;}
 static void *pairing_now(void);
-static int ultra_backoff_active(void){return g_ultra_backoff;}
+static int ultra_backoff_active(void){return access(ULTRA_BACKOFF_FLAG,F_OK)==0||g_ultra_backoff;}
 static void clear_wired_session(void*s,const char*w){(void)s,(void)w;}
 static int ds_shutdown_session(void*s){(void)s;return -1;}
 static void cpaac_reset_screen_take_state(void){}
@@ -106,7 +106,39 @@ int main(void)
 	SETUP(&A); start(&A); now += 60000; cpaac_teardown_wireless_session();
 	CHECK(!g_ultra_rapid_fails, "a session that worked clears the count, whoever ends it");
 	for (int i = 0; i < 2; i++) { SETUP(&A); start(&A); now += 3000; end_tracked_session(&A, "TearDown"); }
-	CHECK(g_ultra_backoff, "two real failures in a row: Classic");
+	CHECK(g_ultra_backoff && ultra_backoff_active(), "two real failures in a row: Classic");
+
+	/* Classic after Ultra gave up: a session that lasted offers Ultra once more, for iap2bt and iap2vs (the file) too */
+#define FLAG (access(ULTRA_BACKOFF_FLAG, F_OK) == 0)
+#define PLAY(ms) do { SETUP(&A); g_setup_was_ultra = !ultra_backoff_active(); start(&A); now += (ms); end_tracked_session(&A, "TearDown"); } while (0)
+	PLAY(20000);
+	CHECK(g_ultra_backoff && FLAG, "20 s of Classic is not long enough");
+	verify(&ka); SETUP(&A); g_setup_was_ultra = 0; start(&A); now += 60000; verify(&kb); end_tracked_session(&A, "TearDown");
+	CHECK(g_ultra_backoff && FLAG, "the phone is back already: its connection began as Classic");
+	SETUP(&B); g_setup_was_ultra = 0; start(&B); now += 60000; end_tracked_session(&B, "TearDown");
+	CHECK(!g_ultra_backoff && !FLAG, "Classic lasted: Ultra is offered once more");
+	PLAY(3000);
+	CHECK(!g_ultra_backoff && !FLAG, "one short session is not enough to give up");
+	PLAY(3000);
+	CHECK(g_ultra_backoff && FLAG, "two short ones: Classic again");
+	PLAY(60000);
+	CHECK(g_ultra_backoff && FLAG, "and it stays: Ultra is offered again only once");
+	g_ultra_backoff = g_ultra_backoff_file_written = 0; unlink(ULTRA_BACKOFF_FLAG);
+
+	/* Classic with the climate dock: two short sessions switch it off, one that lasted brings it back */
+#define DOCK(ms) do { SETUP(&A); g_setup_was_ultra = 0; g_setup_was_vs_dock = !g_vs_backoff; start(&A); now += (ms); end_tracked_session(&A, "TearDown"); } while (0)
+	DOCK(3000); DOCK(3000);
+	CHECK(g_vs_backoff && g_corners_backoff, "two short sessions: standard CarPlay");
+	DOCK(20000);
+	CHECK(g_vs_backoff && g_corners_backoff, "20 s is not long enough to offer it again");
+	DOCK(60000);
+	CHECK(!g_vs_backoff && !g_corners_backoff, "a session that lasted: climate and dock are offered again");
+	DOCK(3000);
+	CHECK(!g_vs_backoff, "and it takes two short ones again");
+	DOCK(3000);
+	CHECK(g_vs_backoff, "a feature that breaks the phone is switched off again");
+	DOCK(60000);
+	CHECK(g_vs_backoff && g_corners_backoff, "and stays off: offered again only once");
 	if (!bad) puts("session-end: ok");
 	return bad;
 }

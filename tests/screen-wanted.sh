@@ -67,9 +67,24 @@ static unsigned char priv[0x300];
 #define CUR (*(int32_t *)(priv + 0x1f0))
 #define BORROW (*(int32_t *)(priv + 0x1e8))
 static int32_t fake_cm(void *p, void *m) { (void)p; cms++; untake = *(int32_t *)m; audio = *(int32_t *)((char *)m + 0x30); last_tbt = *(int32_t *)((char *)m + 0x68); return 0; }
-static int32_t fake_ui(void *p, const char *u) { (void)p; uis += u && !*u; ui_any++; snprintf(last_ui_url, sizeof last_ui_url, "%s", u ? u : "<null>"); if (gets_screen) CUR = 1; return 0; }
-static void *next(const char *n) { return strstr(n, "ChangeModes") ? (void *)fake_cm : strstr(n, "RequestUI") ? (void *)fake_ui : NULL; }
+static int real_lib;
+static int32_t lib_cm(void *p, void *m);
+static int32_t fake_ui(void *p, const char *u) { (void)p; uis += u && !*u; ui_any++; snprintf(last_ui_url, sizeof last_ui_url, "%s", u ? u : "<null>"); if (real_lib ? BORROW == 0 : gets_screen) CUR = 1; return 0; }
+static int32_t real_cm_or_fake(void *p, void *m) { return real_lib ? lib_cm(p, m) : fake_cm(p, m); }
+static void *next(const char *n) { return strstr(n, "ChangeModes") ? (void *)real_cm_or_fake : strstr(n, "RequestUI") ? (void *)fake_ui : NULL; }
 #include "code.inc"
+/* The counting of the car's libCarPlayAppFramework (260128): updateScreenMode 0x6fec, handleSessionCopyProperty 0x16921.
+ * The phone counts along: it has the screen when it asks for it and no borrow is open. A take ends all of them. */
+static int takes, take_prio, first_mode;
+static int32_t lib_cm(void *p, void *m)
+{
+	CpFrameworkResourceChange *c = m;
+	if (c->type == 1) { takes++; take_prio = c->priority; BORROW = 0; first_mode = 1; if (!g_session) CUR = 2; }
+	if (c->type == 3) { first_mode = 3; if (g_session) BORROW++; CUR = 2; }
+	if (c->type == 4) { if (!g_session) BORROW = 1; BORROW--; }
+	return fake_cm(p, m);
+}
+static void lib_connect(void) { g_session = &wireless; BORROW = first_mode == 3; cpaac_reset_screen_take_state(); }
 /* the next session starts, at the same address or another one */
 static void next_session(void *s) { g_session_no++; g_session = s; }
 
@@ -105,7 +120,7 @@ static void replace(const char *s, int by, int with_gap)
 }
 static int phase(void) { int p = 0; FILE *f = fopen("cpaac.opening", "r"); if (f) { if (fscanf(f, "%d", &p) != 1) p = -1; fclose(f); } return p; }
 static void run(double s) { for (; s > 0; s -= 0.25) { clk += 250; poll_screen_wanted(); } }
-static void fresh(void) { add(HOME); run(12); clk += 60000; run(1); cms = uis = 0; gets_screen = 0; CUR = 2; BORROW = 0; g_session = &wireless; wireless = 1; cpaac_reset_screen_take_state(); }
+static void fresh(void) { add(HOME); run(12); clk += 60000; g_lost_ms = 0; run(1); cms = uis = 0; gets_screen = 0; CUR = 2; BORROW = 0; g_session = &wireless; wireless = 1; cpaac_reset_screen_take_state(); }
 /* a tap on the tile, as AppProjection handles it */
 static void tap(void) { add(TILE); request_ui(); }
 
@@ -272,7 +287,7 @@ int main(void)
 	fresh(); add(CP); CUR = 1; run(5); g_front.meant = 1; next_session(&other); CUR = 2; run(2); CHECK(phase() == 0, "ended by us, and the next one is there");
 	fresh(); add(CP); CUR = 1; run(5); g_session = NULL; g_front.meant = 1; run(2); CHECK(phase() == 0, "ended by us");
 	g_session = &wireless; CUR = 1; run(1); g_session = NULL; run(1); CHECK(phase() == 3, "and the next one that breaks off");
-	fresh(); CUR = 1; run(1); g_session = NULL; CUR = 2; run(47); CHECK(phase() == 0, "told for too long that it broke off");
+	fresh(); CUR = 1; run(1); g_session = NULL; CUR = 2; run(100); CHECK(phase() == 3, "a slow return, 83 s in the car, is too late"); run(22); CHECK(phase() == 0, "told for too long that it broke off");
 
 	/* a line with a NUL, one written in two parts, and a log that starts again */
 	fresh(); { FILE *f = fopen("am.log", "a"); fwrite("x\0y\n", 1, 4, f); fclose(f); }
@@ -394,6 +409,46 @@ int main(void)
 		CHECK(last_tbt == 0 && untake == 2 && audio == 1,
 		      "dual_nav ON clears turn_by_turn=1 while preserving screen/audio mode changes");
 		g_dual_nav_test = 0;
+	}
+
+	/* The phone connects while the start screen has borrowed the screen: that borrow counts, the confirm screen borrows
+	 * once more, and only one of the two is given back (IONIQ 5, 260128: 25.0, 37.5, 49.1, 50.1 s). CarPlay opened
+	 * after that got no picture until the car took the screen at its rollback, 11 s later. */
+	{
+#define CAR(t) do { CpFrameworkModeChanges mc; memset(&mc, 0, sizeof mc); mc.screen.type = t; \
+	_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges(priv, &mc); } while (0)
+#define OPEN() do { add(TILE); CAR(2); request_ui(); } while (0)
+#define BOOT() do { fresh(); add(SHOW("APP_STANDBY", "10", "10")); run(1); g_session = NULL; first_mode = takes = 0; real_lib = 1; CAR(3); \
+	lib_connect(); run(12); CAR(3); add(HOME); run(1); CAR(4); run(6); } while (0)
+		BOOT(); CHECK(BORROW == 1 && CUR == 2, "start: one borrow is left over");
+		OPEN(); CHECK(CUR == 1, "start: no picture, the borrow of the start screen is still open");
+		CHECK(takes == 1 && take_prio == 500 && BORROW == 0, "start: the car did not take the screen first");
+		run(9); request_ui(); CHECK(takes == 1, "start: taken again");
+		/* the confirm screen borrows while the session is being set up, and again after it: two are left over (seen too) */
+		fresh(); g_session = NULL; first_mode = takes = 0; CAR(3); g_session = &wireless; BORROW = 1; CAR(3);
+		cpaac_reset_screen_take_state(); CAR(3); CAR(4); run(18); CHECK(BORROW == 2, "start: two borrows are left over");
+		OPEN(); CHECK(CUR == 1 && takes == 1 && BORROW == 0, "start: two left over, no picture");
+		/* the phone connects after Home: nothing is left over, nothing to take */
+		fresh(); g_session = NULL; first_mode = takes = 0; CAR(3); CAR(3); CAR(1); takes = 0; lib_connect(); run(3); OPEN();
+		CHECK(CUR == 1 && takes == 0, "connected after Home: taken without need");
+		/* a camera or pop-up that is open now is no leftover, alone or on top of one; when it ends, it is */
+		fresh(); first_mode = 1; lib_connect(); takes = 0; CAR(3); OPEN(); run(9);
+		CHECK(CUR == 2 && takes == 0, "taken from an open pop-up");
+		BOOT(); CAR(3); OPEN(); CHECK(takes == 0, "taken from a pop-up that came after the start");
+		CAR(4); OPEN(); CHECK(takes == 1 && CUR == 1, "not taken after the pop-up");
+		BOOT(); CAR(3); CAR(3); CAR(4); OPEN(); CHECK(takes == 0, "one of two open pop-ups is still there");
+		/* connected while the reverse camera is on: the count is 1, and the camera is really there */
+		fresh(); add(SHOW("APP_CAMERA", "12", "800")); run(1); g_session = NULL; first_mode = takes = 0; CAR(3); lib_connect(); run(1);
+		CAR(2); request_ui(); CHECK(takes == 0, "taken from the reverse camera");
+		add(SHOW("APP_HOME", "11", "800")); CAR(4); run(1); OPEN(); CHECK(takes == 0 && CUR == 1, "after the camera");
+		/* not for wired CarPlay, and not when switched off */
+		BOOT(); wireless = 0; OPEN(); CHECK(takes == 0, "wired"); wireless = 1;
+		BOOT(); fclose(fopen("cpaac.norequi_take", "w")); OPEN(); unlink("cpaac.norequi_take"); CHECK(takes == 0, "opt-out");
+		/* a locked phone (#74): it does not take the screen, and we take it only once */
+		BOOT(); real_lib = 2; OPEN(); CUR = 2;
+		for (int i = 0; i < 4; i++) { run(10); CUR = 2; add(ROLL); request_ui(); CUR = 2; add(TILE); }
+		CHECK(takes == 1, "locked phone: taken more than once");
+		real_lib = 0;
 	}
 
 	puts("PASS");

@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### Before submitting — grab `addioCable-bugreport.txt` from your car (~15 seconds, no terminal!)
+        ### Before submitting — grab `addioCable-bugreport.txt` from your car (a minute or two, no terminal!)
         1. **Easiest:** Download **`addioCable-USB-Collect-Logs.zip`** from [**Latest Release**](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/releases/latest) and unzip onto your USB stick *(or simply create an empty file named **`collect.txt`** on your existing addioCable USB stick)*.
-        2. Right after reproducing the issue (with your car **ON** and parked), plug the USB stick into the front USB data port and wait **10–15 seconds** until **"addioCable - Logs Ready"** pops up on the car screen (no reboot!).
+        2. Right after reproducing the issue (with your car **ON** and parked), plug the USB stick into the front USB data port and wait until **"addioCable - Logs Ready"** pops up on the car screen (no reboot!).
         3. Unplug the USB stick and drag **`addioCable-bugreport.txt`** into the **Logs** box below.
         *(Wi-Fi passwords, VINs, phone numbers, and unique device MAC addresses are automatically removed on the car — you can open `addioCable-bugreport.txt` in Notepad/TextEdit to inspect it first. Full guide: [`docs/REPORTING-ISSUES.md`](https://github.com/LocalPaperAI/addioCable-HyundaiCarplay/blob/main/docs/REPORTING-ISSUES.md).)*
 

@@ -66,8 +66,11 @@ static int g_pcl_split_reconn_done;
 
 static uint32_t g_last_split_w;
 static int g_last_rhd = -1;
+static int g_last_served_info_rhd = -1;
+static int g_rhd_reconn_done;
 static void sync_split_flag(uint32_t w) { g_last_split_w = w; }
 static void sync_rhd_flag(int rhd) { g_last_rhd = rhd; }
+static int resolve_effective_rhd(int rhd) { return rhd; }
 
 static int g_wireless = 1;
 static int session_is_wireless(void *session) { return session != NULL && g_wireless; }

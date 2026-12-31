@@ -473,6 +473,79 @@ macro_rules! vol_log {
     }};
 }
 
+/// Gives the media volume back after a pause of the radio, until the car reports it: 5 times, 2 s apart.
+pub struct Pause {
+    step: u8,
+    since: Instant,
+    silent: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PauseEnd {
+    /// the driver turned the volume up in the car
+    Knob,
+    Restore(u8),
+}
+
+impl Pause {
+    pub fn new(step: u8, now: Instant) -> Self {
+        Self { step, since: now, silent: false }
+    }
+
+    /// `goes_on`: the radio is still the source and nobody has asked for sound
+    pub fn next(&mut self, now: Instant, media: Option<u8>, goes_on: bool) -> Option<PauseEnd> {
+        self.silent |= media == Some(0);
+        if !goes_on {
+            return Some(PauseEnd::Restore(self.step));
+        }
+        match media {
+            Some(m) if m > 0 && self.silent => Some(PauseEnd::Knob),
+            // The car never went silent. The 0 may still be on its way (AudioManager was away), so what the car has now
+            // is sent after it: else the radio would go silent later, with nobody left to bring the sound back.
+            Some(m) if m > 0 && now.saturating_duration_since(self.since) >= Duration::from_secs(2) => {
+                Some(PauseEnd::Restore(m))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub struct Restore {
+    step: u8,
+    tries: u8,
+    at: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    Wait,
+    Send(u8),
+    /// true: the sound is back
+    Done(bool),
+}
+
+impl Restore {
+    pub fn new(step: u8, now: Instant) -> Self {
+        Self { step, tries: 0, at: now }
+    }
+
+    pub fn next(&mut self, now: Instant, media: Option<u8>) -> Next {
+        // the 0 of the pause may only be on its way when it ends at once, so one command goes out in any case
+        if self.tries > 0 && media.is_some_and(|m| m > 0) && now >= self.at - Duration::from_millis(1500) {
+            return Next::Done(true);
+        }
+        if now < self.at {
+            return Next::Wait;
+        }
+        if self.tries == 5 {
+            return Next::Done(false);
+        }
+        self.tries += 1;
+        self.at = now + Duration::from_secs(2);
+        Next::Send(self.step)
+    }
+}
+
 /// Background worker watching `org.genivi.audiomanager` volumes and applying coalesced slider writes.
 #[cfg(target_os = "linux")]
 pub fn watch(on_list: impl Fn(Vec<u8>) + Send + 'static, set_rx: Receiver<(u16, u8)>) {
@@ -605,6 +678,51 @@ pub fn watch(_on_list: impl Fn(Vec<u8>) + Send + 'static, _set_rx: Receiver<(u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_comes_back_after_a_radio_pause() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        // resumed at once: the car still reports the level from before the pause
+        let mut r = Restore::new(12, t);
+        assert_eq!(r.next(t, Some(12)), Next::Send(12));
+        assert_eq!(r.next(at(100), Some(12)), Next::Wait);
+        assert_eq!(r.next(at(600), Some(12)), Next::Done(true));
+        // refused twice, then taken
+        let mut r = Restore::new(12, t);
+        assert_eq!(r.next(t, Some(0)), Next::Send(12));
+        assert_eq!(r.next(at(1900), Some(0)), Next::Wait);
+        assert_eq!(r.next(at(2000), None), Next::Send(12));
+        assert_eq!(r.next(at(4000), Some(0)), Next::Send(12));
+        assert_eq!(r.next(at(4600), Some(12)), Next::Done(true));
+        // never taken: not for ever
+        let mut r = Restore::new(12, t);
+        let sent = (0..100).filter(|n| r.next(at(n * 1000), Some(0)) == Next::Send(12)).count();
+        assert_eq!(sent, 5);
+        assert_eq!(r.next(at(100_000), Some(0)), Next::Done(false));
+    }
+
+    #[test]
+    fn a_pause_ends_with_the_knob_or_with_the_old_volume() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        // the car still tells the old level at first, then it is silent, then the driver turns the knob
+        let mut p = Pause::new(12, t);
+        assert_eq!(p.next(at(50), Some(12), true), None);
+        assert_eq!(p.next(at(150), Some(0), true), None);
+        assert_eq!(p.next(at(60_000), Some(0), true), None);
+        assert_eq!(p.next(at(60_100), Some(3), true), Some(PauseEnd::Knob));
+        // Play, or another source
+        let mut p = Pause::new(12, t);
+        assert_eq!(p.next(at(150), Some(0), true), None);
+        assert_eq!(p.next(at(900), Some(0), false), Some(PauseEnd::Restore(12)));
+        // AudioManager was away and never went silent: no knob, the level it has goes out after the late 0
+        let mut p = Pause::new(12, t);
+        assert_eq!(p.next(at(1900), Some(12), true), None);
+        assert_eq!(p.next(at(2000), Some(12), true), Some(PauseEnd::Restore(12)));
+        let mut p = Pause::new(12, t);
+        assert_eq!(p.next(at(9000), None, true), None, "nothing known");
+    }
 
     #[test]
     fn back_to_the_old_level_before_the_car_answers() {

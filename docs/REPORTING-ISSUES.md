@@ -80,7 +80,7 @@ Before writing `addioCable-bugreport.txt` and `addioCable-logs.tar.gz` to your U
 If an issue happens randomly **30+ minutes into a drive** (like a sudden disconnect or audio drop) and you can't plug in a stick right away:
 1. Create an empty file named **`flight-box`** on your `addioCable` USB stick and plug it into the car once for 15 seconds (no reboot). This starts a zero-flash-wear RAM watcher that snapshots crashes/disconnects the instant they happen.
 2. After the glitch occurs, plug the same USB stick in again and leave it in for about two minutes, because every file passes the privacy filter (or run `collect.txt`) and attach **`addioCable-bugreport.txt`** + **`FLIGHT-SUMMARY.txt`** to your GitHub Issue.
-3. To turn the flight recorder off later, create an empty **`flight-off`** file on the stick and plug it in once.
+3. It goes off by itself after 10 starts of the car. If the problem has not come back by then, do step 1 again. To turn it off earlier, create an empty **`flight-off`** file on the stick and plug it in once.
 
 **Did an update help?** Compare a report from before with one from after it, on a computer with Python 3.8 or later:
 `python3 scripts/compare_reports.py old/addioCable-bugreport.txt new/addioCable-bugreport.txt`

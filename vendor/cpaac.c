@@ -39,6 +39,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <math.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -53,6 +54,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -238,11 +240,33 @@ static int diag_enabled(void) { return access(DIAG_FLAG, F_OK) == 0; }
  *     session so HTTPHeader_AddFieldF keeps stock AirTunes/320.17.6 and iap2bt stands down on
  *     Bluetooth instead of colliding with wired USB CarPlay. */
 #define WIRED_ACTIVE_FLAG CPAAC_RUNDIR "/wired.active"
+#ifndef WIRED_NCM0_CARRIER_PATH
+#define WIRED_NCM0_CARRIER_PATH "/sys/class/net/ncm0/carrier"
+#endif
 static uintptr_t g_wired_info_tid;
 static int g_wired_active;
+static int g_session_wireless;
 static int session_is_wireless(void *session);
 static void mark_wired_session(void *session, int write_flag);
 static void clear_wired_session(void *session, const char *why);
+static int wired_ncm0_up(void)
+{
+	int fd = open(WIRED_NCM0_CARRIER_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char c = 0;
+	ssize_t n = read(fd, &c, 1);
+	close(fd);
+	return n == 1 && c == '1';
+}
+static int wired_active_now(void)
+{
+	if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE)) return 1;
+	return wired_ncm0_up();
+}
+static int wired_passthrough_now(void)
+{
+	return wired_active_now() && !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
+}
 static int in_wired_info(void)
 {
 	uintptr_t tid = __atomic_load_n(&g_wired_info_tid, __ATOMIC_ACQUIRE);
@@ -727,6 +751,7 @@ static int g_hid_btn_ready;
 static int g_hid_has_pause;
 static int64_t g_mic_ms;	/* when the phone last got sound from the microphone, 0 = never */
 
+static size_t mt_offer(uint32_t dev, const uint8_t *desc, size_t len, int wireless, const void *caller, uint8_t *out);
 typedef int32_t (*AddHidFn)(void **, uint32_t, const char *, uint16_t, uint32_t, uint16_t,
                             const void *, size_t, void *);
 EXPORT int32_t AirPlayInfoArrayAddHIDDevice(void **arr, uint32_t in_id, const char *name,
@@ -752,7 +777,9 @@ EXPORT int32_t AirPlayInfoArrayAddHIDDevice(void **arr, uint32_t in_id, const ch
 		            pause ? k_hid_btn_with_pause : k_hid_btn_with_home,
 		            pause ? sizeof k_hid_btn_with_pause : sizeof k_hid_btn_with_home, disp_uuid);
 	}
-	return real(arr, in_id, name, vid, cc, pid, desc, desc_len, disp_uuid);
+	uint8_t two[128];
+	size_t n = mt_offer(in_id, desc, desc_len, !disabled() && !in_wired_info(), __builtin_return_address(0), two);
+	return real(arr, in_id, name, vid, cc, pid, n ? two : desc, n ? n : desc_len, disp_uuid);
 }
 
 /* ---- diagnostics: what the phone is actually told ----
@@ -1013,7 +1040,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 	static TxtSetFn real;
 	if (!real) real = (TxtSetFn)next("TXTRecordSetValue");
 	if (!real) return -65540;	/* kDNSServiceErr_BadParam */
-	if (!key || disabled()) return real(txt, key, len, value);
+	if (!key || disabled() || wired_passthrough_now()) return real(txt, key, len, value);
 	if (strcmp(key, "deviceid") == 0 && len == 17 && value && memcmp(value, "00:00:00:00:00:00", 17) == 0) {
 		char buf[256] = {0}, dev[18];
 		int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
@@ -1052,6 +1079,12 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define ULTRA_REPAIR_FLAG CPAAC_RUNDIR "/cpaac.ultra.repair"
 #define ULTRA_SPLIT_FORCE_FLAG CPAAC_RUNDIR "/cpaac.ultra.split_force"
 #define RHD_FLAG CPAAC_RUNDIR "/cpaac.rhd"
+#ifndef RHD_PERSIST_CACHE
+#define RHD_PERSIST_CACHE "/rw_data/om/iap2/rhd.cache"
+#endif
+#ifndef RHD_CONF_FILE
+#define RHD_CONF_FILE "/rw_data/om/iap2/rhd.conf"
+#endif
 #define SPLIT_FLAG CPAAC_RUNDIR "/cpaac.split"
 #define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
 #define VS_DUMP_MAX (1u << 20)
@@ -1290,6 +1323,105 @@ static void sync_rhd_flag(int rhd)
 		}
 	}
 }
+
+/* ---- rhd persistence (#194) ----
+ * On cold boot AppProjection initializes isRHD (+0x1ff) = 0 and calls CarPlayAppFrameworkSetConfig
+ * with inRightHandDrive = 0 before CAN GW_HU_PE_01 / DB arrives. Wireless CarPlay can serve /info
+ * with rightHandDrive=false before AppProjection learns RHD=1. Persist confirmed RHD=1 once to
+ * RHD_PERSIST_CACHE (zero ongoing flash wear) and allow an optional manual override in RHD_CONF_FILE. */
+static double g_rhd_proc_start_ms;
+static int g_last_served_info_rhd = -1;
+static int g_rhd_reconn_done;
+static pthread_mutex_t g_rhd_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static double rhd_proc_age_ms(void)
+{
+	double now = mono_ms();
+	if (g_rhd_proc_start_ms <= 0.0) g_rhd_proc_start_ms = now;
+	return now - g_rhd_proc_start_ms;
+}
+
+static int rhd_read_conf(void)
+{
+	int fd = open(RHD_CONF_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	char buf[64];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	buf[n] = '\0';
+	char *p = buf;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	char *e = p + strlen(p);
+	while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = '\0';
+	if (strncasecmp(p, "rhd=", 4) == 0) p += 4;
+	while (*p == ' ' || *p == '\t') p++;
+	if (strcmp(p, "1") == 0 || strcasecmp(p, "right") == 0 || strcasecmp(p, "rhd") == 0 ||
+	    strcasecmp(p, "true") == 0 || strcasecmp(p, "on") == 0)
+		return 1;
+	if (strcmp(p, "0") == 0 || strcasecmp(p, "left") == 0 || strcasecmp(p, "lhd") == 0 ||
+	    strcasecmp(p, "false") == 0 || strcasecmp(p, "off") == 0)
+		return 0;
+	return -1;
+}
+
+static int rhd_read_cache(void)
+{
+	int fd = open(RHD_PERSIST_CACHE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	char buf[16];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	buf[n] = '\0';
+	char *p = buf;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p == '1') return 1;
+	if (*p == '0') return 0;
+	return -1;
+}
+
+static void rhd_write_cache(int val)
+{
+	int v = val ? 1 : 0;
+	pthread_mutex_lock(&g_rhd_cache_mu);
+	if (rhd_read_cache() == v) {
+		pthread_mutex_unlock(&g_rhd_cache_mu);
+		return;
+	}
+	int fd = open(RHD_PERSIST_CACHE ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		const char *s = v ? "1\n" : "0\n";
+		ssize_t nw = write(fd, s, 2);
+		(void)fchmod(fd, 0644);
+		(void)fsetxattr(fd, "security.SMACK64", "*", 1, 0);
+		close(fd);
+		if (nw == 2 && rename(RHD_PERSIST_CACHE ".tmp", RHD_PERSIST_CACHE) == 0)
+			L("rhd: persisted %d -> %s", v, RHD_PERSIST_CACHE);
+		else
+			(void)unlink(RHD_PERSIST_CACHE ".tmp");
+	}
+	pthread_mutex_unlock(&g_rhd_cache_mu);
+}
+
+static int resolve_effective_rhd(int live_rhd)
+{
+	int conf = rhd_read_conf();
+	if (conf >= 0) return conf;
+	if (live_rhd == 1) {
+		rhd_write_cache(1);
+		return 1;
+	}
+	if (rhd_read_cache() == 1) {
+		if (live_rhd == 0 && rhd_proc_age_ms() >= 90000.0) {
+			rhd_write_cache(0);
+			return 0;
+		}
+		return 1;
+	}
+	return live_rhd;
+}
+/* ---- end of rhd persistence ---- */
 
 /* Mirror AppProjection's Split-Screen display state (1 when widthPixels <= 1360, e.g. 1280x720;
  * 0 when full-screen 1920x720) into /run/iap2bt/cpaac.split ("1\n" or "0\n") so iap2vs automatically
@@ -2244,9 +2376,16 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 		struct cfl rc;
 		if (cfl_load(&rc)) {
 			const void *rv = cfl_get(&rc, info, "rightHandDrive");
-			if (rv && (rv == *rc.yes || rv == *rc.no)) {
-				info_rhd = (rv == *rc.yes) ? 1 : 0;
-				sync_rhd_flag(info_rhd);
+			int raw_rhd = (rv == *rc.yes) ? 1 : ((rv == *rc.no) ? 0 : -1);
+			int eff_rhd = resolve_effective_rhd(raw_rhd);
+			if (eff_rhd >= 0) {
+				if (eff_rhd != raw_rhd) {
+					cfl_set(&rc, info, "rightHandDrive", eff_rhd ? *rc.yes : *rc.no);
+					L("rhd: /info rightHandDrive overridden %d -> %d", raw_rhd, eff_rhd);
+				}
+				info_rhd = eff_rhd;
+				__atomic_store_n(&g_last_served_info_rhd, eff_rhd, __ATOMIC_RELEASE);
+				sync_rhd_flag(eff_rhd);
 			}
 			const void *nv = cfl_get(&rc, info, "nightMode");
 			int info_nm = (nv == *rc.yes) ? 1 : ((nv == *rc.no) ? 0 : -1);
@@ -2444,12 +2583,15 @@ static void *tun_down_thread(void *arg)
 		unsigned char h[4];
 		if (read_full(fd, h, 4)) { sleep(1); continue; }
 		uint32_t n = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
-		if (n > TUN_MAX || read_full(fd, buf, n)) {
-			L("tunnel: bad record from the bridge (%u bytes) - direction off", n);
-			free(buf);
-			close(fd);
-			return NULL;
+		if (n > TUN_MAX) {
+			/* iap2bt died in the middle of a record: without what is in the pipe the next one starts clean */
+			struct pollfd pf = {fd, POLLIN, 0};
+			ssize_t r = 1;
+			while (r > 0 && poll(&pf, 1, 0) > 0) r = read(fd, buf, TUN_MAX);
+			L("tunnel: bad record from the bridge (%u bytes) - dropped what was in the pipe", n);
+			continue;
 		}
+		if (read_full(fd, buf, n)) { sleep(1); continue; }
 		void *d = mk(NULL, buf, n);
 		int32_t st = -1;
 		int had_session = 0;
@@ -2500,6 +2642,8 @@ static void tun_open(void)
 	L("tunnel: FIFOs open - iAP2 inside the CarPlay session on");
 }
 
+static size_t g_tun_owed;	/* under g_tun_mu: bytes of a cut-off record that are still to come */
+
 /* phone/session -> bridge; never blocks the AirPlay thread for long */
 static int tun_send(uint8_t kind, const void *data, uint32_t n)
 {
@@ -2518,17 +2662,30 @@ static int tun_send(uint8_t kind, const void *data, uint32_t n)
 	size_t lens[2] = {5, n};
 	int ok = 0, waited = 0;
 	pthread_mutex_lock(&g_tun_mu);
+	/* The end of a record that was cut off when the bridge did not read: the bridge still counts on these bytes
+	 * and would take the next record for them. The iAP2 checksum rejects that packet. */
+	while (g_tun_owed > 0 && waited < 1000) {
+		static const unsigned char zero[512];
+		ssize_t w = write(g_tun_up, zero, g_tun_owed < sizeof zero ? g_tun_owed : sizeof zero);
+		if (w > 0) { g_tun_owed -= (size_t)w; continue; }
+		if (w < 0 && errno != EAGAIN && errno != EINTR) { waited = 1000; break; }
+		struct pollfd pf = {g_tun_up, POLLOUT, 0};
+		poll(&pf, 1, 50), waited += 50;
+	}
+	size_t sent = 0;
 	for (int i = 0; i < 2 && waited < 1000; i++) {
 		size_t off = 0;
 		while (off < lens[i] && waited < 1000) {
 			ssize_t w = write(g_tun_up, parts[i] + off, lens[i] - off);
-			if (w > 0) { off += (size_t)w; continue; }
+			if (w > 0) { off += (size_t)w; sent += (size_t)w; continue; }
 			if (w < 0 && errno != EAGAIN && errno != EINTR) { waited = 1000; break; }
 			struct pollfd pf = {g_tun_up, POLLOUT, 0};
 			poll(&pf, 1, 50), waited += 50;
 		}
 		ok = off == lens[i];
 	}
+	if (sent > 0 && sent < lens[0] + lens[1]) g_tun_owed = lens[0] + lens[1] - sent;
+	if (sent < lens[0] + lens[1]) ok = 0;
 	pthread_mutex_unlock(&g_tun_mu);
 	if (!ok) L("tunnel: bridge not reading - %u bytes (kind %u) lost", n, kind);
 	return ok ? 0 : -1;
@@ -2802,6 +2959,26 @@ static void end_tracked_session(void *session, const char *why)
 			g_ultra_rapid_fails = 0;
 			g_corners_rapid_fails = 0;
 			g_vs_rapid_fails = 0;
+			/* Two short sessions (a phone carried past the car, Wi-Fi flapping) must not cost the climate page
+			 * and the dock until the next boot: after one that lasted, the next session has them again. Once:
+			 * a phone they really break would fail again after every good session. */
+			static int offered_again;
+			if (dur >= 60000.0 && !offered_again && __atomic_exchange_n(&g_vs_backoff, 0, __ATOMIC_ACQ_REL)) {
+				offered_again = 1;
+				__atomic_store_n(&g_corners_backoff, 0, __ATOMIC_RELEASE);	/* set along with it */
+				L("session guard: a session lasted %.0f s - climate and dock are offered again from the next one", dur / 1000.0);
+			}
+			/* The same for Ultra: a phone that was silent twice while it connected is not without Ultra until the
+			 * next boot. Once; two short sessions bring Classic back as before (#75). Not when the phone is back
+			 * already (its new key kept above): that connection has begun as Classic. */
+			static int ultra_again;
+			if (dur >= 60000.0 && !ultra_again && !was_ultra && rel_pairing && ultra_backoff_active()) {
+				ultra_again = 1;
+				__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+				(void)unlink(ULTRA_BACKOFF_FLAG);	/* last: iap2bt and iap2vs go by the file */
+				L("ultra: a Classic session lasted %.0f s - Ultra is offered once more from the next one", dur / 1000.0);
+			}
 		}
 	}
 	if (ended) {
@@ -2839,6 +3016,382 @@ EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 	}
 	if (real) real(session);
 }
+
+/* ---- two fingers in CarPlay (ioniqApp#131), only with MULTITOUCH_FLAG ----
+ * AppProjection describes the touchscreen to the phone as a pen with one tip and sends 5 bytes for it: tip, x, y.
+ * With the flag the phone gets a touchscreen with two fingers instead, and what AppProjection sends goes out as
+ * finger 1. Finger 2 comes from Qt's own touch events, which AppProjection gets but does not use for CarPlay.
+ * Everything AppProjection does stays as it is; when anything looks different from what is expected here, the phone
+ * keeps the stock description. The phone reads it when it connects, so the flag counts from the next connection. */
+#define MULTITOUCH_FLAG "/rw_data/om/iap2/multitouch"
+#define MT_REPORT 12	/* per finger: number, down, x, y */
+#define MT_LAG 150	/* px that AppProjection may be behind Qt */
+struct mt_finger { int id, down, x, y, px, py; };	/* px, py: where it went down */
+static struct {
+	pthread_mutex_t mu;	/* also held while sending, so that reports leave in order; after g_sess_mu */
+	int on;			/* the phone was told about two fingers on device `dev` */
+	uint32_t dev;
+	int max_x, max_y;
+	struct mt_finger first, second;	/* in Qt's coordinates of the whole screen; id -1 = none */
+	int tip, x, y;		/* finger 1 as AppProjection sent it last */
+	int fits, off_x, off_y;	/* from Qt's coordinates to the phone's: learned at every touch */
+	int seen, missed, failed;
+	int told_down;		/* finger 2 is down for the phone */
+	int tx, ty;
+	unsigned long gestures;
+} g_mt = { .mu = PTHREAD_MUTEX_INITIALIZER, .first = { .id = -1 }, .second = { .id = -1 } };
+
+/* The largest x and y of a stock touchscreen description whose report is 1 bit + 7 bits + 16 bits x + 16 bits y */
+static int mt_stock_size(const uint8_t *d, size_t len, int *max_x, int *max_y)
+{
+	int page = 0, max = 0, size = 0, count = 0, bits = 0, touch = 0, tip = -1, x = -1, y = -1, usage[4], n = 0;
+	for (size_t i = 0; i < len;) {
+		int item = d[i] & 0xfc, bytes = (d[i] & 3) == 3 ? 4 : d[i] & 3;
+		uint32_t v = 0;
+		if (i + 1 + (size_t)bytes > len) return 0;
+		for (int b = 0; b < bytes; b++) v |= (uint32_t)d[i + 1 + (size_t)b] << (8 * b);
+		i += 1 + (size_t)bytes;
+		switch (item) {
+		case 0x04: page = (int)v; break;
+		case 0x24: max = (int)v; break;
+		case 0x74: size = (int)v; break;
+		case 0x94: count = (int)v; break;
+		case 0x84: return 0;		/* numbered reports: not the one we know */
+		case 0x08:
+			if (page == 0x0d && v == 0x04) touch = 1;
+			if (n < 4) usage[n++] = page << 16 | (int)v;
+			break;
+		case 0x80:
+			if (size <= 0 || count <= 0 || size > 32 || count > 16) return 0;
+			for (int k = 0; k < count; k++, bits += size) {
+				int u = k < n ? usage[k] : 0;
+				if ((u == 0x0d0042 || u == 0x0d0033) && size == 1) tip = bits;
+				if (u == 0x010030 && size == 16) x = bits, *max_x = max;
+				if (u == 0x010031 && size == 16) y = bits, *max_y = max;
+			}
+			n = 0;
+			break;
+		case 0xa0: case 0xc0: n = 0; break;
+		}
+	}
+	return touch && tip == 0 && x == 8 && y == 24 && bits == 40 &&
+	       *max_x >= 320 && *max_x <= 8192 && *max_y >= 200 && *max_y <= 8192;
+}
+
+static size_t mt_describe(uint8_t *out, int max_x, int max_y)
+{
+	const uint8_t finger[] = {
+		0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,			/* Digitizers, Finger, Collection (Logical) */
+		0x09, 0x38, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,	/* Transducer Index, 8 bits */
+		0x09, 0x33, 0x75, 0x01, 0x81, 0x02,			/* Touch, 1 bit */
+		0x95, 0x07, 0x81, 0x03,					/* 7 bits padding */
+		0x05, 0x01, 0x75, 0x10, 0x95, 0x01,			/* Generic Desktop, 16 bits */
+		0x26, (uint8_t)max_x, (uint8_t)(max_x >> 8), 0x09, 0x30, 0x81, 0x02,	/* X */
+		0x26, (uint8_t)max_y, (uint8_t)(max_y >> 8), 0x09, 0x31, 0x81, 0x02,	/* Y */
+		0xc0
+	};
+	const uint8_t head[] = { 0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01 };	/* Digitizers, Touch Screen, Collection */
+	size_t n = 0;
+	memcpy(out, head, sizeof head), n += sizeof head;
+	for (int i = 0; i < 2; i++) memcpy(out + n, finger, sizeof finger), n += sizeof finger;
+	out[n++] = 0xc0;
+	return n;
+}
+
+/* Qt 5.4's QWindowSystemInterface::TouchPoint and QList (public headers, x86-64) */
+struct qt_touch_point {
+	int id;
+	double normal[2], area[4], pressure;	/* area: x, y, width, height on the whole screen */
+	int state;
+	float velocity[2];
+	int flags;
+	void *raw;
+};
+_Static_assert(offsetof(struct qt_touch_point, area) == 24 && offsetof(struct qt_touch_point, state) == 64 &&
+	       sizeof(struct qt_touch_point) == 88, "Qt 5.4 TouchPoint");
+struct qt_list { struct { int ref, alloc, begin, end; void *item[1]; } *d; };
+
+/* Qt's own function, not ours. Without it nothing is hooked. */
+static void *mt_qt_real(const char *name)
+{
+	static void *gui;
+	if (!gui) gui = dlopen("libQt5Gui.so.5", RTLD_LAZY | RTLD_NOLOAD);
+	return gui ? dlsym(gui, name) : NULL;
+}
+
+typedef int32_t (*MtSendFn)(void *, uint32_t, const void *, size_t);
+#define MT_QT "_ZN22QWindowSystemInterface16handleTouchEventEP7QWindow"
+#define MT_QT_REST "P12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE"
+EXPORT void _ZN22QWindowSystemInterface16handleTouchEventEP7QWindowmP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE(
+	void *win, unsigned long time, void *dev, const struct qt_list *points, int mods);
+EXPORT void _ZN22QWindowSystemInterface16handleTouchEventEP7QWindowP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE(
+	void *win, void *dev, const struct qt_list *points, int mods);
+
+/* What a loaded library calls in others. Two questions:
+ * - Does the library that builds the description (`at` is an address in it) also send its reports through a call that
+ *   we see? Else the phone would wait for two-finger reports and get stock ones: no touch at all.
+ * - Who hands touch events to Qt? AppProjection may have loaded Qt before us, then the plain name does not lead here,
+ *   so that call is pointed at our functions below. */
+struct mt_walk { uintptr_t at, self; int found, hooked, qt; };
+static int mt_walk_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+	(void)size;
+	struct mt_walk *w = arg;
+	const ElfW(Dyn) *dyn = NULL;
+	uintptr_t ro = 0, ro_end = 0;
+	int caller = 0;
+	for (int i = 0; i < info->dlpi_phnum; i++) {
+		const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+		uintptr_t from = info->dlpi_addr + p->p_vaddr, to = from + p->p_memsz;
+		if (p->p_type == PT_LOAD && w->self >= from && w->self < to) return 0;
+		if (p->p_type == PT_LOAD && w->at >= from && w->at < to) caller = 1;
+		if (p->p_type == PT_DYNAMIC) dyn = (const ElfW(Dyn) *)from;
+		if (p->p_type == PT_GNU_RELRO) ro = from, ro_end = to;
+	}
+	const char *name = info->dlpi_name ? info->dlpi_name : "";
+	if (!dyn || strstr(name, "vdso") || strstr(name, "libQt5Gui")) return 0;
+	const ElfW(Rela) *rel[2] = { NULL, NULL };
+	const ElfW(Sym) *sym = NULL;
+	const char *str = NULL;
+	size_t len[2] = { 0, 0 };
+	for (; dyn->d_tag != DT_NULL; dyn++) {
+		uintptr_t p = dyn->d_un.d_ptr;
+		if (p < info->dlpi_addr) p += info->dlpi_addr;
+		if (dyn->d_tag == DT_JMPREL) rel[0] = (const void *)p;
+		else if (dyn->d_tag == DT_PLTRELSZ) len[0] = dyn->d_un.d_val;
+		else if (dyn->d_tag == DT_RELA) rel[1] = (const void *)p;
+		else if (dyn->d_tag == DT_RELASZ) len[1] = dyn->d_un.d_val;
+		else if (dyn->d_tag == DT_SYMTAB) sym = (const void *)p;
+		else if (dyn->d_tag == DT_STRTAB) str = (const char *)p;
+	}
+	long page = sysconf(_SC_PAGESIZE);
+	for (int t = 0; sym && str && t < 2; t++)
+		for (size_t i = 0; rel[t] && i < len[t] / sizeof *rel[t]; i++) {
+			unsigned type = (unsigned)ELF64_R_TYPE(rel[t][i].r_info);
+			if (type != R_X86_64_JUMP_SLOT && type != R_X86_64_GLOB_DAT) continue;
+			const char *s = str + sym[ELF64_R_SYM(rel[t][i].r_info)].st_name;
+			if (caller && strcmp(s, "AirPlayReceiverSessionSendHIDReport") == 0) w->found = 1;
+			void *ours = strcmp(s, MT_QT "m" MT_QT_REST) == 0
+				? (void *)_ZN22QWindowSystemInterface16handleTouchEventEP7QWindowmP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE
+				: strcmp(s, MT_QT MT_QT_REST) == 0
+				? (void *)_ZN22QWindowSystemInterface16handleTouchEventEP7QWindowP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE
+				: NULL;
+			if (!ours || !w->qt) continue;
+			void **slot = (void **)(info->dlpi_addr + rel[t][i].r_offset);
+			uintptr_t from = (uintptr_t)slot & ~(uintptr_t)(page - 1);
+			if (*slot != ours) {
+				if (mprotect((void *)from, (size_t)page, PROT_READ | PROT_WRITE) != 0) continue;
+				__atomic_store_n(slot, ours, __ATOMIC_RELEASE);
+				if ((uintptr_t)slot >= ro && (uintptr_t)slot < ro_end && from + (uintptr_t)page <= ro_end)
+					(void)mprotect((void *)from, (size_t)page, PROT_READ);
+			}
+			w->hooked++;
+		}
+	return 0;
+}
+
+/* Called for every HID device of /info. Returns the length of the description to use instead, 0 = the stock one. */
+static size_t mt_offer(uint32_t dev, const uint8_t *desc, size_t len, int wireless, const void *caller, uint8_t *out)
+{
+	int mx = 0, my = 0;
+	if (!desc || len < 8 || desc[0] != 0x05 || desc[1] != 0x0d) return 0;	/* not a touchscreen */
+	pthread_mutex_lock(&g_mt.mu);
+	int before = g_mt.on;
+	g_mt.on = 0;
+	if (wireless && !g_mt.failed && access(MULTITOUCH_FLAG, F_OK) == 0) {
+		/* looked up before the walk: dlopen() inside dl_iterate_phdr() can lock up with another thread's */
+		int qt = mt_qt_real(MT_QT MT_QT_REST) && mt_qt_real(MT_QT "m" MT_QT_REST);
+		struct mt_walk w = { (uintptr_t)caller, (uintptr_t)mt_offer, 0, 0, qt };
+		if (!mt_stock_size(desc, len, &mx, &my)) {
+			char hex[2 * 64 + 1] = "";
+			for (size_t i = 0; i < len && i < 64; i++) snprintf(hex + 2 * i, 3, "%02x", desc[i]);
+			L("multitouch: unknown touchscreen description (%zu bytes: %s) - one finger as before", len, hex);
+		} else if (dl_iterate_phdr(mt_walk_cb, &w), !w.found) {
+			L("multitouch: the touch reports are not sent through a call that can be seen - one finger as before");
+		} else if (!w.hooked) {
+			L("multitouch: nobody hands touch events to Qt - one finger as before");
+		} else {
+			g_mt.on = 1;
+			g_mt.dev = dev;
+			g_mt.max_x = mx, g_mt.max_y = my;
+			g_mt.fits = g_mt.tip = g_mt.told_down = g_mt.seen = g_mt.missed = 0;
+			if (!before) L("multitouch: the phone is told about two fingers, %d x %d, device %u", mx, my, (unsigned)dev);
+		}
+	}
+	size_t n = g_mt.on ? mt_describe(out, mx, my) : 0;
+	pthread_mutex_unlock(&g_mt.mu);
+	return n;
+}
+
+static int mt_clamp(int v, int max) { return v < 0 ? 0 : v > max ? max : v; }
+
+/* under g_mt.mu */
+static void mt_report(uint8_t r[MT_REPORT])
+{
+	int down = g_mt.second.down && g_mt.fits && (g_mt.tip || g_mt.told_down);
+	if (down) {
+		g_mt.tx = mt_clamp(g_mt.second.x + g_mt.off_x, g_mt.max_x);
+		g_mt.ty = mt_clamp(g_mt.second.y + g_mt.off_y, g_mt.max_y);
+		if (!g_mt.told_down && ++g_mt.gestures <= 5)
+			L("multitouch: two fingers #%lu, %d,%d and %d,%d", g_mt.gestures, g_mt.x, g_mt.y, g_mt.tx, g_mt.ty);
+	}
+	g_mt.told_down = down;
+	const int v[2][3] = { { g_mt.tip, g_mt.x, g_mt.y }, { down, g_mt.tx, g_mt.ty } };
+	for (int i = 0; i < 2; i++) {
+		uint8_t *f = r + 6 * i;
+		f[0] = (uint8_t)i, f[1] = (uint8_t)v[i][0];
+		f[2] = (uint8_t)v[i][1], f[3] = (uint8_t)(v[i][1] >> 8);
+		f[4] = (uint8_t)v[i][2], f[5] = (uint8_t)(v[i][2] >> 8);
+	}
+}
+
+/* A report of AppProjection for the touchscreen, under g_mt.mu */
+static void mt_stock_report(const uint8_t *p, uint8_t r[MT_REPORT])
+{
+	int tip = p[0] & 1, x = p[1] | p[2] << 8, y = p[3] | p[4] << 8;
+	g_mt.seen = 1;
+	if (tip && !g_mt.tip) {	/* where is that on the screen? Split screen and the dock move the picture */
+		g_mt.fits = g_mt.first.id >= 0;
+		g_mt.off_x = x - g_mt.first.px, g_mt.off_y = y - g_mt.first.py;
+	} else if (tip && g_mt.first.id >= 0 && (abs(x - g_mt.first.x - g_mt.off_x) > MT_LAG || abs(y - g_mt.first.y - g_mt.off_y) > MT_LAG)) {
+		g_mt.fits = 0;	/* another scale than ours: finger 2 would be in the wrong place */
+	}
+	g_mt.tip = tip, g_mt.x = x, g_mt.y = y;
+	mt_report(r);
+}
+
+EXPORT int32_t AirPlayReceiverSessionSendHIDReport(void *session, uint32_t dev, const void *report, size_t len)
+{
+	static MtSendFn real;
+	if (!real) real = (MtSendFn)next("AirPlayReceiverSessionSendHIDReport");
+	if (!real) return ERR_PARAM;
+	pthread_mutex_lock(&g_mt.mu);
+	if (g_mt.on && dev == g_mt.dev && report && len == 5) {
+		uint8_t r[MT_REPORT];
+		mt_stock_report(report, r);
+		int32_t rc = real(session, dev, r, sizeof r);
+		pthread_mutex_unlock(&g_mt.mu);
+		return rc;
+	}
+	pthread_mutex_unlock(&g_mt.mu);
+	return real(session, dev, report, len);
+}
+
+/* One finger of a touch event, under g_mt.mu. state: 1 = pressed, 2 = moved, 4 = still there, 8 = lifted. Qt makes
+ * the mouse that AppProjection follows from the first finger that goes down while none is followed. Returns 1 when
+ * finger 2 has changed. */
+static int mt_finger(int id, int state, double fx, double fy)
+{
+	int x = (int)(fx + 0.5), y = (int)(fy + 0.5);
+	if (state == 1) {
+		if (g_mt.first.id == id) g_mt.first.id = -1;
+		if (g_mt.first.id < 0) {
+			if (g_mt.second.id == id) g_mt.second = (struct mt_finger){ .id = -1 };
+			g_mt.first = (struct mt_finger){ id, 1, x, y, x, y };
+			return 0;
+		}
+		if (g_mt.second.id >= 0 && g_mt.second.id != id) return 0;	/* a third one */
+		g_mt.second = (struct mt_finger){ id, 1, x, y, x, y };
+		return 1;
+	}
+	struct mt_finger *f = g_mt.first.id == id ? &g_mt.first : g_mt.second.id == id ? &g_mt.second : NULL;
+	if (!f) return 0;
+	int moved = f->x != x || f->y != y;
+	if (state == 8) {
+		*f = (struct mt_finger){ .id = -1 };
+		return f == &g_mt.second;
+	}
+	if (state != 2) return 0;
+	f->x = x, f->y = y;
+	return moved && f == &g_mt.second;
+}
+
+static void *mt_give_up(void *arg)
+{
+	(void)arg;
+	(void)cpaac_teardown_wireless_session();
+	return NULL;
+}
+
+static void mt_qt_event(const struct qt_list *list)
+{
+	if (!__atomic_load_n(&g_mt.on, __ATOMIC_ACQUIRE) || !list || !list->d) return;
+	int n = list->d->end - list->d->begin, changed = 0, lost = 0;
+	if (list->d->begin < 0 || n <= 0 || n > 20) return;
+	void *priv = __atomic_load_n(&g_cp_priv, __ATOMIC_ACQUIRE);
+	int front = priv && *(const int32_t *)((const unsigned char *)priv + 0x1f0) == 1;
+	pthread_mutex_lock(&g_sess_mu);
+	pthread_mutex_lock(&g_mt.mu);
+	/* Every event names all fingers. One that is missing was taken away without "lifted" (the car can cancel a touch). */
+	int have1 = 0, have2 = 0;
+	for (int i = 0; i < n; i++) {
+		const struct qt_touch_point *p = list->d->item[list->d->begin + i];
+		if (p && p->id == g_mt.first.id) have1 = 1;
+		if (p && p->id == g_mt.second.id) have2 = 1;
+	}
+	if (!have1) g_mt.first = (struct mt_finger){ .id = -1 };
+	if (!have2 && g_mt.second.id >= 0) g_mt.second = (struct mt_finger){ .id = -1 }, changed = 1;
+	for (int i = 0; i < n; i++) {
+		const struct qt_touch_point *p = list->d->item[list->d->begin + i];
+		if (!p) continue;
+		if (p->state == 1 && front && !g_mt.seen && ++g_mt.missed == 6) lost = 1;
+		changed |= mt_finger(p->id, p->state, p->area[0] + p->area[2] / 2, p->area[1] + p->area[3] / 2);
+	}
+	static MtSendFn real;
+	if (!real) real = (MtSendFn)next("AirPlayReceiverSessionSendHIDReport");
+	if (changed && g_mt.on && g_mt.seen && real && g_session && session_is_wireless(g_session) &&
+	    (g_mt.told_down || (g_mt.tip && g_mt.second.down))) {
+		uint8_t r[MT_REPORT];
+		mt_report(r);
+		(void)real(g_session, g_mt.dev, r, sizeof r);
+	}
+	if (lost && g_session && session_is_wireless(g_session)) {	/* no touch at all: back to the stock description */
+		pthread_t t;
+		g_mt.failed = 1;
+		L("multitouch: 6 touches in CarPlay and no report from AppProjection - off until the next start, connecting again");
+		if (pthread_create(&t, NULL, mt_give_up, NULL) == 0) pthread_detach(t);
+	}
+	pthread_mutex_unlock(&g_mt.mu);
+	pthread_mutex_unlock(&g_sess_mu);
+}
+
+/* QWindowSystemInterface::handleTouchEvent(QWindow *, [ulong time,] QTouchDevice *, const QList<TouchPoint> &,
+ * Qt::KeyboardModifiers). The one without a time may call the other one. Use pthread_key_t instead of __thread
+ * so -nostdlib -Wl,--no-undefined builds against unit/libs/ never emit an undefined __tls_get_addr reference. */
+static pthread_once_t mt_qt_once = PTHREAD_ONCE_INIT;
+static pthread_key_t mt_qt_key;
+static int mt_qt_key_ok;
+static void mt_qt_key_init(void) { mt_qt_key_ok = (pthread_key_create(&mt_qt_key, NULL) == 0); }
+static uintptr_t mt_in_qt_get(void)
+{
+	pthread_once(&mt_qt_once, mt_qt_key_init);
+	return mt_qt_key_ok ? (uintptr_t)pthread_getspecific(mt_qt_key) : 0;
+}
+static void mt_in_qt_set(uintptr_t v)
+{
+	pthread_once(&mt_qt_once, mt_qt_key_init);
+	if (mt_qt_key_ok) (void)pthread_setspecific(mt_qt_key, (const void *)v);
+}
+EXPORT void _ZN22QWindowSystemInterface16handleTouchEventEP7QWindowmP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE(
+	void *win, unsigned long time, void *dev, const struct qt_list *points, int mods)
+{
+	static void (*real)(void *, unsigned long, void *, const struct qt_list *, int);
+	if (!real) real = (void (*)(void *, unsigned long, void *, const struct qt_list *, int))mt_qt_real(__func__);
+	if (!mt_in_qt_get()) mt_qt_event(points);
+	if (real) real(win, time, dev, points, mods);
+}
+EXPORT void _ZN22QWindowSystemInterface16handleTouchEventEP7QWindowP12QTouchDeviceRK5QListINS_10TouchPointEE6QFlagsIN2Qt16KeyboardModifierEE(
+	void *win, void *dev, const struct qt_list *points, int mods)
+{
+	static void (*real)(void *, void *, const struct qt_list *, int);
+	if (!real) real = (void (*)(void *, void *, const struct qt_list *, int))mt_qt_real(__func__);
+	mt_qt_event(points);
+	uintptr_t d = mt_in_qt_get();
+	mt_in_qt_set(d + 1);
+	if (real) real(win, dev, points, mods);
+	mt_in_qt_set(d);
+}
+/* ---- end of two fingers ---- */
 
 /* ---- CarPlay first-tap RequestUI screen-take promotion (Issue #9) ----
  * When Wireless CarPlay connects while the head unit is still on the boot Safety Disclaimer
@@ -2910,6 +3463,9 @@ static void *g_untake_promoted_priv;
 static int g_saw_screen_controller;
 static double g_last_untake_or_requi_ms;
 static int g_requi_skip_logged;
+static int g_car_borrows;	/* screen borrows of the car since the phone connected that are still open */
+static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
+enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
 static double g_untake_sent_ms;	/* when AppProjection, or RequestUI for it, last gave the phone the screen */
 static int64_t g_want_seen_ms;	/* when poll_screen_wanted() last saw a request for CarPlay, 0 = never */
 
@@ -2921,6 +3477,7 @@ static void cpaac_reset_screen_take_state(void)
 	g_last_untake_or_requi_ms = 0.0;
 	g_untake_sent_ms = 0.0;
 	g_requi_skip_logged = 0;
+	g_car_borrows = 0;
 	pthread_mutex_unlock(&g_mode_mu);
 }
 
@@ -2969,6 +3526,13 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 		if (mc->main_audio.type == 1) __atomic_add_fetch(&g_audio_takes, 1, __ATOMIC_ACQ_REL);
 		if (mc->screen.type >= 1 && mc->screen.type <= 4)
 			L("screen: the car %s the screen (it was with the %s)", what[mc->screen.type], screen_owner(cur_screen));
+		if (mc->screen.type == 1 || mc->screen.type >= 3) {
+			pthread_mutex_lock(&g_mode_mu);
+			if (mc->screen.type == 1) g_car_borrows = 0;
+			else if (mc->screen.type == 3) g_car_borrows++;
+			else if (mc->screen.type == 4 && g_car_borrows > 0) g_car_borrows--;
+			pthread_mutex_unlock(&g_mode_mu);
+		}
 		if (mc->screen.type == 2 || mc->screen.type == 4) {
 			/* Screen=Untake (2) or Screen=Unborrow (4): releasing screen to CarPlay (controller) */
 			is_screen_release = 1;
@@ -3015,6 +3579,18 @@ static int may_promote(void *priv, double now, double last)
 	return last > 0.0 && now - last >= (seen > 0.0 ? 1500.0 : 15000.0);
 }
 
+/* A borrow that nobody gives back. The start screen borrows the screen before the phone is there. If the phone then
+ * connects while it is up, libCarPlayAppFramework counts that borrow (handleSessionCopyProperty 0x16958: count = 1),
+ * the confirm screen borrows once more, and AppProjection gives back only one. Untake does not end a borrow, so the
+ * phone gets the screen on paper only (screen accessory, permScreen controller) and sends no picture, until the car
+ * takes the screen after its rollback 10 s later: a take ends all borrows, here and on the phone (IONIQ 5, 260128,
+ * at each start where the phone was faster than Home). So do that take at once, with the values the car uses.
+ * Only if every borrow since the phone connected was given back, and no camera or start screen is in front. */
+static int leftover_borrow(int32_t count)	/* under g_mode_mu */
+{
+	return count > 0 && g_car_borrows == 0 && __atomic_load_n(&g_screen, __ATOMIC_ACQUIRE) != SCR_PASSING;
+}
+
 EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 	void *priv, const char *in_url)
 {
@@ -3033,7 +3609,7 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
 		int wireless = sess != NULL && session_is_wireless(sess);	/* takes g_sess_mu, so before g_mode_mu */
 		double now = mono_ms();
-		int need_untake = 0, log_skip = 0;
+		int need_untake = 0, need_take = 0, log_skip = 0;
 		double since_ms = 0.0;
 		pthread_mutex_lock(&g_mode_mu);
 		double prev_ms = g_last_untake_or_requi_ms;
@@ -3042,6 +3618,8 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 			g_saw_screen_controller = 1;
 			g_untake_promoted_priv = NULL;
 			g_requi_skip_logged = 0;
+		} else if (wireless && leftover_borrow(scr_borrow_cnt)) {
+			need_take = 1;
 		} else if (wireless && scr_borrow_cnt <= 0) {
 			since_ms = (prev_ms > 0.0 && now >= prev_ms) ? (now - prev_ms) : 0.0;
 			if (may_promote(priv, now, prev_ms)) {
@@ -3057,9 +3635,23 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		}
 		pthread_mutex_unlock(&g_mode_mu);
 
-		if (need_untake) {
-			if (!real_cm)
-				real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if ((need_untake || need_take) && !real_cm)
+			real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if (need_take) {
+			if (real_cm) {
+				CpFrameworkModeChanges mc;
+				memset(&mc, 0, sizeof mc);
+				mc.screen.type = 1; /* kAirPlayTransferType_Take, as AppProjection sends it after a rollback */
+				mc.screen.priority = 500;
+				mc.screen.take_constraint = 500;
+				mc.screen.borrow_constraint = 100;
+				mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
+				mc.main_audio.borrow_id._M_p = mc.main_audio.borrow_id._M_local_buf;
+				int32_t cm_rc = real_cm(priv, &mc);
+				L("requestUI: %d borrow(s) of the screen left over from the start of the car - ended with ChangeModes(Screen=Take) -> %d",
+				  (int)scr_borrow_cnt, (int)cm_rc);
+			}
+		} else if (need_untake) {
 			if (real_cm) {
 				CpFrameworkModeChanges mc;
 				memset(&mc, 0, sizeof mc);
@@ -3106,7 +3698,7 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 #define WANT_AUTO_MS 300	/* by the times in the log; seen: 14 to 76 ms */
 #define WANT_TOLD_MS 8000.0	/* how long the screen says that the phone did not answer */
 #define LEFT_MS 3000.0	/* the phone may still have the screen for a moment after the driver opened something else */
-#define LOST_TOLD_MS 45000.0	/* a phone that is still there is back after 8 to 20 s */
+#define LOST_TOLD_MS 120000.0	/* a phone that is still there is back after 8 to 20 s, in a bad moment after 83 s */
 #define OPENING_FILE CPAAC_RUNDIR "/cpaac.opening"
 #define WANT_CHAIN 3
 
@@ -3139,8 +3731,6 @@ static struct {			/* only cp_ctrl_thread uses it */
 	double since;
 	char url[24];
 } g_requi;
-enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
-static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
 
 enum { WANT_NONE, WANT_CARPLAY, WANT_HOME, WANT_CAMERA, WANT_START, WANT_OTHER, WANT_ROLLBACK };
 
@@ -3185,7 +3775,7 @@ static void requi_screen(int e, double now)
 		L("requi: the driver went to another screen - '%s' dropped", g_requi.url);
 		g_requi.pending = 0;
 	}
-	g_screen = passing ? SCR_PASSING : SCR_NORMAL;
+	__atomic_store_n(&g_screen, passing ? SCR_PASSING : SCR_NORMAL, __ATOMIC_RELEASE);
 }
 
 static void want_event(int e, double now, long at, int with_phone)
@@ -3732,6 +4322,116 @@ static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const c
 	}
 }
 
+typedef struct {
+	void       *priv;
+	void       *sess;
+	const char *where;
+} RhdReconnArg;
+
+static void *rhd_reconn_thread(void *argp)
+{
+	RhdReconnArg *a = (RhdReconnArg *)argp;
+	usleep(200000);
+	if (disabled() || access(NORESIZE_RECONN_FLAG, F_OK) == 0 ||
+	    __atomic_load_n(&g_last_served_info_rhd, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_rhd_reconn_done, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&g_sess_mu);
+		if (g_resize_sess == a->sess) g_resize_sess = NULL;
+		pthread_mutex_unlock(&g_sess_mu);
+		free(a);
+		return NULL;
+	}
+	void *cur_srv = NULL, *cur_sess = NULL;
+	pthread_mutex_lock(&g_sess_mu);
+	cur_srv = *(void * const *)((const unsigned char *)a->priv + 0x238);
+	cur_sess = *(void * const *)((const unsigned char *)a->priv + 0x240);
+	int still_same = (cur_srv != NULL && cur_sess == a->sess);
+	if (!still_same && g_resize_sess == a->sess) g_resize_sess = NULL;
+	pthread_mutex_unlock(&g_sess_mu);
+	if (!still_same || !session_is_wireless(cur_sess)) {
+		free(a);
+		return NULL;
+	}
+
+	static pthread_mutex_t cf_mu = PTHREAD_MUTEX_INITIALIZER;
+	static SrvCtlFn srv_ctl;
+	static void *cf_session_died;
+	pthread_mutex_lock(&cf_mu);
+	if (!srv_ctl)
+		srv_ctl = (SrvCtlFn)dlsym(RTLD_DEFAULT, "AirPlayReceiverServerControl");
+	if (!cf_session_died) {
+		void *(*cfstr_mk)(void *, const char *, uint32_t) =
+			(void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+		if (cfstr_mk)
+			cf_session_died = cfstr_mk(NULL, "sessionDied", 0x08000100 /* kCFStringEncodingUTF8 */);
+	}
+	SrvCtlFn fn = srv_ctl;
+	void *cmd = cf_session_died;
+	pthread_mutex_unlock(&cf_mu);
+
+	if (!fn || !cmd) {
+		L("rhd: cannot request RHD reconnect (AirPlayReceiverServerControl/CFString missing)");
+		pthread_mutex_lock(&g_sess_mu);
+		if (g_resize_sess == a->sess) g_resize_sess = NULL;
+		pthread_mutex_unlock(&g_sess_mu);
+		free(a);
+		return NULL;
+	}
+	__atomic_store_n(&g_rhd_reconn_done, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_resize_reconnect, 1, __ATOMIC_RELEASE);
+	L("rhd: rightHandDrive changed 0 -> 1 (%s) during wireless session -> requesting reconnect for RHD dock", a->where);
+	int32_t st = fn(cur_srv, 1 /* kCFObjectFlagAsync */, cmd, cur_sess, NULL, NULL);
+	if (st != 0) {
+		__atomic_store_n(&g_rhd_reconn_done, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_resize_reconnect, 0, __ATOMIC_RELEASE);
+		L("rhd: AirPlayReceiverServerControl(sessionDied) returned %d", (int)st);
+	}
+	free(a);
+	return NULL;
+}
+
+static void maybe_schedule_rhd_reconnect(void *priv, const char *where)
+{
+	if (!priv || disabled() || access(NORESIZE_RECONN_FLAG, F_OK) == 0) return;
+	if (__atomic_load_n(&g_last_served_info_rhd, __ATOMIC_ACQUIRE) != 0) return;
+	if (__atomic_load_n(&g_rhd_reconn_done, __ATOMIC_ACQUIRE)) return;
+	void *srv = *(void * const *)((const unsigned char *)priv + 0x238);
+	void *sess = *(void * const *)((const unsigned char *)priv + 0x240);
+	if (!srv || !sess || !session_is_wireless(sess)) return;
+
+	pthread_mutex_lock(&g_sess_mu);
+	if (g_resize_sess == sess) {
+		pthread_mutex_unlock(&g_sess_mu);
+		return;
+	}
+	g_resize_sess = sess;
+	pthread_mutex_unlock(&g_sess_mu);
+
+	RhdReconnArg *a = (RhdReconnArg *)malloc(sizeof(*a));
+	if (!a) {
+		pthread_mutex_lock(&g_sess_mu);
+		if (g_resize_sess == sess) g_resize_sess = NULL;
+		pthread_mutex_unlock(&g_sess_mu);
+		return;
+	}
+	a->priv = priv;
+	a->sess = sess;
+	a->where = where ? where : "SetConfig";
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_t tid;
+	int prc = pthread_create(&tid, &attr, rhd_reconn_thread, a);
+	pthread_attr_destroy(&attr);
+	if (prc != 0) {
+		pthread_mutex_lock(&g_sess_mu);
+		if (g_resize_sess == sess) g_resize_sess = NULL;
+		pthread_mutex_unlock(&g_sess_mu);
+		free(a);
+	}
+}
+
 EXPORT int32_t _Z24CarPlayAppFrameworkStartP26CarPlayAppFrameworkPrivate(void *priv)
 {
 	static CpStartFn real;
@@ -3765,7 +4465,12 @@ EXPORT int32_t _Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25C
 			                                __atomic_load_n(&g_cp_started, __ATOMIC_ACQUIRE));
 		}
 		int32_t rhd = *(const int32_t *)((const unsigned char *)cfg + 0x3c);
-		if (rhd == 0 || rhd == 1) sync_rhd_flag(rhd);
+		if (rhd == 0 || rhd == 1) {
+			int eff_rhd = resolve_effective_rhd(rhd);
+			if (eff_rhd >= 0) sync_rhd_flag(eff_rhd);
+			if (rhd == 1 && eff_rhd == 1)
+				maybe_schedule_rhd_reconnect(priv, "SetConfig");
+		}
 	}
 	return rc;
 }
@@ -3777,7 +4482,13 @@ EXPORT int32_t _Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPri
 	if (!real)
 		real = (CpSetRhdFn)next("_Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPrivatei");
 	if (!real) return ERR_PARAM;
-	if (!disabled() && rhd >= 0) sync_rhd_flag(rhd != 0);
+	if (!disabled() && rhd >= 0) {
+		int live = rhd != 0 ? 1 : 0;
+		int eff_rhd = resolve_effective_rhd(live);
+		if (eff_rhd >= 0) sync_rhd_flag(eff_rhd);
+		if (live == 1 && eff_rhd == 1)
+			maybe_schedule_rhd_reconnect(priv, "SetRightHandDrive");
+	}
 	return real(priv, rhd);
 }
 
@@ -4159,6 +4870,8 @@ static void vs_open(void)
 	pthread_mutex_unlock(&mu);
 }
 
+static size_t g_vs_owed;	/* under vs_forward's lock: bytes of a cut-off message that are still to come */
+
 /* the phone -> iap2vs. Whole messages only: iap2vs not reading for a second loses this one */
 static void vs_forward(int lane, const unsigned char *body, uint32_t n)
 {
@@ -4172,15 +4885,27 @@ static void vs_forward(int lane, const unsigned char *body, uint32_t n)
 	const unsigned char *parts[2] = {h, body};
 	size_t lens[2] = {sizeof h, n};
 	int waited = 0;
+	size_t sent = 0;
 	pthread_mutex_lock(&mu);
+	/* The end of a message that was cut off, as in tun_send(): iap2vs still counts on these bytes and would take
+	 * the next messages for them */
+	while (g_vs_owed > 0 && waited < 1000) {
+		static const unsigned char zero[512];
+		ssize_t w = write(fd, zero, g_vs_owed < sizeof zero ? g_vs_owed : sizeof zero);
+		if (w > 0) { g_vs_owed -= (size_t)w; continue; }
+		if (w < 0 && errno != EAGAIN && errno != EINTR) { waited = 1000; break; }
+		struct pollfd pf = {fd, POLLOUT, 0};
+		poll(&pf, 1, 50), waited += 50;
+	}
 	for (int i = 0; i < 2 && waited < 1000; i++)
 		for (size_t off = 0; off < lens[i] && waited < 1000;) {
 			ssize_t w = write(fd, parts[i] + off, lens[i] - off);
-			if (w > 0) { off += (size_t)w; continue; }
+			if (w > 0) { off += (size_t)w, sent += (size_t)w; continue; }
 			if (w < 0 && errno != EAGAIN && errno != EINTR) waited = 1000;
 			struct pollfd pf = {fd, POLLOUT, 0};
 			if (waited < 1000) poll(&pf, 1, 50), waited += 50;
 		}
+	if (sent > 0 && sent < lens[0] + lens[1]) g_vs_owed = lens[0] + lens[1] - sent;
 	pthread_mutex_unlock(&mu);
 	if (waited >= 1000) L("vehicle state %d: iap2vs not reading - %u bytes lost", lane, n);
 }
@@ -5028,8 +5753,7 @@ __attribute__((visibility("hidden"), used)) const char *srv_arg(const char *name
 {
 	resolve_addf_real();
 	if (g_srcvers[0] && name && fmt && strcmp(name, "Server") == 0 && strcmp(fmt, "AirTunes/%s") == 0 && !disabled()) {
-		if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE))
+		if (wired_passthrough_now())
 			return arg;
 		static int said;
 		if (!said++) L("RTSP Server header: AirTunes/%s -> AirTunes/%s", arg ? arg : "?", g_srcvers);
@@ -5131,7 +5855,8 @@ typedef struct {
 	uint8_t asc[64];
 	size_t asc_len;
 	void *pipe, *srcpad, *sink;
-	int broken;		/* pipeline could not be built: output silence */
+	int broken;		/* how often the pipeline could not be built: silence until the next try */
+	double retry_ms;	/* when that is */
 	pthread_mutex_t pipe_mu;/* strict lock order: pipe_mu -> mu */
 	pthread_mutex_t mu;
 	uint8_t *pcm;		/* decoded, not yet handed out */
@@ -5217,10 +5942,14 @@ static void pipe_down(Conv *c)
 	c->pipe = c->srcpad = c->sink = NULL;
 }
 
+#define PIPE_TRIES 10		/* each may take 0.1 s, so not for ever */
+#define PIPE_RETRY_MS 2000.0
+
 static int pipe_up(Conv *c)
 {
 	if (c->pipe) return 1;
-	if (c->broken || !gst_load()) { c->broken = 1; return 0; }
+	if (c->broken && (c->broken >= PIPE_TRIES || mono_ms() < c->retry_ms)) return 0;
+	if (!gst_load()) goto fail_early;
 	char hex[2 * sizeof c->asc + 1], desc[640];
 	for (size_t i = 0; i < c->asc_len; i++) snprintf(hex + 2 * i, 3, "%02x", c->asc[i]);
 	hex[2 * c->asc_len] = 0;
@@ -5270,6 +5999,7 @@ static int pipe_up(Conv *c)
 	G.segment_free(seg);
 	G.object_unref(sinkpad);
 	G.object_unref(dec);
+	c->broken = 0;
 	L("decoder up: %s -> S16LE %u Hz x%u (set_state %d)", cs, c->dst.rate, c->dst.channels, sr);
 	return 1;
 fail:
@@ -5278,8 +6008,10 @@ fail:
 	if (sinkpad) G.object_unref(sinkpad);
 	if (dec) G.object_unref(dec);
 	pipe_down(c);
-	c->broken = 1;
-	L("decoder unavailable - this stream plays silence");
+fail_early:
+	c->broken++;
+	c->retry_ms = mono_ms() + PIPE_RETRY_MS;
+	L("decoder unavailable - this stream plays silence%s", c->broken < PIPE_TRIES ? ", next try in 2 s" : "");
 	return 0;
 }
 
@@ -5763,7 +6495,7 @@ EXPORT int32_t _AudioStreamSetProperty(void *stream, const void *prop, const voi
 	static StreamSetFn real;
 	if (!real) real = (StreamSetFn)next("_AudioStreamSetProperty");
 	if (!real) return ERR_FORMAT;
-	if (audio_disabled() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
+	if (audio_disabled() || wired_passthrough_now() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
 	int64_t (*get)(const void *, int32_t *) = (int64_t (*)(const void *, int32_t *))dlsym(RTLD_DEFAULT, "CFGetInt64");
 	void *(*mk)(int64_t) = (void *(*)(int64_t))dlsym(RTLD_DEFAULT, "CFNumberCreateInt64");
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
@@ -5994,7 +6726,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	static int known = -1;
 	if (!real) real = (ReadFn)next("AirPlayReceiverSessionReadAudio");
 	if (!real) return ERR_PARAM;
-	if (__atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {
+	if (type == 102 && __atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {	/* P is the 102 stream's */
 		memset(&P, 0, sizeof P);
 	}
 	uint32_t used = sample_time;
@@ -6058,11 +6790,18 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	uint32_t frames = (uint32_t)(len / bpf);
 	double now = mono_ms();
 	int32_t latency = (int32_t)AT(s, 0x1a10), rtp_ofs = (int32_t)AT(s, 0x394);
+	static const void *with_margin;	/* the stream that has the margin, and its latency then */
+	static uint32_t with_latency;
 	if (session != P.session) {
-		long extra_ms = 0;
-		if (!off && conf_get(MARGIN_CONF, "extra_ms", &extra_ms) && extra_ms > 0) {
-			uint32_t add = (uint32_t)((double)extra_ms * rate / 1000.0);
-			uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10);
+		long extra_ms = 300;
+		(void)conf_get(MARGIN_CONF, "extra_ms", &extra_ms);
+		/* The end of any other session starts the measuring over too (g_playout_reset): the stream that
+		 * plays on has its margin already. */
+		uint32_t add = extra_ms > 0 ? (uint32_t)((double)extra_ms * rate / 1000.0) : 0;
+		uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10), told = AT(s, 0x18f4);
+		int has_it = session == with_margin && cur == with_latency && cur != told;
+		if (!off && add > 0 && !has_it) {
+			with_margin = session, with_latency = cur + add;
 			*(volatile uint32_t *)((char *)s + 0x1a10) = cur + add;
 			L("playout (102): margin override +%ld ms (%u samples), latency %u -> %u", extra_ms, add, cur, cur + add);
 			latency = (int32_t)(cur + add);
@@ -6080,13 +6819,15 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	} else if (latency != P.latency || rtp_ofs != P.rtp_ofs) {
 		L("playout (102): latency %d -> %d samples, rtp offset %d -> %d", P.latency, latency, P.rtp_ofs, rtp_ofs);
 		P.latency = latency, P.rtp_ofs = rtp_ofs;
-		long extra_ms = 0;
+		long extra_ms = 300;
 		int32_t sender = (int32_t)AT(s, 0x18f4);
-		if (!off && sender > 0 && latency == sender && conf_get(MARGIN_CONF, "extra_ms", &extra_ms) && extra_ms > 0) {
+		(void)conf_get(MARGIN_CONF, "extra_ms", &extra_ms);
+		if (!off && sender > 0 && latency == sender && extra_ms > 0) {
 			uint32_t add = (uint32_t)((double)extra_ms * rate / 1000.0);
 			*(volatile uint32_t *)((char *)s + 0x1a10) = (uint32_t)latency + add;
 			L("playout (102): margin re-armed after the stream reset (+%ld ms), latency %d -> %u", extra_ms, latency, latency + add);
 			P.latency = latency = (int32_t)((uint32_t)latency + add);
+			with_margin = session, with_latency = (uint32_t)latency;
 		}
 	}
 	double gap = P.reads ? now - P.last : 0, since = now - P.last;	/* since: also for a window's first read */
@@ -6231,6 +6972,35 @@ static int np_send_full(int fd, const void *buf, size_t n)
 		n -= (size_t)r;
 	}
 	return 0;
+}
+
+#define NP_DRAIN_MAX (4u * 1024u * 1024u)
+#define NP_DRAIN_MS 500.0
+/* Drops what is in the FIFO, so that the next bytes are the start of a frame. An artwork is larger than the pipe:
+ * when the pipe was full, iap2bt is still writing the rest of a frame, so wait until nothing more comes. Not for
+ * long: connect() runs on AppProjection's own thread, and the reader finds what is left and empties it again. */
+static size_t np_drain(int fd)
+{
+	uint8_t buf[4096];
+	size_t drained = 0;
+	/* room to write, not the number of bytes: small frames fill the pipe's pages only partly */
+	struct pollfd room = { .fd = fd, .events = POLLOUT, .revents = 0 };
+	int full = poll(&room, 1, 0) == 0;
+	double end = mono_ms() + NP_DRAIN_MS;
+	while (drained < NP_DRAIN_MAX && mono_ms() < end) {
+		ssize_t r = read(fd, buf, sizeof buf);
+		if (r > 0) {
+			drained += (size_t)r;
+			if (drained >= 65536) full = 1;	/* a pipe's worth: it was being filled meanwhile */
+			continue;
+		}
+		if (r < 0 && errno == EINTR) continue;
+		if (r >= 0 || errno != EAGAIN || !full) break;
+		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+		int pr = poll(&pfd, 1, 50);
+		if (!(pr > 0 && (pfd.revents & POLLIN)) && !(pr < 0 && errno == EINTR)) break;
+	}
+	return drained;
 }
 
 #define NP_CONNECT_GRACE_MS 5000.0
@@ -6383,7 +7153,10 @@ static void *np_proxy_thread(void *arg)
 				if (nfd >= 0) {
 					p->np_fd = nfd;
 					next_np_reopen_ms = 0.0;
-					L("iap2sock: reopened %s FIFO", NP_DOWN);
+					/* It was closed in the middle of a frame, and iap2bt keeps the pipe alive: without this the
+					 * rest of that frame is taken for headers, 4 bytes per reopen */
+					size_t drained = np_drain(nfd);
+					L("iap2sock: reopened %s FIFO, dropped %zu byte(s)", NP_DOWN, drained);
 				}
 			}
 		}
@@ -6439,7 +7212,7 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 		if (max_path > sizeof u->sun_path) max_path = sizeof u->sun_path;
 		if (u->sun_path[0] != '\0' && strnlen(u->sun_path, max_path) == 15 &&
 		    memcmp(u->sun_path, "/tmp/iAp2Socket", 15) == 0) {
-			if (!disabled() && access(NP_DOWN, F_OK) == 0) {
+			if (!disabled() && !wired_passthrough_now() && access(NP_DOWN, F_OK) == 0) {
 				/* carplay_iAP2.service uses Type=simple, so AppProjection can race
 				 * iAP2Service-2.0 binding /tmp/iAp2Socket. Pass real connect errors
 				 * back for up to NP_CONNECT_GRACE_MS so AppProjection's native 50 ms
@@ -6479,20 +7252,10 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 				int sv[2] = {-1, -1};
 				int np_fd = open(NP_DOWN, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 				if (np_fd >= 0) {
-					uint8_t drain[4096];
-					size_t drained = 0;
-					while (drained < 4u * 1024u * 1024u) {
-						ssize_t dr = read(np_fd, drain, sizeof drain);
-						if (dr > 0) {
-							drained += (size_t)dr;
-							continue;
-						}
-						if (dr < 0 && errno == EINTR) continue;
-						break;
-					}
+					size_t drained = np_drain(np_fd);
 					if (drained > 0)
 						L("iap2sock: drained %zu stale byte(s) from %s%s",
-						  drained, NP_DOWN, drained >= 4u * 1024u * 1024u ? " (cap reached)" : "");
+						  drained, NP_DOWN, drained >= NP_DRAIN_MAX ? " (cap reached)" : "");
 				}
 				if (np_fd >= 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
 					int orig_fl = fcntl(fd, F_GETFL);
@@ -6902,6 +7665,17 @@ static int16_t clamp_i16(int64_t v)
 	return (int16_t)v;
 }
 
+/* The device failed after a part: how much of the input it has played, without the `lost` output frames */
+static alsa_sframes_t pcm_conv_cut(snd_pcm_t *pcm, const int16_t *src, unsigned int s_ch, alsa_uframes_t in_done,
+                                   alsa_uframes_t lost, uint32_t step_fp, uint32_t phase_fp)
+{
+	alsa_uframes_t back = (alsa_uframes_t)(((uint64_t)lost * step_fp + 0xFFFFu) >> 16);
+	alsa_uframes_t done = in_done > back ? in_done - back : 1;
+	const int16_t *last = src + (done - 1) * s_ch;
+	pcm_conv_commit(pcm, phase_fp & 0xFFFFu, last[0], s_ch == 2 ? last[1] : last[0], 1);
+	return (alsa_sframes_t)done;
+}
+
 static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const void *buf,
                                           alsa_uframes_t size, const PcmConvSlot *cfg)
 {
@@ -6943,6 +7717,7 @@ static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const voi
 	int16_t out_buf[1024 * 2];
 	alsa_uframes_t out_fill = 0;
 	alsa_uframes_t in_done = 0;
+	alsa_uframes_t taken = 0;	/* what the device has taken: nothing and an error is an error, the caller repairs it */
 
 	for (alsa_uframes_t i = 0; i < size; i++) {
 		int16_t cur_l = (s_ch == 2) ? src[2 * i] : src[i];
@@ -6971,9 +7746,10 @@ static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const voi
 				alsa_sframes_t wr = write_all_alsa_frames(fn, pcm, out_buf, out_fill, a_ch);
 				out_fill = 0;
 				if (wr < 0) {
-					pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
-					return in_done > 0 ? (alsa_sframes_t)in_done : wr;
+					if (taken == 0) return wr;
+					return pcm_conv_cut(pcm, src, s_ch, in_done, 1024, step_fp, phase_fp);
 				}
+				taken += (alsa_uframes_t)wr;
 			}
 		}
 		phase_fp -= 0x10000u;
@@ -6984,8 +7760,8 @@ static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const voi
 	if (out_fill > 0) {
 		alsa_sframes_t wr = write_all_alsa_frames(fn, pcm, out_buf, out_fill, a_ch);
 		if (wr < 0) {
-			pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
-			return in_done > 0 ? (alsa_sframes_t)in_done : wr;
+			if (taken == 0) return wr;
+			return pcm_conv_cut(pcm, src, s_ch, in_done, out_fill, step_fp, phase_fp);
 		}
 	}
 	pcm_conv_commit(pcm, phase_fp, prev_l, prev_r, has_prev);
@@ -7301,6 +8077,7 @@ __attribute__((constructor)) static void hello(void)
 	size_t elen = strlen(exe), slen = sizeof app_suffix - 1;
 	int is_app_proj = (elen >= slen && strcmp(exe + elen - slen, app_suffix) == 0);
 	if (is_app_proj) {
+		g_rhd_proc_start_ms = mono_ms();
 		snapshot_prev_log_on_restart();
 		(void)unlink(WIRED_ACTIVE_FLAG);
 	}
@@ -7323,6 +8100,8 @@ __attribute__((constructor)) static void hello(void)
 	}
 	/* also in mode=aa: IONIQ Tools can switch to CarPlay later without a new AppProjection */
 	if (!off && is_app_proj) {
+		int init_rhd = resolve_effective_rhd(-1);
+		if (init_rhd >= 0) sync_rhd_flag(init_rhd);
 		pthread_t tid;
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
@@ -7518,6 +8297,38 @@ int cpaac_carplay_session_active(void)
 	return __atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
 }
 
+static int is_wireless_rtsp_peer(const struct sockaddr_storage *local,
+				 const struct sockaddr_storage *peer,
+				 unsigned int wlan0_idx, unsigned int ncm0_idx,
+				 int sess_is_wl)
+{
+	if (!local || !peer) return 0;
+	if (peer->ss_family == AF_INET) {
+		uint32_t ip = ntohl(((const struct sockaddr_in *)peer)->sin_addr.s_addr);
+		if ((ip >> 24) == 127 || (ip & 0xFFFF0000u) == 0xA9FE0000u) return 0;
+		return (ip & 0xFFFFFF00u) == 0x0A2A0000u;
+	}
+	if (peer->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)peer;
+		const uint8_t *b = s6->sin6_addr.s6_addr;
+		if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) return 0;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			if (b[12] == 127 || (b[12] == 169 && b[13] == 254)) return 0;
+			return (b[12] == 10 && b[13] == 42 && b[14] == 0);
+		}
+		uint32_t lscope = (local->ss_family == AF_INET6)
+			? ((const struct sockaddr_in6 *)local)->sin6_scope_id : 0;
+		if (ncm0_idx != 0 && (s6->sin6_scope_id == ncm0_idx || lscope == ncm0_idx))
+			return 0;
+		if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+			return wlan0_idx != 0
+				? (s6->sin6_scope_id == wlan0_idx || lscope == wlan0_idx)
+				: (sess_is_wl && s6->sin6_scope_id == 0);
+		}
+	}
+	return 0;
+}
+
 int cpaac_teardown_wireless_session(void)
 {
 	int cleared_wl = 0;
@@ -7542,6 +8353,7 @@ int cpaac_teardown_wireless_session(void)
 	int ds_cfd = ds_shutdown_session(NULL);
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
+	unsigned int ncm0_idx = if_nametoindex("ncm0");
 	int shut_count = 0;
 	DIR *dir = opendir("/proc/self/fd");
 	if (dir) {
@@ -7571,26 +8383,7 @@ int cpaac_teardown_wireless_session(void)
 
 			if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) continue;
 
-			int is_wl_peer = 0;
-			if (peer.ss_family == AF_INET) {
-				uint32_t ip = ntohl(((struct sockaddr_in *)&peer)->sin_addr.s_addr);
-				if ((ip >> 24) == 127) continue;
-				if ((ip & 0xFFFFFF00u) == 0x0A2A0000u || sess_is_wl) is_wl_peer = 1;
-			} else if (peer.ss_family == AF_INET6) {
-				const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&peer;
-				const uint8_t *b = s6->sin6_addr.s6_addr;
-				if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) continue;
-				if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
-					if (b[12] == 127) continue;
-					if ((b[12] == 10 && b[13] == 42 && b[14] == 0) || sess_is_wl) is_wl_peer = 1;
-				} else if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
-					if ((wlan0_idx != 0 && s6->sin6_scope_id == wlan0_idx) || sess_is_wl)
-						is_wl_peer = 1;
-				} else if (sess_is_wl) {
-					is_wl_peer = 1;
-				}
-			}
-			if (is_wl_peer) {
+			if (is_wireless_rtsp_peer(&local, &peer, wlan0_idx, ncm0_idx, sess_is_wl)) {
 				if (shutdown(fd, SHUT_RDWR) == 0) shut_count++;
 			}
 		}

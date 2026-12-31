@@ -10,7 +10,7 @@ body:
         Different Hyundai/Kia models use different instrument-cluster generations (`Gen3` E-GMP, `Classic 2D` Inster, `Gen2` i30 N / Kona / etc.). To help us support your cluster in one shot:
         1. Start your car (**READY** mode, parked) and start any destination in the **car's built-in Hyundai/Kia Navigation** for **~15 seconds** (so the head unit logs your car's native cluster format), then cancel it.
         2. Connect Wireless CarPlay (Apple Maps) or Wireless Android Auto (Google Maps) and start a route for **~15 seconds**.
-        3. Plug in your USB stick with **`addioCable-USB-Collect-Logs.zip`** (or an empty **`collect.txt`** file) and wait **10–15 seconds** until **"addioCable - Logs Ready"** appears on the car screen.
+        3. Plug in your USB stick with **`addioCable-USB-Collect-Logs.zip`** (or an empty **`collect.txt`** file) and wait (a minute or two) until **"addioCable - Logs Ready"** appears on the car screen.
         4. Unplug the USB stick and drag **`addioCable-bugreport.txt`** + **`addioCable-logs.tar.gz`** + a **photo of your instrument cluster** into the box below!
 
   - type: input

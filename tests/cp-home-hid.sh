@@ -47,6 +47,13 @@ static struct {
 	char url[24];
 } g_requi;
 
+/* the touchscreen: tests/multitouch.sh */
+static size_t mt_offer(uint32_t dev, const uint8_t *desc, size_t len, int wireless, const void *caller, uint8_t *out)
+{
+	(void)dev; (void)desc; (void)len; (void)wireless; (void)caller; (void)out;
+	return 0;
+}
+
 /* Capture calls to real AirPlayInfoArrayAddHIDDevice */
 static uint32_t last_add_id;
 static uint8_t last_add_desc[64];
