@@ -92,7 +92,6 @@ int cpaac_dual_nav_enabled(void);
 void aaw_dual_nav_grant_aa_focus(void);
 static int g_aa_applied_night = -1;
 int cpaac_resolve_night_mode(int sensor_night) { return sensor_night; }
-void cpaac_note_light_sensor(int night) { (void)night; }
 
 #include "dual_cpaac.inc"
 #include "dual_aaw.inc"
