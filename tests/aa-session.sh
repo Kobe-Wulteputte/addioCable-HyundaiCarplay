@@ -31,7 +31,7 @@ typedef struct { const void *d; const char *n; } Arg;	/* as Qt's QGenericArgumen
 enum { WIRED = 0, WIFI = 1, NONE = 2 };
 #define STR "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
 #define SYM(s) __asm__(s)
-static volatile int est, type = NONE, byebye, cleared, standby, started, cluster = -1;
+static volatile int est, type = NONE, byebye, cleared, standby, started, cluster = -1, bye_deinit;
 /* The pipe of the car's ReadaheadThread: the thread closes its end when the session ends, TransportBase::abortReads()
  * closes the same number once more. What was opened in between is closed with it. */
 static int ahead[2] = { -1, -1 };
@@ -47,7 +47,8 @@ void set1(void *a, unsigned char b) SYM("_ZN16CAndroidAutoMain18setAASettingStat
 void set2(void *a, Str *p, void *w) SYM("_ZN16CAndroidAutoMain21setWifiConnectionInfoERK" STR "RK8WifiInfo"); void set2(void *a, Str *p, void *w) {}
 void cbt(void *a, Str *p) SYM("_ZN16CAndroidAutoMain28sendCloseBluetoothConnectionERK" STR); void cbt(void *a, Str *p) {}
 unsigned char isest(void *a) SYM("_ZN16CAndroidAutoMain16isAAPEstablishedEv"); unsigned char isest(void *a) { return est; }
-void bye(void *a, int r) SYM("_ZN16CAndroidAutoMain20requestByeByeMessageEi"); void bye(void *a, int r) { byebye++; est = 0; type = NONE; id.n = 0; if (ahead[1] >= 0) close(ahead[1]); }
+void bye(void *a, int r) SYM("_ZN16CAndroidAutoMain20requestByeByeMessageEi"); extern long _ZN16CAndroidAutoMain6deinitEv(void *);
+void bye(void *a, int r) { if (bye_deinit) _ZN16CAndroidAutoMain6deinitEv(a); byebye++; est = 0; type = NONE; id.n = 0; if (ahead[1] >= 0) close(ahead[1]); }
 void wsvc(void *a, unsigned char b) SYM("_ZN13DeviceManager14setWifiServiceEb"); void wsvc(void *a, unsigned char b) {}
 void ctcp(void *a, unsigned char b) SYM("_ZN13DeviceManager18closeTcpConnectionEb"); void ctcp(void *a, unsigned char b) { cleared++; if (ahead[1] >= 0) close(ahead[1]); ahead[1] = -1; }
 int gett(void *a) SYM("_ZN13DeviceManager13getDeviceTypeEv"); int gett(void *a) { return type; }
@@ -70,7 +71,6 @@ void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) { if (l > 15) s-
 void del(void *p) SYM("_ZdlPv"); void del(void *p) { free(p); }
 extern void test_engine(void *), test_caap(void *), test_nav(int);
 extern int test_cluster(int, int);
-extern long _ZN16CAndroidAutoMain6deinitEv(void *);
 
 static int bad;
 static void check(int ok, const char *w) { printf("%s: %s\n", ok ? "ok" : "FAIL", w); fflush(stdout); bad |= !ok; }
@@ -147,6 +147,20 @@ int main(void) {
 	usleep(400000);
 	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
 	check(waitfile(R "aa.active"), "wireless AA recovers cleanly on new profile after deinit");
+
+	/* The IONIQ 6: our ByeBye brings a deinit() too, but the car keeps the same object */
+	bye_deinit = 1;
+	c = dial(AAW_CTRL_SOCK); if (write(c, "DISCONNECT\n", 11) != 11 || read(c, b, 15) < 1) return 1; close(c); close(a);
+	usleep(700000);
+	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
+	check(waitfile(R "aa.active"), "a forced reconnect works when the car keeps CAndroidAutoMain");
+	int n = dial(R "aa_spp.sock"); usleep(700000); est = 1; type = WIFI;
+	check(waitfile(R "aa.active"), "a new connection during a session is not dropped after its teardown"); close(a); a = n;
+	/* a deinit() of the car itself, right after ours: this object can be freed */
+	_ZN16CAndroidAutoMain6deinitEv(aam2);
+	est = 0; type = NONE; id.n = 0; close(a); usleep(400000);
+	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI; usleep(1500000);
+	check(size(R "aa.active") < 0, "after the car's own deinit() the old object is not used again");
 	close(a);
 	return bad;
 }

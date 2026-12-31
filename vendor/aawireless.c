@@ -1112,6 +1112,21 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 	unlink(AAW_HANDOVER_FILE);
 }
 
+static uint64_t g_aam_deinit_gen;
+static uint64_t g_aam_deinit_done_gen;
+static uint64_t g_aam_deinit_ms;
+static uint64_t g_own_deinit_gen;	/* the deinit() that our own teardown brings, only for the AA thread */
+static double   g_own_deinit_ms;
+
+/* Our ByeBye makes the car call deinit() too, but then it keeps CAndroidAutoMain for the next session (IONIQ 6,
+ * 2026-12-31). A driver profile switch comes without our ByeBye and may free it. */
+static int aaw_own_deinit_done(uint64_t gen)
+{
+	return gen == g_own_deinit_gen &&
+	       __atomic_load_n(&g_aam_deinit_done_gen, __ATOMIC_ACQUIRE) == gen &&
+	       (double)__atomic_load_n(&g_aam_deinit_ms, __ATOMIC_ACQUIRE) - g_own_deinit_ms < 5000.0;
+}
+
 static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 			     int *rfcomm_fd, int *pty_m, char *pty_path, size_t pty_path_cap,
 			     int *was_established, double *handover_deadline_ms,
@@ -1139,6 +1154,8 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		      est, *was_established, *pty_m, *rfcomm_fd, tracked_fd, have_dlm_id);
 
 	if (est && syms->req_byebye) {
+		g_own_deinit_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE) + 1;
+		g_own_deinit_ms = aaw_mono_ms();
 		syms->req_byebye(aa_main, 2 /* DEVICE_SWITCH */);
 		for (int w = 0; w < 30; w++) {
 			usleep(20000);
@@ -5296,6 +5313,13 @@ static void *aaw_thread(void *arg)
 			uint64_t cur_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE);
 			int inv = __atomic_load_n(&g_aam_invalidated, __ATOMIC_ACQUIRE);
 			void *live_aam = *syms.p_aa_main;
+			if (aa_main != NULL && live_aam == aa_main && cur_gen != seen_deinit_gen &&
+			    aaw_own_deinit_done(cur_gen)) {
+				cpaac_log_ext("aaw: CAndroidAutoMain=%p stays after our own teardown", aa_main);
+				seen_deinit_gen = cur_gen;
+				__atomic_store_n(&g_aam_invalidated, 0, __ATOMIC_RELEASE);
+				inv = 0;
+			}
 			if (aa_main != NULL && (inv || cur_gen != seen_deinit_gen || live_aam != aa_main)) {
 				cpaac_log_ext("aaw: CAndroidAutoMain invalidated (old=%p live=%p gen=%llu->%llu) - dropping local state without UAF",
 					      aa_main, live_aam,
@@ -5336,7 +5360,8 @@ static void *aaw_thread(void *arg)
 				/* Wait for deinit() to finish and a fresh non-NULL CAndroidAutoMain to appear
 				 * (handles allocator address reuse via saw_null_after_deinit). */
 				if (live_aam != NULL && done_gen == seen_deinit_gen &&
-				    (!inv || saw_null_after_deinit || live_aam != last_freed_aa_main)) {
+				    (!inv || saw_null_after_deinit || live_aam != last_freed_aa_main ||
+				     aaw_own_deinit_done(done_gen))) {
 					aa_main = live_aam;
 					seen_deinit_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE);
 					__atomic_store_n(&g_aam_invalidated, 0, __ATOMIC_RELEASE);
