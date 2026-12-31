@@ -23,5 +23,6 @@ int aaw_force_disconnect(void);
 void aaw_dual_nav_grant_aa_focus(void);
 void aaw_poll_vehicle_gui_theme(void);
 void aaw_ensure_tune_got_hook(void);
+int aaw_media_key(int play, const char **why);
 
 #endif /* AAWIRELESS_H */

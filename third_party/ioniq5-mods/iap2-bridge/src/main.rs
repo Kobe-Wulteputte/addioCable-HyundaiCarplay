@@ -2739,8 +2739,9 @@ async fn run(mut c: conf::Conf) {
             .map(|p| p.join("nav-eta"))
             .unwrap_or_else(|| std::path::PathBuf::from("/run/iap2bt/nav-eta")),
     );
+    let mute_tx = mute::spawn(c.cp_ctrl_sock.clone());
     let np = if c.mode.has_carplay() {
-        nowplaying::Bridge::open(&np_path).told_to(Some(mute::spawn(c.cp_ctrl_sock.clone())))
+        nowplaying::Bridge::open(&np_path).told_to(Some(mute_tx.clone()))
     } else {
         nowplaying::Bridge::open("")
     };
@@ -4491,7 +4492,10 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             Some(pkt) = aa_nav_rx.recv() => {
-                hud.on_aa_nav_packet(&pkt);
+                match mute::aa_event(&pkt) {
+                    Some(ev) => { let _ = mute_tx.send(ev); }
+                    None => hud.on_aa_nav_packet(&pkt),
+                }
             }
             _ = tokio::time::sleep_until(sess_deadline.unwrap_or_else(tokio::time::Instant::now)), if sess_deadline.is_some() => {
                 if tun.is_none() {
