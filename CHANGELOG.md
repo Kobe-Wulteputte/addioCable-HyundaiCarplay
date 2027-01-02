@@ -2,9 +2,12 @@
 
 Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen5W_L head units). Older entries are in [docs/CHANGELOG-ARCHIVE.md](docs/CHANGELOG-ARCHIVE.md).
 
-## Unreleased
+## v1.2.105-beta23 (2027-01-02)
 
-- Bluetooth music no longer comes up in front of wireless Android Auto: the head unit disconnects the phone's Bluetooth music (A2DP) when the phone asks for pairing over Android Auto, and that can come minutes late. Until then any Bluetooth stream of the phone (seen: unlocking it) brought the Bluetooth music page up in front and stopped the music. `iap2bt` now disconnects that one service itself as soon as Android Auto is up, at most 3 times a session; calls and other phones stay connected, no setting is written, and `vbtd` connects music again when Android Auto ends. Opt-out: an empty file `no_aa_music_drop` in `/run/iap2bt` or `/rw_data/om/iap2`.
+- Restored `v1.2.104` Broadcom 5 GHz SoftAP and TCP low-latency defaults (`#34`, `#115`, `#255`, `#261`, `#265`): enables `ampdu_lowlat` (`txbf=0`, `txbf_bfe_cap=0`, `txbf_bfr_cap=0`, `frameburst=0`, `ampdu_ba_wsize=16`, `ampdu_mpdu=8`, `ampdu_release=8`; opt-out `ampdu-stock`), defaults European units (`AppEURadio` or `.EUR.`) to single-channel `20 MHz` (`bw_cap=0x1`, `vhtmode=0`) in `Auto` mode while keeping `40 MHz` (`ht40-on` / `IONIQ Control` `5 GHz, wide`) and `80 MHz` (`vht80-on`) as explicit overrides, and restores `rto_min 80ms` alongside `ssthresh 64` on `10.42.0.0/24`.
+- Wireless Android Auto Bluetooth A2DP foreground fix (`#258`, `#263`, contributed by `@baiileyp` and reported by `@biuklija`): `iap2bt` disconnects `/dev_<MAC>/serviceA2DP` over `vbtd` D-Bus as soon as wireless Android Auto comes up (at most 3 times per session, opt-out `no_aa_music_drop`) so late phone-side Bluetooth streams do not bring the OEM Bluetooth Audio screen in front of Android Auto while HFP calls and other paired phones remain connected.
+- Stale standalone report cleanup and USB Wi-Fi hub guidance (`ioniqApp#201`, `ioniqApp#136`, `#250`): removes leftover `addioCable-bugreport.txt`, `addioCable-logs.tar.gz`, and `LOGS-READY.txt` files from the stick when combined AIO log collection runs, and documents native USB 2.0 `RTL8821AU` hub requirements and unpowered-hub cold-boot flash-drive VBUS inrush behavior in `docs/USB-WIFI.md`.
+- Bundles `IONIQ Tools v2.9.0-beta21` (`#231` Traditional Chinese `zh` localization by `@BrianHsing`, `#206` Remote Climate multi-cycle extension `soc=` parser fix, `#211` Stage-2 10-minute 12V battery discharge banner suppression `QMLPATCH_VER=17`, `#201` combined log cleanup) in the All-in-One USB packages.
 
 ## v1.2.105-beta22 (2027-01-01)
 

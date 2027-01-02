@@ -71,14 +71,19 @@ its upstream port and presents a clean, short-trace Standard Downstream Port
 (SDP) to the adapter. A 2026-12-31 test on a `pcbver=5` Kia EV6 switched the
 `MAX20037` (`i2c-7` `0x33`) cleanly from CDP (`0x4c`) to SDP (`0x0c`) and
 enumerated `rtl88x2bu` in 1 s, yet direct-port Wi-Fi still stalled without a
-USB 2.0 hub. The hub IC's active 480 Mbps High-Speed PHY repeater and local
-VBUS decoupling are physically required across the EV6 console harness.
+USB 2.0 hub. Even native USB 2.0 `RTL8821AU` adapters such as the TP-Link
+Archer T2U (`2357:011f`) require a USB 2.0 hub on the EV6 console port. The
+hub IC's active 480 Mbps High-Speed PHY repeater and local VBUS decoupling are
+physically required across the EV6 console harness.
 
 Put a USB hub between the car and the adapter (prefer a plain USB 2.0 data hub or a
 powered hub; some bus-powered USB 3.0 hubs whose downstream ports expose combo-PHY or
 BC1.2 charging handshakes can trigger the same cold-boot `2412 MHz` register wedge on
 `RTL88x2BU` adapters such as the Archer T3U / T3U Nano). With a clean USB 2.0 or powered
-hub the EV6 came up every time. When the
+hub the EV6 came up every time. On an unpowered USB 2.0 hub, keep only the USB Wi-Fi
+adapter plugged into the hub during normal daily driving and insert a USB flash drive
+only when installing an update or exporting logs, so cold-boot flash-drive VBUS inrush
+never browns out the adapter during power-on (#250). When the
 adapter is connected directly and fails to bind, gets stuck on the wrong
 channel, or stays invisible on RF (`WifiConnectStatus` failure with 0
 associated stations), addioCable logs it and shows a pop-up ("Wi-Fi adapter

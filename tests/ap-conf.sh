@@ -133,27 +133,27 @@ printf 'network={\n    frequency=5180\n}\n' > "$BOOTAP"; band_note
 two4; band_note; : > "$OM/iap2/band_24"
 [ "$(again)" = saved ] || fail "band_24"
 rm -f "$OM/iap2/band_24"; FELL_24=""
-# EU automatic 5 GHz default is 40 MHz VHT (p2p_go_ht40=1 + p2p_go_vht=1, adds scan_freq);
-# explicit no_vht selects 20 MHz, and ht40/vht80 always override a stale no_vht flag.
+# EU automatic 5 GHz default is 20 MHz (no_vht, strips p2p_go_ht40 + p2p_go_vht, adds scan_freq);
+# explicit ht40 selects 40 MHz VHT, and vht80 selects 80 MHz VHT80 (overriding any stale no_vht flag).
 (
     IAP2_EU_RADIO=$TMP/AppEURadio; IAP2_EU_BT=$TMP/no_bt; IAP2_ETC_VER=$TMP/no_ver
     : > "$IAP2_EU_RADIO"
     rm -f "$OM/iap2/no_vht" "$OM/iap2/ht40" "$OM/iap2/vht80" "$OWNER_AP_CONF"
-    ! no_vht_wanted && ht40_only_wanted || exit 20
+    no_vht_wanted && ! ht40_only_wanted || exit 20
     c=$(conf_5 5745 owner)
-    grep -qx 'p2p_go_ht40=1' "$c" && grep -qx 'p2p_go_vht=1' "$c" || exit 21
+    ! grep -qE '^p2p_go_(ht40|vht)=1$' "$c" || exit 21
     grep -qx '    scan_freq=5745' "$c" || exit 22
-    # Saved boot-ap.conf without VHT lines gets 40 MHz VHT restored on EU default
-    printf 'country=DK\nnetwork={\n    ssid="IONIQ6-CarPlay"\n    mode=2\n    frequency=5745\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="TestPass-12345"\n}\n' > "$BOOTAP"
+    # Saved boot-ap.conf with older VHT lines gets stripped to 20 MHz on EU default while keeping scan_freq
+    printf 'country=DK\np2p_go_ht40=1\np2p_go_vht=1\nnetwork={\n    ssid="IONIQ6-CarPlay"\n    mode=2\n    frequency=5745\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="TestPass-12345"\n}\n' > "$BOOTAP"
     ap_up_saved || exit 23
-    grep -qx 'p2p_go_ht40=1' "$R/5g-wpa_ap.conf" && grep -qx 'p2p_go_vht=1' "$R/5g-wpa_ap.conf" || exit 24
+    ! grep -qE '^p2p_go_(ht40|vht)=1$' "$R/5g-wpa_ap.conf" || exit 24
     grep -qx '    scan_freq=5745' "$R/5g-wpa_ap.conf" || exit 25
     # Explicit no_vht selects 20 MHz and strips p2p_go_ht40/p2p_go_vht
     : > "$OM/iap2/no_vht"
     no_vht_wanted && ! ht40_only_wanted || exit 26
     c20=$(conf_5 5745 owner)
     ! grep -qE '^p2p_go_(ht40|vht)=1$' "$c20" || exit 27
-    # Explicit ht40 / vht80 take precedence over stale no_vht
+    # Explicit ht40 / vht80 take precedence over EU default and stale no_vht
     : > "$OM/iap2/ht40"
     ! no_vht_wanted && ht40_only_wanted || exit 28
     c40=$(conf_5 5745 owner)
@@ -165,12 +165,12 @@ rm -f "$OM/iap2/band_24"; FELL_24=""
     # Non-EU automatic default stays VHT80
     rm -f "$OM/iap2/vht80" "$OM/iap2/no_vht" "$IAP2_EU_RADIO"
     ! no_vht_wanted && ! ht40_only_wanted || exit 32
-    # Route tuning sets ssthresh 64 without slowing CarPlay :7000 via subnet-wide rto_min
+    # Route tuning sets rto_min 80ms and ssthresh 64 on 10.42.0.0/24
     ip() { echo "ip $*" >> "$TMP/ip.calls"; }
     : > "$TMP/ip.calls"
     ap_route_tune
-    grep -qx 'ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 ssthresh 64' "$TMP/ip.calls" || exit 33
-) || fail "EU 40 MHz VHT default / scan_freq / route tuning failed (rc=$?)"
+    grep -qx 'ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 80ms ssthresh 64' "$TMP/ip.calls" || exit 33
+) || fail "EU 20 MHz default / scan_freq / route tuning failed (rc=$?)"
 # ap_up says so in both places where it gives up on 5 GHz
 [ "$(grep -c 'FELL_24=1; ' "$SRC")" = 2 ] || fail "FELL_24 is not set twice"
 echo "ap-conf: ok ($n configurations)"

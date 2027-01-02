@@ -27,9 +27,9 @@ usb_mounts() { :; }
 . "$TMP/fns.sh"
 
 # Check all 13 canonical profiles from vehicles.md:
-#   <id>|<vbt_default_name>|<eu:1|0>|<want_ssid>|<want_mfg>|<want_model>|<want_ht40>
+#   <id>|<vbt_default_name>|<eu:1|0>|<want_ssid>|<want_mfg>|<want_model>|<want_eu_20mhz>
 n_veh=0
-while IFS='|' read -r vid vname is_eu w_ssid w_mfg w_model w_ht40; do
+while IFS='|' read -r vid vname is_eu w_ssid w_mfg w_model w_eu20; do
 	[ -n "$vid" ] || continue
 	printf '{"Default Device Name": "%s", "Device Name": "", "Model Code": "SWN05LGH", "Device Address": "02:00:00:11:22:33"}\n' "$vname" > "$VBT_CONF"
 	IAP2_EU_RADIO=$TMP/no_eur; IAP2_EU_BT=$TMP/no_bt; IAP2_ETC_VER=$TMP/ver.txt
@@ -45,13 +45,12 @@ while IFS='|' read -r vid vname is_eu w_ssid w_mfg w_model w_ht40; do
 	carplay_ie_meta
 	[ "$_cp_mfg" = "$w_mfg" ] || fail "$vid: mfg='$_cp_mfg', want '$w_mfg'"
 	[ "$_cp_model" = "$w_model" ] || fail "$vid: model='$_cp_model', want '$w_model'"
-	! no_vht_wanted || fail "$vid: automatic default must not force 20 MHz no_vht"
-	if [ "$w_ht40" = "1" ]; then
-		ht40_only_wanted || fail "$vid: EU automatic default must be 40 MHz VHT"
+	if [ "$w_eu20" = "1" ]; then
+		no_vht_wanted && ! ht40_only_wanted || fail "$vid: EU automatic default must be 20 MHz no_vht"
 	else
-		! ht40_only_wanted || fail "$vid: non-EU automatic default must be 80 MHz VHT80"
+		! no_vht_wanted && ! ht40_only_wanted || fail "$vid: non-EU automatic default must be 80 MHz VHT80"
 	fi
-	! ampdu_lowlat_wanted || fail "$vid: ampdu_lowlat must be opt-in (off by default)"
+	ampdu_lowlat_wanted || fail "$vid: ampdu_lowlat must be enabled by default"
 	ampdu_txaggr_off_wanted || fail "$vid: car-to-phone bundling must be off by default (#34)"
 	n_veh=$((n_veh + 1))
 done <<'EOF'

@@ -649,7 +649,7 @@ oem_wifi_stop(){
 # IEs (`50:6F:9A:09`) into CarPlay SoftAP beacons/associations (opt-out: `p2p_on`).
 p2p_disabled_wanted(){ [ -f "$OM/iap2/p2p_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_p2p_on" ] && return 1; done; return 0; }
 apsd_off_wanted(){ [ -f "$OM/iap2/apsd_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_apsd_on" ] && return 1; done; return 0; }
-ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_stock" ] && return 1; done; [ -f "$OM/iap2/ampdu_lowlat" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_lowlat" ] && return 0; done; return 1; }
+ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_stock" ] && return 1; done; return 0; }
 ampdu_txaggr_off_wanted(){ for _tx in ampdu_txaggr_on ampdu_stock; do [ -f "$OM/iap2/$_tx" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_$_tx" ] && return 1; done; done; return 0; }
 ampdu_tid_off_wanted(){ [ -f "$OM/iap2/ampdu_tid_off" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_tid_off" ] && return 0; done; return 1; }
 band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_band_24" ] && return 0; done; return 1; }
@@ -796,11 +796,12 @@ conf_24(){
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
 # On European head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
-# CEN DSRC 2W road-toll beacon band (ch 161), while 40 MHz VHT (bw_cap=0x3, vhtmode=1, ch 149+153)
-# stays clear of DSRC and preserves full burst headroom for 60 fps CarPlay H.264 video (#197).
-# Detect EU units via AppEURadio OR `.EUR.` and default them to 40 MHz VHT unless `vht80` or
-# explicit `no_vht` (20 MHz) is requested. Check vht80/ht40 BEFORE no_vht so explicit width
-# upgrades are never shadowed by a stale no_vht marker.
+# CEN DSRC 2W road-toll beacon band (ch 161), and 40 MHz VHT on CYW88359 SoftAP triggers
+# periodic multi-hundred-millisecond CCA/BA stalls on several EU vehicles while wireless
+# CarPlay and Android Auto need < 15 Mbps (#34, #115, #255, #261, #265).
+# Detect EU units via AppEURadio OR `.EUR.` and default them to 20 MHz (`bw_cap=0x1`, `vhtmode=0`)
+# unless `ht40` (40 MHz) or `vht80` (80 MHz) is explicitly requested. Check vht80/ht40 BEFORE
+# no_vht so explicit width upgrades are never shadowed by a stale no_vht marker.
 eu_unit_detected(){
   [ -e "${IAP2_EU_RADIO:-/app/bin/AppEURadio}" ] && return 0
   [ -d "${IAP2_EU_BT:-/log_data/backtrace/AppEURadio}" ] && return 0
@@ -814,6 +815,7 @@ no_vht_wanted(){
   for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 1; done
   [ -f "$OM/iap2/no_vht" ] && return 0
   for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done
+  eu_unit_detected && return 0
   return 1
 }
 ht40_only_wanted(){
@@ -821,9 +823,6 @@ ht40_only_wanted(){
   for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
   [ -f "$OM/iap2/ht40" ] && return 0
   for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 0; done
-  [ -f "$OM/iap2/no_vht" ] && return 1
-  for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 1; done
-  eu_unit_detected && return 0
   return 1
 }
 conf_5(){
@@ -991,11 +990,11 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
 # A 5 GHz attempt in the FOREGROUND with full debug output: -B daemonizes and drops stdout, which
 # is why run 8 showed no reason at all (the driver never even saw a start_ap). Full log -> stick.
 # Tighten 10.42.0.0/24 SoftAP route TCP metrics (Linux 4.1 tcp_init_metrics):
+#   - rto_min 80ms: cuts floor RTO from 200 ms -> 80 ms for faster post-stall TCP recovery.
 #   - ssthresh 64: sets finite initial snd_ssthresh (< TCP_INFINITE_SSTHRESH) so thin-stream
-#     linear retransmit (tcp_thin_linear_timeouts) activates immediately on :5288 without raising
-#     the subnet-wide RTO floor for CarPlay :7000 H.264 TCP (#197).
+#     linear retransmit (tcp_thin_linear_timeouts) activates from the very first loss event.
 ap_route_tune(){
-  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 ssthresh 64 2>/dev/null || true
+  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 80ms ssthresh 64 2>/dev/null || true
 }
 WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>
@@ -1140,6 +1139,8 @@ chanim_apply(){
     fi
     if ampdu_lowlat_wanted; then
       "$_wln" -i wlan0 txbf 0 >/dev/null 2>&1 || true
+      "$_wln" -i wlan0 txbf_bfe_cap 0 >/dev/null 2>&1 || true
+      "$_wln" -i wlan0 txbf_bfr_cap 0 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 frameburst 0 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_ba_wsize 16 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_mpdu 8 >/dev/null 2>&1 || true

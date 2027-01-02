@@ -617,7 +617,7 @@ if [ "$_want_collect" = 1 ]; then
 				_comb_age=$((_comb_now - _comb_ts))
 				if [ "$_comb_age" -ge 0 ] && [ "$_comb_age" -le 300 ]; then
 					_collect_dedup=1
-					rm -f "$_comb_stamp" 2>/dev/null || true
+					rm -f "$_comb_stamp" "$usb_root/addioCable-bugreport.txt" "$usb_root/addioCable-logs.tar.gz" "$usb_root/LOGS-READY.txt" 2>/dev/null || true
 					log "collect: skipped duplicate addioCable collect_logs.sh (ioniqApp combined collect finished ${_comb_age}s ago)"
 				fi
 				;;
