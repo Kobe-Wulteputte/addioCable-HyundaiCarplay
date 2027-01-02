@@ -29,8 +29,6 @@ const GONE: Duration = Duration::from_secs(30);
 /// Hold active preconditioning across brief CarPlay/AA wireless drops so a 10-20 s reconnect does
 /// not abort battery heating; explicit route cancels still stop immediately.
 const RECONNECT_GRACE: Duration = Duration::from_secs(120);
-/// The script stops by itself after 30 minutes. Earlier than this, the user stopped it.
-const FULL_RUN: Duration = Duration::from_secs(29 * 60);
 const START_WAIT: Duration = Duration::from_secs(20);
 const LOG_WAIT_EVERY: Duration = Duration::from_secs(300);
 
@@ -51,10 +49,7 @@ enum Do {
 enum State {
     #[default]
     Idle,
-    On {
-        since: Instant,
-        again: bool,
-    },
+    On { since: Instant },
     /// Nothing more to do for this charger.
     Done,
 }
@@ -67,7 +62,7 @@ pub struct Precond {
 }
 
 /// The coldest part gains nothing for about 5 min, then 1 C per 3.3 min (IONIQ 6, 4.3-5.4 kW, from 11, 12 and
-/// 16 C). So a cold battery starts earlier (up to 60 min / 2 cycles).
+/// 16 C). So a cold battery starts earlier (up to 60 min).
 fn lead_secs(temp_c: f32) -> u64 {
     (((TARGET_C - temp_c) * 3.3 + 5.0).clamp(10.0, 60.0) * 60.0) as u64
 }
@@ -202,14 +197,11 @@ impl Precond {
         match self.state {
             State::Idle if due && running => self.state = State::Done, // started with the button
             State::Idle if due => {
-                self.state = State::On { since: now, again: false };
+                self.state = State::On { since: now };
                 return Some(Do::Start);
             }
-            State::On { since, again } if !running && now - since >= START_WAIT => {
-                if due && !again && now - since >= FULL_RUN {
-                    self.state = State::On { since: now, again: true };
-                    return Some(Do::Start);
-                }
+            // Stopped with the button, or after the 120 min of the script
+            State::On { since } if !running && now - since >= START_WAIT => {
                 self.state = if gone { State::Idle } else { State::Done };
             }
             State::On { .. } if running && (gone || temp_c.is_some_and(|t| t >= TARGET_C)) => {
@@ -323,14 +315,20 @@ mod tests {
     }
 
     #[test]
-    fn starts_one_more_time_after_30_minutes() {
+    fn stays_on_until_the_charger_and_off_after_the_button() {
         run(&[
             (0.0, NEAR, 2.0, false, Some(Do::Start)),
-            (15.0, NEAR, 6.0, true, None),
-            (30.1, NEAR, 12.0, false, Some(Do::Start)),
             (31.0, NEAR, 12.0, true, None),
-            (60.2, NEAR, 17.0, false, None),
-            (61.0, NEAR, 17.0, false, None),
+            (61.0, NEAR, 17.0, true, None),
+            (61.2, None, 17.0, true, None),
+            (62.0, None, 17.0, true, Some(Do::Stop)),
+        ]);
+        // Stopped by the user after a long run: not started again
+        run(&[
+            (0.0, NEAR, 2.0, false, Some(Do::Start)),
+            (35.0, NEAR, 12.0, true, None),
+            (36.0, NEAR, 12.0, false, None),
+            (37.0, NEAR, 12.0, false, None),
         ]);
     }
 
